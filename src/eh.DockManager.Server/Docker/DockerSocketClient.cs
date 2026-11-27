@@ -143,6 +143,7 @@ public sealed class DockerSocketClient : IDisposable
         else
         {
             var clientCert = LoadClientCertificate(host);
+            var targetHost = Uri.TryCreate(host.Endpoint, UriKind.Absolute, out var ep) ? ep.Host : string.Empty;
             handler.SslOptions = new SslClientAuthenticationOptions
             {
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
@@ -152,7 +153,7 @@ public sealed class DockerSocketClient : IDisposable
                     if (errors == SslPolicyErrors.None) return true;
                     if (cert is X509Certificate2 c2)
                     {
-                        if (_certs.ValidateClientCertificate(c2)) return true;
+                        if (_certs.ValidateServerCertificate(c2, targetHost)) return true;
                         if (host.CaCertPem is { Length: > 0 })
                         {
                             using var pin = X509Certificate2.CreateFromPem(host.CaCertPem);
@@ -172,7 +173,8 @@ public sealed class DockerSocketClient : IDisposable
         if (string.IsNullOrEmpty(host.ClientCertPem) || string.IsNullOrEmpty(host.ClientKeyPem)) return null;
         try
         {
-            return X509Certificate2.CreateFromPem(host.ClientCertPem, host.ClientKeyPem);
+            var keyPem = _vault.UnprotectSecret(host.ClientKeyPem) ?? host.ClientKeyPem;
+            return X509Certificate2.CreateFromPem(host.ClientCertPem, keyPem);
         }
         catch (Exception ex)
         {
@@ -380,14 +382,20 @@ public sealed class DockerSocketClient : IDisposable
             $"/containers/{Uri.EscapeDataString(containerId)}/archive?path={Uri.EscapeDataString(path)}", ct)
             .ConfigureAwait(false);
 
-    /// <summary>Uploads a single file into a container at the destination directory.</summary>
+    private const long MaxArchiveBytes = 64L * 1024 * 1024;
+
+    /// <summary>Uploads a single file into a container at the destination directory (bounded to 64 MB).</summary>
     public async Task PutArchiveAsync(string containerId, string destinationDir, string fileName, Stream content,
         CancellationToken ct = default)
     {
+        using var buffered = new MemoryStream();
+        await CopyBoundedAsync(content, buffered, MaxArchiveBytes, ct).ConfigureAwait(false);
+        buffered.Position = 0;
+
         using var tar = new MemoryStream();
         await using (var writer = new TarWriter(tar, TarEntryFormat.Pax, leaveOpen: true))
         {
-            var entry = new PaxTarEntry(TarEntryType.RegularFile, fileName) { DataStream = content };
+            var entry = new PaxTarEntry(TarEntryType.RegularFile, fileName) { DataStream = buffered };
             await writer.WriteEntryAsync(entry, ct).ConfigureAwait(false);
         }
         tar.Position = 0;
@@ -444,19 +452,37 @@ public sealed class DockerSocketClient : IDisposable
         return entries;
     }
 
-    /// <summary>Reads a single file from inside a container (works on stopped containers).</summary>
-    public async Task<byte[]> ReadArchiveFileAsync(string containerId, string filePath, CancellationToken ct = default)
+    /// <summary>Reads a single file from inside a container (works on stopped containers, bounded to maxBytes).</summary>
+    public async Task<byte[]> ReadArchiveFileAsync(string containerId, string filePath, CancellationToken ct = default,
+        long maxBytes = MaxArchiveBytes)
     {
         await using var stream = await GetArchiveAsync(containerId, filePath, ct).ConfigureAwait(false);
         await using var reader = new TarReader(stream, leaveOpen: false);
         if (await reader.GetNextEntryAsync(cancellationToken: ct).ConfigureAwait(false) is { } entry
             && entry.DataStream is not null)
         {
+            if (entry.Length > maxBytes)
+                throw new InvalidOperationException($"Archive file exceeds maximum allowed size ({maxBytes} bytes).");
             using var ms = new MemoryStream();
-            await entry.DataStream.CopyToAsync(ms, ct).ConfigureAwait(false);
+            await CopyBoundedAsync(entry.DataStream, ms, maxBytes, ct).ConfigureAwait(false);
             return ms.ToArray();
         }
         return Array.Empty<byte>();
+    }
+
+    private static async Task CopyBoundedAsync(Stream source, Stream destination, long maxBytes, CancellationToken ct)
+    {
+        var buffer = new byte[16384];
+        long total = 0;
+        while (true)
+        {
+            var read = await source.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read <= 0) break;
+            total += read;
+            if (total > maxBytes)
+                throw new InvalidOperationException($"Payload exceeds maximum allowed size ({maxBytes} bytes).");
+            await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+        }
     }
 
     // ── Exec (hijacked duplex stream) ─────────────────────────────────────
@@ -550,7 +576,16 @@ public sealed class DockerSocketClient : IDisposable
         var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, (_, cert, _, errors) =>
         {
             if (errors == SslPolicyErrors.None) return true;
-            return cert is X509Certificate2 c2 && _certs.ValidateClientCertificate(c2);
+            if (cert is X509Certificate2 c2)
+            {
+                if (_certs.ValidateServerCertificate(c2, uri.Host)) return true;
+                if (Host.CaCertPem is { Length: > 0 })
+                {
+                    using var pin = X509Certificate2.CreateFromPem(Host.CaCertPem);
+                    return c2.Thumbprint == pin.Thumbprint;
+                }
+            }
+            return false;
         });
         var clientCert = LoadClientCertificate(Host);
         var options = new SslClientAuthenticationOptions

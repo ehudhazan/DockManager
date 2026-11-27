@@ -185,7 +185,9 @@ Verification commands:
 
 ```bash
 dotnet build src/eh.DockManager.Server/eh.DockManager.Server.csproj
+dotnet run --project tests/eh.DockManager.Server.Tests/eh.DockManager.Server.Tests.csproj
 npm --prefix src/eh.DockManager.Client run typecheck
 npm --prefix src/eh.DockManager.Client run build
+npm --prefix src/eh.DockManager.Client test
 ./build.sh --no-push   # build + tag latest/version; omit --no-push to also push to Docker Hub
 ```

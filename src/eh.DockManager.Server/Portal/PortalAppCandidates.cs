@@ -5,6 +5,7 @@ using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
 using eh.DockManager.Server.Kubernetes;
 using eh.DockManager.Server.Models;
+using eh.DockManager.Server.Security;
 
 namespace eh.DockManager.Server.Portal;
 
@@ -250,6 +251,13 @@ public sealed class PortalCandidateService
                 continue;
             }
 
+            var externalUrl = string.IsNullOrWhiteSpace(item.ExternalUrl) ? null : item.ExternalUrl!.Trim();
+            if (externalUrl is not null && !UrlSecurity.IsSafeHttpUrl(externalUrl))
+            {
+                conflicts.Add($"{subdomain} (invalid URL scheme)");
+                continue;
+            }
+
             prepared.Add(new PortalApp
             {
                 Subdomain = subdomain,
@@ -261,7 +269,7 @@ public sealed class PortalCandidateService
                 ContainerId = string.IsNullOrWhiteSpace(item.ContainerId) ? null : item.ContainerId!.Trim(),
                 ContainerName = string.IsNullOrWhiteSpace(item.ContainerName) ? null : item.ContainerName!.Trim(),
                 HostId = item.HostId,
-                ExternalUrl = string.IsNullOrWhiteSpace(item.ExternalUrl) ? null : item.ExternalUrl!.Trim(),
+                ExternalUrl = externalUrl,
                 Manual = true,
                 AutoDiscovered = false,
                 CreatedAt = DateTimeOffset.UtcNow

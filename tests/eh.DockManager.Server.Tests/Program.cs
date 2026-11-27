@@ -1,0 +1,319 @@
+// File: tests/eh.DockManager.Server.Tests/Program.cs
+// Zero-dependency .NET 11 security regression test suite for eh.DockManager.Server.
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Xml.Linq;
+using eh.DockManager.Server.Data;
+using eh.DockManager.Server.Docker;
+using eh.DockManager.Server.McpAndWebhooks;
+using eh.DockManager.Server.Models;
+using eh.DockManager.Server.Security;
+using eh.DockManager.Server.Stacks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+var tempRoot = Path.Combine(Path.GetTempPath(), "ehdm-sec-tests-" + Guid.NewGuid().ToString("N")[..8]);
+Directory.CreateDirectory(tempRoot);
+Environment.SetEnvironmentVariable("EHDM_DATA_DIR", tempRoot);
+
+int passed = 0;
+int failed = 0;
+
+async Task TestAsync(string name, Func<Task> body)
+{
+    try
+    {
+        await body();
+        passed++;
+        Console.WriteLine($"  [PASS] {name}");
+    }
+    catch (Exception ex)
+    {
+        failed++;
+        Console.WriteLine($"  [FAIL] {name}: {ex.GetType().Name}: {ex.Message}");
+    }
+}
+
+void Assert(bool condition, string message)
+{
+    if (!condition) throw new InvalidOperationException(message);
+}
+
+void AssertThrows<TException>(Action action, string message) where TException : Exception
+{
+    try { action(); }
+    catch (TException) { return; }
+    throw new InvalidOperationException($"Expected {typeof(TException).Name}: {message}");
+}
+
+async Task AssertThrowsAsync<TException>(Func<Task> action, string message) where TException : Exception
+{
+    try { await action(); }
+    catch (TException) { return; }
+    throw new InvalidOperationException($"Expected {typeof(TException).Name}: {message}");
+}
+
+try
+{
+    var loggerFactory = NullLoggerFactory.Instance;
+    var vault = new CryptoVault(Path.Combine(tempRoot, ".master.key"));
+    var certs = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(),
+        Path.Combine(tempRoot, "certs"), "test.dock.lan", vault);
+    var store = new SqliteWalStore(Path.Combine(tempRoot, "dockmanager.db"));
+    await store.InitializeAsync();
+    var dockerFactory = new DockerClientFactory(store, vault, certs, loggerFactory,
+        loggerFactory.CreateLogger<DockerClientFactory>());
+    var parser = new ComposeParser();
+    var compose = new ComposeStackService(store, dockerFactory, vault, parser,
+        loggerFactory.CreateLogger<ComposeStackService>());
+
+    Console.WriteLine("Running eh.DockManager server security regression tests...");
+
+    // 1. CryptoVault & atomic 0600 permissions + VaultXmlRepository
+    await TestAsync("CryptoVault creates .master.key with 0600 and ProtectSecret round-trips + legacy fallback", () =>
+    {
+        var keyPath = Path.Combine(tempRoot, ".master.key");
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(keyPath);
+            Assert(mode == (UnixFileMode.UserRead | UnixFileMode.UserWrite), $"Unexpected key mode: {mode}");
+        }
+        var enc = vault.ProtectSecret("super-secret-value")!;
+        Assert(enc.StartsWith("enc:v1:", StringComparison.Ordinal), "Missing enc:v1: prefix");
+        Assert(vault.ProtectSecret(enc) == enc, "ProtectSecret double-encrypted value");
+        Assert(vault.UnprotectSecret(enc) == "super-secret-value", "UnprotectSecret mismatch");
+        Assert(vault.UnprotectSecret("legacy-plaintext") == "legacy-plaintext", "Legacy plaintext fallback failed");
+        return Task.CompletedTask;
+    });
+
+    await TestAsync("VaultXmlRepository encrypts DataProtection keys at rest and reads legacy plaintext XML", () =>
+    {
+        var keysDir = Path.Combine(tempRoot, "dp-keys");
+        var repo = new VaultXmlRepository(keysDir, vault);
+        repo.StoreElement(new XElement("key", new XAttribute("id", "k1"), new XElement("secret", "top-secret")), "key-1");
+        var storedRaw = File.ReadAllText(Path.Combine(keysDir, "key-1.xml"));
+        Assert(storedRaw.StartsWith("enc:v1:", StringComparison.Ordinal), "DataProtection key not encrypted on disk");
+        Assert(!storedRaw.Contains("top-secret", StringComparison.Ordinal), "Plaintext leaked in DataProtection XML");
+
+        // Also drop a legacy plaintext XML file and confirm both load cleanly.
+        File.WriteAllText(Path.Combine(keysDir, "legacy.xml"), "<key id=\"k0\"><secret>old</secret></key>");
+        var all = repo.GetAllElements();
+        Assert(all.Count == 2, $"Expected 2 keys, got {all.Count}");
+        return Task.CompletedTask;
+    });
+
+    // 2. PKI & mTLS EKU / SAN validation
+    await TestAsync("CertificateManager enforces EKU (clientAuth vs serverAuth) and foreign CA rejection", () =>
+    {
+        var (clientCert, _, _) = certs.IssueClientCertificate("agent-client-1");
+        var (serverCert, _, _) = certs.IssueAgentServerCertificate("agent-srv-1", dnsNames: new[] { "node1.lan", "10.10.1.50" });
+
+        Assert(certs.ValidateClientCertificate(clientCert), "Valid client cert rejected");
+        Assert(!certs.ValidateClientCertificate(serverCert), "Server cert should NOT validate as clientAuth");
+        Assert(certs.ValidateServerCertificate(serverCert, "node1.lan"), "Valid DNS SAN rejected");
+        Assert(certs.ValidateServerCertificate(serverCert, "10.10.1.50"), "Valid IP SAN rejected");
+        Assert(!certs.ValidateServerCertificate(serverCert, "evil.lan"), "Mismatched host SAN accepted");
+        Assert(!certs.ValidateServerCertificate(clientCert, "agent-client-1"), "Client cert accepted as serverAuth");
+
+        // Foreign self-signed certificate must never validate against internal CA.
+        using var foreignKey = RSA.Create(2048);
+        var foreignReq = new CertificateRequest("CN=foreign", foreignKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        foreignReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }, false));
+        using var foreignCert = foreignReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        Assert(!CertificateManager.ValidateChainWithEku(foreignCert, certs.CaCertificate, "1.3.6.1.5.5.7.3.2"),
+            "Foreign CA certificate accepted");
+        return Task.CompletedTask;
+    });
+
+    // 3. Compose stack path containment, env_file isolation, stack-scoped secrets, and YAML limits
+    await TestAsync("ComposeStackService blocks path traversal and rooted stack names", async () =>
+    {
+        AssertThrows<ArgumentException>(() => compose.StackDirectory(".."), "dot-dot allowed");
+        AssertThrows<ArgumentException>(() => compose.StackDirectory("../certs"), "relative traversal allowed");
+        AssertThrows<ArgumentException>(() => compose.StackDirectory("/data/keys"), "rooted path allowed");
+        AssertThrows<ArgumentException>(() => compose.StackDirectory("..."), "dots-only allowed");
+        await AssertThrowsAsync<ArgumentException>(() => compose.DeleteAsync(".."), "DeleteAsync allowed ..");
+        await AssertThrowsAsync<ArgumentException>(() => compose.DeleteAsync("/data/keys"), "DeleteAsync allowed /data/keys");
+        await AssertThrowsAsync<ArgumentException>(() => compose.SaveAsync("...", "services: {}"), "SaveAsync allowed ...");
+    });
+
+    await TestAsync("ComposeStackService confines env_file inside stack directory and isolates stack secrets", async () =>
+    {
+        await compose.SaveAsync("app-a", "services:\n  web:\n    image: nginx:alpine\n");
+        var escapingRooted = new ComposeService { Name = "web", EnvFiles = new List<string> { "/etc/passwd" } };
+        await AssertThrowsAsync<InvalidOperationException>(
+            () => compose.ResolveEnvironmentAsync(escapingRooted, stackName: "app-a"),
+            "Rooted env_file allowed");
+
+        var escapingRel = new ComposeService { Name = "web", EnvFiles = new List<string> { "../../.master.key" } };
+        await AssertThrowsAsync<InvalidOperationException>(
+            () => compose.ResolveEnvironmentAsync(escapingRel, stackName: "app-a"),
+            "Traversal env_file allowed");
+
+        await compose.SetSecretAsync("SHARED_KEY", "global-val");
+        await compose.SetStackSecretAsync("app-a", "SHARED_KEY", "scoped-a-val");
+        Assert(await compose.GetSecretAsync("SHARED_KEY", stackName: "app-a") == "scoped-a-val", "Stack A secret mismatch");
+        Assert(await compose.GetSecretAsync("SHARED_KEY", stackName: "app-b") == "global-val", "Stack A overwrote global/Stack B secret");
+    });
+
+    await TestAsync("ComposeParser enforces max YAML size limit", () =>
+    {
+        var huge = new string('a', (1024 * 1024) + 64);
+        AssertThrows<InvalidOperationException>(() => parser.Parse(huge, "huge"), "Oversized YAML accepted");
+        return Task.CompletedTask;
+    });
+
+    // 4. SAML IdP SP allowlist & AudienceRestriction
+    await TestAsync("SamlIdpService rejects unregistered/HTTP ACS URLs and enforces AudienceRestriction", async () =>
+    {
+        var idp = new SamlIdpService(store, certs, vault, loggerFactory.CreateLogger<SamlIdpService>());
+        await store.SetConfigObjectAsync("saml.idp", new SamlIdpConfig
+        {
+            Enabled = true,
+            EntityId = "https://test.dock.lan/saml/idp",
+            SsoUrl = "https://test.dock.lan/api/saml/idp/sso",
+            AllowedSps = new List<SamlAllowedSp>
+            {
+                new() { EntityId = "https://grafana.lan/saml", AcsUrl = "https://grafana.lan/login/saml" }
+            }
+        });
+        await idp.ReloadAsync();
+
+        Assert(idp.ValidateSpTarget("https://attacker.example/steal", null) is null, "Unregistered ACS accepted");
+        Assert(idp.ValidateSpTarget("http://grafana.lan/login/saml", null) is null, "Non-HTTPS ACS accepted");
+        Assert(idp.ValidateSpTarget("javascript:alert(1)", null) is null, "javascript: ACS accepted");
+        Assert(idp.ValidateSpTarget("https://grafana.lan/login/saml", "https://wrong-sp") is null, "Mismatched EntityId accepted");
+
+        var matched = idp.ValidateSpTarget("https://grafana.lan/login/saml", "https://grafana.lan/saml");
+        Assert(matched is not null, "Valid registered SP rejected");
+
+        var b64 = idp.BuildSignedResponse(matched!.AcsUrl, matched.EntityId, null, "alice@lan",
+            new Dictionary<string, string> { ["email"] = "alice@lan" });
+        var xml = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+        Assert(xml.Contains("<Audience>https://grafana.lan/saml</Audience>", StringComparison.Ordinal), "Missing AudienceRestriction");
+        Assert(!xml.Contains("InResponseTo=\"\"", StringComparison.Ordinal), "Emitted empty InResponseTo attribute");
+    });
+
+    // 5. SAML SP deflate bomb, XXE guard, and durable SQLite replay protection
+    await TestAsync("SamlSpService blocks deflate bombs and XXE, and replay protector persists across restarts", () =>
+    {
+        // Build a >512 KB compressed deflate payload (1 MB of zeros compresses to ~1 KB).
+        using var ms = new MemoryStream();
+        using (var deflate = new DeflateStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            var zeros = new byte[1024 * 1024];
+            deflate.Write(zeros, 0, zeros.Length);
+        }
+        var bomb = Convert.ToBase64String(ms.ToArray());
+        AssertThrows<InvalidOperationException>(() => SamlSpService.DecodeRedirect(bomb), "Deflate bomb accepted");
+
+        var xxe = "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><root>&xxe;</root>";
+        AssertThrows<System.Xml.XmlException>(() => SamlSpService.GuardXml(xxe), "XXE DTD accepted");
+
+        var replay1 = new SamlAssertionReplayProtector(store, loggerFactory.CreateLogger<SamlAssertionReplayProtector>());
+        var exp = DateTimeOffset.UtcNow.AddMinutes(5);
+        Assert(replay1.RecordResponseId("resp-unique-1", "https://idp.example", exp), "First response id rejected");
+        Assert(!replay1.RecordResponseId("resp-unique-1", "https://idp.example", exp), "In-memory replay allowed");
+
+        // Fresh instance simulates a server restart: durable SQLite must still reject the replay.
+        var replay2 = new SamlAssertionReplayProtector(store, loggerFactory.CreateLogger<SamlAssertionReplayProtector>());
+        Assert(replay2.TryFind("resp:resp-unique-1"), "Durable TryFind missed replayed response");
+        Assert(!replay2.RecordResponseId("resp-unique-1", "https://idp.example", exp), "Cross-restart replay allowed");
+        return Task.CompletedTask;
+    });
+
+    // 6. External identity auto-linking & TOTP staged setup + replay guard
+    await TestAsync("ExternalIdentityService blocks Local Admin auto-link and unverified email linking", async () =>
+    {
+        var auth = new AuthService(store, vault, loggerFactory.CreateLogger<AuthService>());
+        var admin = await auth.EnsureBootstrapAdminAsync("admin@local.lan", "StrongPass123!");
+        Assert(admin is not null, "Bootstrap admin not created");
+
+        var ext = new ExternalIdentityService(store, loggerFactory.CreateLogger<ExternalIdentityService>());
+        await AssertThrowsAsync<InvalidOperationException>(
+            () => ext.ResolveAsync(IdentityProvider.Microsoft, "admin@local.lan", "Attacker", emailVerified: true),
+            "External login linked into local Admin");
+
+        var viewer = new User
+        {
+            Username = "bob",
+            Email = "bob@local.lan",
+            Role = UserRole.Viewer,
+            Provider = IdentityProvider.Local,
+            Approved = true
+        };
+        await store.UpsertUserAsync(viewer);
+        await AssertThrowsAsync<InvalidOperationException>(
+            () => ext.ResolveAsync(IdentityProvider.Google, "bob@local.lan", "Bob", emailVerified: false),
+            "Unverified email linked into local account");
+    });
+
+    await TestAsync("AuthService stages TOTP safely and rejects replayed TOTP codes", () =>
+    {
+        var auth = new AuthService(store, vault, loggerFactory.CreateLogger<AuthService>());
+        var secret = TotpService.GenerateSecret();
+        auth.StageTotpSetup(42, secret);
+        Assert(auth.GetStagedTotpSecret(42) == secret, "Staged TOTP secret missing");
+
+        var protectedSecret = vault.ProtectSecret(secret)!;
+        var code = TotpService.ComputeCode(secret, DateTimeOffset.UtcNow);
+        Assert(auth.ValidateTotpWithReplayGuard(42, protectedSecret, code), "Fresh TOTP code rejected");
+        Assert(!auth.ValidateTotpWithReplayGuard(42, protectedSecret, code), "Replayed TOTP code accepted");
+        return Task.CompletedTask;
+    });
+
+    // 7. Registry credential isolation
+    await TestAsync("GetRegistryForHostAsync never leaks private credentials to unmatched registries", async () =>
+    {
+        await store.UpsertRegistryAsync(new Registry
+        {
+            Name = "Corp GHCR",
+            Url = "https://ghcr.io",
+            Username = "corp",
+            EncryptedPassword = vault.EncryptString("ghp_secret"),
+            IsDefault = true
+        });
+        Assert(await store.GetRegistryForHostAsync("ghcr.io") is not null, "Exact registry match failed");
+        Assert(await store.GetRegistryForHostAsync("untrusted.registry.example") is null, "Leaked default registry to unrelated host");
+        Assert(await store.GetRegistryForHostAsync("io") is null, "Substring registry match leaked credentials");
+    });
+
+    // 8. UrlSecurity SSRF & URL scheme validation
+    await TestAsync("UrlSecurity blocks javascript: schemes, cloud metadata, and private/loopback SSRF", async () =>
+    {
+        Assert(UrlSecurity.IsSafeHttpUrl("https://app.example.com"), "Valid HTTPS rejected");
+        Assert(!UrlSecurity.IsSafeHttpUrl("javascript:alert(1)"), "javascript: accepted");
+        Assert(!UrlSecurity.IsSafeHttpUrl("data:text/html,hi"), "data: accepted");
+        Assert(!UrlSecurity.IsSafeHttpUrl("http://app.example.com", requireHttps: true), "HTTP accepted when HTTPS required");
+
+        var (imdsOk, _) = await UrlSecurity.ValidateOutboundUrlAsync("http://169.254.169.254/latest/meta-data/", allowPrivateNetworks: true);
+        Assert(!imdsOk, "Cloud metadata IP allowed");
+        var (loopOk, _) = await UrlSecurity.ValidateOutboundUrlAsync("http://127.0.0.1:8080/compose.yml", allowPrivateNetworks: false);
+        Assert(!loopOk, "Loopback allowed for public import");
+        var (lanOk, _) = await UrlSecurity.ValidateOutboundUrlAsync("http://10.10.1.5:8080/hook", allowPrivateNetworks: true);
+        Assert(lanOk, "Private LAN webhook blocked when allowPrivateNetworks=true");
+    });
+
+    // 9. MCP Scopes enforcement
+    await TestAsync("McpScopes enforces target isolation and independent delete grants", () =>
+    {
+        var scopes = McpScopes.Parse("stack:write:app-*;container:read:web-1");
+        Assert(scopes.Allows("stack", "write", "app-prod"), "Glob target denied");
+        Assert(scopes.Allows("stack", "read", "app-prod"), "write should imply read");
+        Assert(!scopes.Allows("stack", "delete", "app-prod"), "write must NOT imply delete");
+        Assert(!scopes.Allows("stack", "write", "other"), "Out-of-scope target allowed");
+        Assert(scopes.Allows("container", "read", "web-1"), "Container read denied");
+        Assert(!scopes.Allows("container", "write", "web-1"), "Container write allowed on read scope");
+        return Task.CompletedTask;
+    });
+
+    Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
+    Environment.ExitCode = failed == 0 ? 0 : 1;
+}
+finally
+{
+    try { Directory.Delete(tempRoot, recursive: true); } catch { /* best effort cleanup */ }
+}

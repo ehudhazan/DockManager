@@ -4,7 +4,7 @@ title: Delivered implementation
 description: What was actually built and verified for eh.DockManager, the generated file set, runtime behaviours exercised, and the deviations from PROMPT.md discovered during the build.
 tags: [status, implementation, build, deviations]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T16:58:52Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-27T22:16:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -458,6 +458,86 @@ and rejected an empty batch with `400`; `GET /api/portal/apps` showed the new `m
 audit list recorded `portal.bulk_add` (actor `admin`). `dotnet build` (0 errors),
 `npm run typecheck`, `npm run build` and `npm test` (38 checks) pass. No `verified` entry was added —
 self-run checks are not independent verification.
+
+# Fifteenth pass — comprehensive security hardening
+
+Audited the full server and client codebase and remediated 17 security issues across transport/mTLS,
+authentication/SSO, authorization, path containment, secret storage, SSRF/DoS, and browser protections:
+
+* **Remote Docker agent & client mTLS** — `EhAgent` (`Program.cs`) no longer accepts arbitrary
+  system-CA certificates (`SslPolicyErrors.None`), fails closed without `--tls-ca`, and requires the
+  `clientAuth` EKU (`1.3.6.1.5.5.7.3.2`). `DockerSocketClient` (`BuildHandler` and
+  `OpenRawConnectionAsync`) now uses `CertificateManager.ValidateServerCertificate`, enforcing the
+  internal root CA, `serverAuth` EKU (`1.3.6.1.5.5.7.3.1`), and target host/IP SAN match.
+* **Compose stack path containment & `env_file` isolation** — `ComposeStackService.StackDirectory`
+  validates stack names against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` and enforces canonical prefix
+  containment under `/data/stacks/` (closing arbitrary directory deletion/read via `..` or rooted
+  paths across REST and MCP). `ResolveEnvironmentAsync` confines `env_file` paths inside the stack's
+  own directory, and `ComposeParser` caps YAML size (1 MB) and merge-key recursion depth (32).
+* **SAML 2.0 SP & IdP** — `SamlIdpConfig` gained `AllowedSps` (exact `https://` ACS allowlist);
+  `/api/saml/idp/sso` parses `AuthnRequest`, rejects unregistered ACS URLs, enforces
+  `<AudienceRestriction>`, and uses a per-request CSP nonce script. `/api/auth/saml2/login` derives
+  the ACS URL from `PortalDomain` and DataProtection-encrypts `__Host-eh_saml_req`; `/api/auth/saml2/acs`
+  enforces `InResponseTo` matching, bounded deflate/base64 decoding (512 KB), and fail-closed durable
+  replay checks backed by SQLite (`HasSamlAssertionAsync`).
+* **OIDC & external identity linking** — `AddOidcProvider` decrypts `ClientSecret`, supports
+  Microsoft `TenantId`, requires `email_verified`, and replaces `ctx.Principal` with
+  `AuthService.BuildPrincipal(user, scheme)`. `ExternalIdentityService.ResolveAsync` blocks
+  automatic external linking into local `Admin` accounts and requires verified email before linking.
+* **CSRF, CSWSH & CSP** — added same-origin `Origin` / `Sec-Fetch-Site` enforcement for `/ws/*` and
+  state-changing `/api/*` routes (blocking same-site subdomain attacks from `*.<portalDomain>`),
+  audited `/ws/exec` and `/ws/k8s-exec`, added `Content-Security-Policy` on control-plane responses,
+  validated `http(s)` schemes for `PortalApp.ExternalUrl`/`Icon` (with `noopener,noreferrer` in
+  `App.tsx`), and sent `X-Requested-With: eh-dockmanager` from `api.ts`.
+* **Auth & access control** — added per-IP rate limiting (`auth`: 20/min, `mcp`: 120/min); staged
+  TOTP setup in memory so initiating setup never disables active 2FA; added TOTP replay step tracking
+  and current-code confirmation on `/api/auth/totp/disable` (with a confirmation modal in
+  `SecurityAndSsoView`); enforced `UserId`/`UserHandle` checks in `PasskeyService`; restricted
+  `/api/events/stream` to `eh-admin` and `/api/system/info` to `eh-authenticated`; fixed
+  `/api/portal/landing` SSO visibility and non-admin metadata redaction; moved
+  `ServerlessWakeMiddleware` after authentication/authorization with `app.Auth` enforcement.
+* **Secrets, registries, SSRF & DoS** — encrypted `TotpSecret`, `DockerHost.ClientKeyPem`,
+  `KubeCluster` credentials, `Webhook.Secret`, `OidcProviderConfig.ClientSecret`, and `SamlSpConfig`
+  PFX/password via `CryptoVault.ProtectSecret`/`UnprotectSecret` (`enc:v1:` prefix with legacy
+  fallback), redacted `GET /api/security/saml/sp`, fixed `WebhookNotifier` secret decryption,
+  created key/PFX files atomically with mode `0600` and master-key-derived PFX passwords, encrypted
+  ASP.NET Core DataProtection keys at rest via `VaultXmlRepository`, removed cross-registry fallback
+  in `GetRegistryForHostAsync`, bounded `MaxRequestBodySize` (10 MB default, 64 MB archive upload)
+  and archive read/write streams, added `UrlSecurity.ValidateOutboundUrlAsync` on `/api/stacks/import`
+  and webhooks, and fixed `PrecompressedStaticMiddleware` trailing-separator prefix checking.
+* **MCP scoping** — `save_stack_secret` now writes to stack-scoped `secret:<stack>:<key>` keys;
+  target-limited container/exec tools resolve canonical container names/IDs before authorizing.
+
+Verified: `dotnet build` (0 errors), `npm run typecheck`, `npm run build`, `npm test` (38 checks),
+`./build.sh --no-push` (`2026.11.27.11`), and live checks against the running container via `curl`
+and Chrome DevTools MCP (`https://10.10.1.94/#portal`, `#security`, `#dashboard` — zero console/CSP
+errors, same-origin WebSocket exec audited, TOTP disable modal verified, anonymous/CSRF/CSWSH/SSRF/
+SAML-IdP/SAML-SP/path-traversal controls all returning the expected 400/401/403/-32603 responses).
+No `verified` entry was added (self-run checks are not independent verification).
+
+# Sixteenth pass — SSO management UI, password rotation, and server security test suite
+
+* **Self-service password rotation** — added rate-limited `POST /api/auth/password` (`Program.cs`,
+  requiring current password + current TOTP code when 2FA is active, minimum 8 chars, audited as
+  `auth.password.change`) and a **Change password** card in Security & SSO (`App.tsx`/`api.ts`).
+* **SSO UI** — extended **Google / Microsoft OIDC** in Security & SSO with provider tabs and a
+  Microsoft **Tenant ID** field (`tenantId`, pinning Entra ID to a single tenant instead of
+  `/common`), added an `Enabled` toggle to **SAML 2.0 Service Provider**, and added a full
+  **SAML 2.0 Identity Provider** card with an editable **Allowed Service Providers (`allowedSps`)**
+  list (`Entity ID` + `https://` `ACS URL`).
+* **Server security regression test suite** — new zero-dependency .NET 11 console runner at
+  `tests/eh.DockManager.Server.Tests/` (13 automated checks covering `CryptoVault`,
+  `VaultXmlRepository`, `CertificateManager` EKU/SAN/foreign-CA checks, `ComposeStackService` path
+  containment + `env_file` + stack secret isolation, `ComposeParser` size limits, `SamlIdpService`
+  SP allowlist & `AudienceRestriction`, `SamlSpService` deflate-bomb/XXE + durable SQLite replay
+  protection, `ExternalIdentityService` local-Admin protection, `AuthService` TOTP staging/replay,
+  `GetRegistryForHostAsync` host isolation, `UrlSecurity` SSRF/scheme validation, and `McpScopes`).
+  Added `<InternalsVisibleTo>` in `eh.DockManager.Server.csproj` and excluded `tests` from
+  `.dockerignore`.
+
+Verified: `dotnet build` (0 errors), `dotnet run --project tests/eh.DockManager.Server.Tests` (13/13
+passed), `npm run typecheck`, `npm run build`, and `npm test` (38/38 passed). No `verified` entry
+was added (self-run checks are not independent verification).
 
 # Notes
 

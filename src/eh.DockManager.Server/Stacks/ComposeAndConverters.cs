@@ -77,19 +77,25 @@ public sealed class ComposeParser
         .WithNamingConvention(NullNamingConvention.Instance)
         .Build();
 
+    private const int MaxYamlBytes = 1024 * 1024;
+    private const int MaxMergeDepth = 32;
+
     public ComposeDocument Parse(string yaml, string defaultName = "stack")
     {
+        if (yaml is not null && Encoding.UTF8.GetByteCount(yaml) > MaxYamlBytes)
+            throw new InvalidOperationException($"Compose YAML exceeds the {MaxYamlBytes / 1024} KB limit.");
+
         Dictionary<object, object>? root;
         try
         {
-            root = _deserializer.Deserialize<Dictionary<object, object>>(yaml);
+            root = _deserializer.Deserialize<Dictionary<object, object>>(yaml ?? string.Empty);
         }
         catch (Exception ex)
         {
             throw new InvalidOperationException($"Invalid compose YAML: {ex.Message}", ex);
         }
 
-        var doc = new ComposeDocument { RawYaml = yaml, Name = defaultName };
+        var doc = new ComposeDocument { RawYaml = yaml ?? string.Empty, Name = defaultName };
         if (root is null) return doc;
 
         if (root.TryGetValue("name", out var n) && n is string nameStr && !string.IsNullOrWhiteSpace(nameStr))
@@ -119,9 +125,11 @@ public sealed class ComposeParser
         return new List<string>();
     }
 
-    /// <summary>Resolves YAML merge keys (<c>&lt;&lt;</c>) recursively after alias expansion.</summary>
-    private static Dictionary<object, object> ResolveMerge(object? value)
+    /// <summary>Resolves YAML merge keys (<c>&lt;&lt;</c>) recursively with a strict depth cap.</summary>
+    private static Dictionary<object, object> ResolveMerge(object? value, int depth = 0)
     {
+        if (depth > MaxMergeDepth)
+            throw new InvalidOperationException("YAML merge depth limit exceeded.");
         if (value is not IDictionary<object, object> source) return new Dictionary<object, object>();
 
         var result = new Dictionary<object, object>();
@@ -131,10 +139,10 @@ public sealed class ComposeParser
             var key = kv.Key.ToString();
             if (key != "<<") continue;
             if (kv.Value is IDictionary<object, object> mergeMap)
-                foreach (var mk in ResolveMerge(mergeMap)) result[mk.Key] = mk.Value;
+                foreach (var mk in ResolveMerge(mergeMap, depth + 1)) result[mk.Key] = mk.Value;
             else if (kv.Value is IEnumerable<object> mergeList)
                 foreach (var item in mergeList)
-                    foreach (var mk in ResolveMerge(item)) result[mk.Key] = mk.Value;
+                    foreach (var mk in ResolveMerge(item, depth + 1)) result[mk.Key] = mk.Value;
         }
         foreach (var kv in source)
         {
@@ -306,7 +314,27 @@ public sealed class ComposeStackService
         Directory.CreateDirectory(_stacksDir);
     }
 
-    public string StackDirectory(string name) => Path.Combine(_stacksDir, name);
+    private static readonly Regex SafeStackNameRegex = new("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", RegexOptions.Compiled);
+
+    private string ValidateStackName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Stack name is required.", nameof(name));
+        var trimmed = name.Trim();
+        if (trimmed is "." or ".." || trimmed.Contains("..", StringComparison.Ordinal)
+            || trimmed.Contains('/') || trimmed.Contains('\\')
+            || !SafeStackNameRegex.IsMatch(trimmed))
+        {
+            throw new ArgumentException($"Invalid stack name '{name}'.", nameof(name));
+        }
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_stacksDir)) + Path.DirectorySeparatorChar;
+        var resolved = Path.GetFullPath(Path.Combine(_stacksDir, trimmed));
+        if (!resolved.StartsWith(root, StringComparison.Ordinal))
+            throw new ArgumentException($"Stack path escapes stacks root for '{name}'.", nameof(name));
+        return trimmed;
+    }
+
+    public string StackDirectory(string name) => Path.Combine(_stacksDir, ValidateStackName(name));
     public string ComposePath(string name) => Path.Combine(StackDirectory(name), "compose.yaml");
     public string EnvPath(string name) => Path.Combine(StackDirectory(name), ".env");
 
@@ -353,6 +381,7 @@ public sealed class ComposeStackService
 
     public async Task DeleteAsync(string name, CancellationToken ct = default)
     {
+        name = ValidateStackName(name);
         var dir = StackDirectory(name);
         if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         await _store.DeleteStackAsync(name, ct).ConfigureAwait(false);
@@ -363,7 +392,12 @@ public sealed class ComposeStackService
         var sb = new StringBuilder(name.Length);
         foreach (var c in name)
             sb.Append(char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '-');
-        return sb.ToString().Trim('-', '.');
+        var cleaned = sb.ToString().Trim('-', '.');
+        while (cleaned.Contains("..", StringComparison.Ordinal))
+            cleaned = cleaned.Replace("..", "-", StringComparison.Ordinal);
+        if (cleaned.Length == 0 || !SafeStackNameRegex.IsMatch(cleaned))
+            throw new ArgumentException($"Invalid stack name '{name}'.", nameof(name));
+        return cleaned;
     }
 
     // ── Secret vault substitution ─────────────────────────────────────────
@@ -371,21 +405,40 @@ public sealed class ComposeStackService
     public Task SetSecretAsync(string secretName, string plaintext, CancellationToken ct = default)
         => _store.SetConfigAsync("secret:" + secretName, _vault.EncryptString(plaintext), ct);
 
-    public async Task<string?> GetSecretAsync(string secretName, CancellationToken ct = default)
+    /// <summary>Stores a secret scoped to one stack so target-limited keys cannot overwrite another stack's secrets.</summary>
+    public Task SetStackSecretAsync(string stackName, string secretName, string plaintext, CancellationToken ct = default)
     {
+        var valid = ValidateStackName(stackName);
+        return _store.SetConfigAsync($"secret:{valid}:{secretName}", _vault.EncryptString(plaintext), ct);
+    }
+
+    public async Task<string?> GetSecretAsync(string secretName, CancellationToken ct = default, string? stackName = null)
+    {
+        if (!string.IsNullOrWhiteSpace(stackName))
+        {
+            var scoped = await _store.GetConfigAsync($"secret:{ValidateStackName(stackName)}:{secretName}", ct)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(scoped)) return _vault.DecryptOrNull(scoped);
+        }
         var enc = await _store.GetConfigAsync("secret:" + secretName, ct).ConfigureAwait(false);
         return _vault.DecryptOrNull(enc);
     }
 
-    /// <summary>Resolves <c>${VAULT:NAME}</c> (and legacy <c>${NAME}</c> env fallbacks) in memory only.</summary>
+    /// <summary>Resolves <c>${VAULT:NAME}</c> and stack-local <c>env_file</c> entries in memory only.</summary>
     public async Task<Dictionary<string, string>> ResolveEnvironmentAsync(ComposeService service,
-        CancellationToken ct = default)
+        CancellationToken ct = default, string? stackName = null)
     {
         var result = new Dictionary<string, string>(service.Environment);
+        var ownerStack = !string.IsNullOrWhiteSpace(stackName) ? stackName : service.Name;
+        var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(StackDirectory(ownerStack)));
+        var dirPrefix = dir + Path.DirectorySeparatorChar;
         foreach (var file in service.EnvFiles)
         {
-            var dir = StackDirectory(service.Name);
-            var path = Path.IsPathRooted(file) ? file : Path.Combine(dir, file);
+            if (string.IsNullOrWhiteSpace(file) || Path.IsPathRooted(file))
+                throw new InvalidOperationException($"env_file '{file}' must be a relative path inside the stack directory.");
+            var path = Path.GetFullPath(Path.Combine(dir, file));
+            if (!path.StartsWith(dirPrefix, StringComparison.Ordinal))
+                throw new InvalidOperationException($"env_file '{file}' escapes the stack directory.");
             if (!File.Exists(path)) continue;
             foreach (var line in await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false))
             {
@@ -402,7 +455,7 @@ public sealed class ComposeStackService
             var match = Regex.Match(value, @"^\$\{VAULT:([A-Za-z0-9_\-.]+)\}$");
             if (match.Success)
             {
-                result[key] = await GetSecretAsync(match.Groups[1].Value, ct).ConfigureAwait(false)
+                result[key] = await GetSecretAsync(match.Groups[1].Value, ct, ownerStack).ConfigureAwait(false)
                               ?? throw new InvalidOperationException($"Vault secret '{match.Groups[1].Value}' is missing.");
             }
         }
@@ -434,7 +487,7 @@ public sealed class ComposeStackService
                     continue;
 
                 var containerName = service.ContainerName ?? $"{name}-{service.Name}";
-                var environment = await ResolveEnvironmentAsync(service, ct).ConfigureAwait(false);
+                var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
 
                 string? imageId = null;
                 if (!string.IsNullOrEmpty(service.Image))

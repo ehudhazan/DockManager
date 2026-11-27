@@ -33,10 +33,12 @@ import type {
 } from './types';
 import type { YamlIssue } from './yaml';
 
-const jsonHeaders = { 'Content-Type': 'application/json' };
+const jsonHeaders = { 'Content-Type': 'application/json', 'X-Requested-With': 'eh-dockmanager' };
 
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, { credentials: 'same-origin', ...init });
+  const headers = new Headers(init.headers);
+  if (!headers.has('X-Requested-With')) headers.set('X-Requested-With', 'eh-dockmanager');
+  const response = await fetch(path, { credentials: 'same-origin', ...init, headers });
   const text = await response.text();
   const body = text.length > 0 ? safeParse(text) : undefined;
   if (!response.ok) {
@@ -48,7 +50,9 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 /** Raw-text request for endpoints that return YAML/plain text rather than JSON. */
 async function reqText(path: string, init: RequestInit = {}): Promise<string> {
-  const response = await fetch(path, { credentials: 'same-origin', ...init });
+  const headers = new Headers(init.headers);
+  if (!headers.has('X-Requested-With')) headers.set('X-Requested-With', 'eh-dockmanager');
+  const response = await fetch(path, { credentials: 'same-origin', ...init, headers });
   const body = await response.text();
   if (!response.ok) throw new Error(body || `${response.status} ${response.statusText}`);
   return body;
@@ -79,9 +83,11 @@ export const api = {
       totpCode
     }),
   logout: () => post<{ ok: boolean }>('/api/auth/logout'),
+  changePassword: (currentPassword: string, newPassword: string, totpCode?: string) =>
+    post<{ updated: boolean }>('/api/auth/password', { currentPassword, newPassword, totpCode }),
   totpSetup: () => post<{ secret: string; otpauthUri: string; qrSvg: string }>('/api/auth/totp/setup'),
   totpEnable: (code: string) => post<{ enabled: boolean }>('/api/auth/totp/enable', { code }),
-  totpDisable: () => post<{ enabled: boolean }>('/api/auth/totp/disable'),
+  totpDisable: (code?: string) => post<{ enabled: boolean }>('/api/auth/totp/disable', { code }),
   passkeys: () => get<PasskeyInfo[]>('/api/auth/passkey/list'),
   passkeyRegisterBegin: () => post<{ flowId: string; options: unknown }>('/api/auth/passkey/register/begin'),
   passkeyRegisterComplete: (flowId: string, credential: string, name: string) =>
@@ -276,7 +282,7 @@ export const api = {
 
   // ── SSO configuration ───────────────────────────────────────────────────
   oidcProvider: (provider: string) =>
-    get<{ provider: string; enabled: boolean; clientId: string; authority?: string; displayName?: string; hasSecret: boolean }>(
+    get<{ provider: string; enabled: boolean; clientId: string; authority?: string; tenantId?: string; displayName?: string; hasSecret: boolean }>(
       `/api/security/oidc/${provider}`
     ),
   saveOidcProvider: (provider: string, payload: Record<string, unknown>) =>

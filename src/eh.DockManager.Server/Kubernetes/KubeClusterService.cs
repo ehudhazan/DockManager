@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Models;
+using eh.DockManager.Server.Security;
 using k8s;
 using k8s.Models;
 using YamlDotNet.Serialization;
@@ -18,27 +19,31 @@ namespace eh.DockManager.Server.Kubernetes;
 /// </summary>
 public sealed class KubeClusterService
 {
+    private const int MaxManifestBytes = 2 * 1024 * 1024;
     private readonly SqliteWalStore _store;
+    private readonly CryptoVault _vault;
     private readonly ILogger<KubeClusterService> _log;
     private readonly IDeserializer _yaml = new DeserializerBuilder().Build();
 
-    public KubeClusterService(SqliteWalStore store, ILogger<KubeClusterService> log)
+    public KubeClusterService(SqliteWalStore store, CryptoVault vault, ILogger<KubeClusterService> log)
     {
         _store = store;
+        _vault = vault;
         _log = log;
     }
 
     public IKubernetes BuildClient(KubeCluster cluster)
     {
-        var config = BuildConfiguration(cluster);
+        var config = BuildConfiguration(cluster, _vault);
         return new k8s.Kubernetes(config);
     }
 
-    public static KubernetesClientConfiguration BuildConfiguration(KubeCluster cluster)
+    public static KubernetesClientConfiguration BuildConfiguration(KubeCluster cluster, CryptoVault? vault = null)
     {
-        if (!string.IsNullOrWhiteSpace(cluster.KubeConfigYaml))
+        var kubeYaml = vault is not null ? vault.UnprotectSecret(cluster.KubeConfigYaml) : cluster.KubeConfigYaml;
+        if (!string.IsNullOrWhiteSpace(kubeYaml))
         {
-            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(cluster.KubeConfigYaml));
+            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(kubeYaml));
             return KubernetesClientConfiguration.BuildConfigFromConfigFile(stream,
                 string.IsNullOrWhiteSpace(cluster.Context) ? null! : cluster.Context, null!);
         }
@@ -48,7 +53,8 @@ public sealed class KubeClusterService
             Host = cluster.ServerUrl,
             SkipTlsVerify = false
         };
-        if (!string.IsNullOrWhiteSpace(cluster.Token)) config.AccessToken = cluster.Token;
+        var token = vault is not null ? vault.UnprotectSecret(cluster.Token) : cluster.Token;
+        if (!string.IsNullOrWhiteSpace(token)) config.AccessToken = token;
         if (!string.IsNullOrWhiteSpace(cluster.CaCertPem))
         {
             var collection = new X509Certificate2Collection();
@@ -57,21 +63,29 @@ public sealed class KubeClusterService
             config.SslCaCerts = collection;
         }
         if (!string.IsNullOrWhiteSpace(cluster.ClientCertPem)) config.ClientCertificateData = cluster.ClientCertPem;
-        if (!string.IsNullOrWhiteSpace(cluster.ClientKeyPem)) config.ClientCertificateKeyData = cluster.ClientKeyPem;
+        var keyPem = vault is not null ? vault.UnprotectSecret(cluster.ClientKeyPem) : cluster.ClientKeyPem;
+        if (!string.IsNullOrWhiteSpace(keyPem)) config.ClientCertificateKeyData = keyPem;
         return config;
     }
 
     private static IEnumerable<string> SplitPem(string pem)
     {
-        var marker = "-----END CERTIFICATE-----";
-        int index = 0;
-        while ((index = pem.IndexOf(marker, index, StringComparison.Ordinal)) >= 0)
+        const string beginMarker = "-----BEGIN CERTIFICATE-----";
+        const string endMarker = "-----END CERTIFICATE-----";
+        int cursor = 0;
+        bool yielded = false;
+        while (true)
         {
-            var end = index + marker.Length;
-            yield return pem[index..end];
-            index = end;
+            var start = pem.IndexOf(beginMarker, cursor, StringComparison.Ordinal);
+            if (start < 0) break;
+            var end = pem.IndexOf(endMarker, start, StringComparison.Ordinal);
+            if (end < 0) break;
+            var stop = end + endMarker.Length;
+            yielded = true;
+            yield return pem[start..stop];
+            cursor = stop;
         }
-        if (index == 0) yield return pem;
+        if (!yielded) yield return pem;
     }
 
     public async Task<bool> TestAsync(KubeCluster cluster, CancellationToken ct = default)
@@ -364,7 +378,9 @@ public sealed class KubeClusterService
     /// <summary>Converts a YAML document into a <see cref="JsonNode"/> using YamlDotNet.</summary>
     public JsonNode YamlToJson(string yaml)
     {
-        var root = _yaml.Deserialize<object?>(yaml);
+        if (yaml is not null && Encoding.UTF8.GetByteCount(yaml) > MaxManifestBytes)
+            throw new InvalidOperationException($"Kubernetes manifest exceeds the {MaxManifestBytes / 1024} KB limit.");
+        var root = _yaml.Deserialize<object?>(yaml ?? string.Empty);
         return ToNode(root) ?? new JsonObject();
     }
 

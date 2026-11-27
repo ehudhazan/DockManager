@@ -4,11 +4,13 @@ using System.Net.Security;
 using System.Net.WebSockets;
 using System.Security.Authentication;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 using System.Web;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
@@ -22,6 +24,9 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.Extensions.Logging;
 using Yarp.ReverseProxy;
@@ -68,7 +73,7 @@ Directory.CreateDirectory(EhConstants.KeysDir);
 var bootstrapLoggerFactory = LoggerFactory.Create(b =>
     b.AddSimpleConsole(o => o.SingleLine = true).SetMinimumLevel(LogLevel.Information));
 var vault = new CryptoVault(EhConstants.MasterKeyPath);
-var certificateManager = new CertificateManager(bootstrapLoggerFactory.CreateLogger<CertificateManager>());
+var certificateManager = new CertificateManager(bootstrapLoggerFactory.CreateLogger<CertificateManager>(), vault: vault);
 var store = new SqliteWalStore(EhConstants.DbPath);
 await store.InitializeAsync();
 
@@ -78,11 +83,43 @@ builder.Services.AddSingleton(vault);
 builder.Services.AddSingleton(certificateManager);
 builder.Services.AddSingleton(store);
 
-// Persist DataProtection keys under /data so cookie sessions survive restarts on a read-only rootfs.
+// Persist DataProtection keys encrypted under /data/keys so cookie sessions survive restarts on a read-only rootfs.
 builder.Services.AddDataProtection()
-    .PersistKeysToFileSystem(new DirectoryInfo(EhConstants.KeysDir))
     .SetApplicationName("eh.DockManager");
+builder.Services.Configure<KeyManagementOptions>(o =>
+    o.XmlRepository = new VaultXmlRepository(EhConstants.KeysDir, vault));
+
+// Per-IP rate limiting on authentication and MCP endpoints to deter online brute force.
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.OnRejected = async (ctx, ct) =>
+    {
+        ctx.HttpContext.Response.ContentType = "application/json";
+        await ctx.HttpContext.Response.WriteAsync("{\"error\":\"Too many requests. Try again shortly.\"}", ct);
+    };
+    o.AddPolicy("auth", httpCtx => RateLimitPartition.GetFixedWindowLimiter(
+        httpCtx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 20,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
+    o.AddPolicy("mcp", httpCtx => RateLimitPartition.GetFixedWindowLimiter(
+        httpCtx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 120,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
+});
+
 builder.Services.AddHttpClient();
+builder.Services.AddHttpClient("import")
+    .ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(15))
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient("saml").ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient("osv");
 builder.Services.AddHttpClient("webhook").ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(15));
@@ -189,11 +226,16 @@ authBuilder.AddCookie("eh.cookie", o =>
 void AddOidcProvider(OidcProviderConfig config, string scheme, string authority, string[] scopes)
 {
     if (!config.Enabled || string.IsNullOrWhiteSpace(config.ClientId)) return;
+    var resolvedAuthority = !string.IsNullOrWhiteSpace(config.Authority)
+        ? config.Authority
+        : (scheme == "microsoft" && !string.IsNullOrWhiteSpace(config.TenantId)
+            ? $"https://login.microsoftonline.com/{config.TenantId.Trim()}/v2.0"
+            : authority);
     authBuilder.AddOpenIdConnect(scheme, config.DisplayName ?? scheme, o =>
     {
-        o.Authority = config.Authority ?? authority;
+        o.Authority = resolvedAuthority;
         o.ClientId = config.ClientId;
-        o.ClientSecret = config.ClientSecret;
+        o.ClientSecret = vault.UnprotectSecret(config.ClientSecret, tryLegacyCiphertext: true);
         o.ResponseType = "code";
         o.UsePkce = true;
         o.SaveTokens = false;
@@ -207,19 +249,32 @@ void AddOidcProvider(OidcProviderConfig config, string scheme, string authority,
             {
                 var principal = ctx.Principal;
                 var email = principal?.FindFirst(ClaimTypes.Email)?.Value
-                            ?? principal?.FindFirst("email")?.Value
-                            ?? principal?.FindFirst("preferred_username")?.Value;
+                            ?? principal?.FindFirst("email")?.Value;
                 var displayName = principal?.FindFirst("name")?.Value;
+                var emailVerifiedClaim = principal?.FindFirst("email_verified")?.Value;
+                var emailVerified = string.Equals(emailVerifiedClaim, "true", StringComparison.OrdinalIgnoreCase);
                 if (string.IsNullOrWhiteSpace(email))
                 {
-                    ctx.Fail("Identity provider did not return an email claim.");
+                    ctx.Fail("Identity provider did not return a verified email claim.");
                     return;
                 }
 
                 var external = ctx.HttpContext.RequestServices.GetRequiredService<ExternalIdentityService>();
+                var authSvc = ctx.HttpContext.RequestServices.GetRequiredService<AuthService>();
                 var notifier = ctx.HttpContext.RequestServices.GetRequiredService<IEventNotifier>();
                 var provider = scheme == "google" ? IdentityProvider.Google : IdentityProvider.Microsoft;
-                var (user, isNew) = await external.ResolveAsync(provider, email, displayName, ct: ctx.HttpContext.RequestAborted);
+                User user;
+                bool isNew;
+                try
+                {
+                    (user, isNew) = await external.ResolveAsync(provider, email, displayName,
+                        emailVerified: emailVerified, ct: ctx.HttpContext.RequestAborted);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    ctx.Fail(ex.Message);
+                    return;
+                }
                 if (isNew)
                 {
                     await notifier.NotifyAsync("user.pending", "New user awaiting approval",
@@ -228,7 +283,14 @@ void AddOidcProvider(OidcProviderConfig config, string scheme, string authority,
                 }
 
                 if (user.Role == UserRole.Pending || !user.Approved || user.Disabled)
+                {
                     ctx.Fail("Your account is pending administrator approval.");
+                    return;
+                }
+
+                // Replace the external ClaimsPrincipal with DockManager's authoritative local claims
+                // so upstream provider role claims can never escalate privileges.
+                ctx.Principal = authSvc.BuildPrincipal(user, scheme);
             }
         };
     });
@@ -254,7 +316,7 @@ builder.Services.AddHttpsRedirection(o => o.HttpsPort = portalPort);
 builder.WebHost.ConfigureKestrel(kestrel =>
 {
     kestrel.AddServerHeader = false;
-    kestrel.Limits.MaxRequestBodySize = null;
+    kestrel.Limits.MaxRequestBodySize = 10L * 1024 * 1024;
     kestrel.ConfigureHttpsDefaults(https =>
     {
         https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
@@ -325,11 +387,20 @@ certificateManager.SetPortalDomain(portalConfigurator.PortalDomain);
 // ── Pipeline ─────────────────────────────────────────────────────────────────
 app.Use(async (ctx, next) =>
 {
+    var reqHost = ctx.Request.Host.Host;
+    var isProxiedSubdomain = reqHost.EndsWith("." + portalConfigurator.PortalDomain, StringComparison.OrdinalIgnoreCase);
     ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    ctx.Response.Headers["X-Frame-Options"] = "DENY";
     ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
     // Private control plane: keep it out of search indexes even if robots.txt is ignored.
     ctx.Response.Headers["X-Robots-Tag"] = "noindex, nofollow";
+    if (!isProxiedSubdomain)
+    {
+        ctx.Response.Headers["X-Frame-Options"] = "DENY";
+        ctx.Response.Headers["Content-Security-Policy"] =
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+            "img-src 'self' data: https:; connect-src 'self' wss: ws:; font-src 'self' data:; " +
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self' https:";
+    }
     if (ctx.Request.Path.StartsWithSegments("/api")) ctx.Response.Headers.CacheControl = "no-store";
     await next();
 });
@@ -369,13 +440,77 @@ app.UseResponseCompression();
 
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
 
-app.UseMiddleware<ServerlessWakeMiddleware>();
-
 app.UseDefaultFiles();
 app.UseMiddleware<PrecompressedStaticMiddleware>();
 
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
+
+// Same-origin CSRF & Cross-Site WebSocket Hijacking (CSWSH) protection:
+// Proxied apps run on subdomains (*.<portalDomain>) which browsers treat as same-site for
+// SameSite=Lax cookies, so we enforce exact Origin and Sec-Fetch-Site=same-origin checks on
+// WebSocket upgrades and state-changing API calls.
+app.Use(async (ctx, next) =>
+{
+    var path = ctx.Request.Path;
+    var isWs = path.StartsWithSegments("/ws");
+    var isStateChangeApi = path.StartsWithSegments("/api")
+        && (HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsPut(ctx.Request.Method)
+            || HttpMethods.IsDelete(ctx.Request.Method) || HttpMethods.IsPatch(ctx.Request.Method))
+        && !path.StartsWithSegments("/api/auth/saml2/acs")
+        && !path.StartsWithSegments("/api/saml/idp/sso");
+
+    if (isWs || isStateChangeApi)
+    {
+        var expectedOrigin = $"{ctx.Request.Scheme}://{ctx.Request.Host}";
+        var secFetchSite = ctx.Request.Headers["Sec-Fetch-Site"].FirstOrDefault();
+        if (!string.IsNullOrEmpty(secFetchSite)
+            && !secFetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase)
+            && !secFetchSite.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await ctx.Response.WriteAsJsonAsync(new { error = "Cross-origin or subdomain request blocked." });
+            return;
+        }
+
+        var origin = ctx.Request.Headers.Origin.FirstOrDefault();
+        if (isWs)
+        {
+            if (string.IsNullOrEmpty(origin)
+                || !string.Equals(origin, expectedOrigin, StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+        }
+        else if (!string.IsNullOrEmpty(origin))
+        {
+            if (!string.Equals(origin, expectedOrigin, StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Cross-origin request blocked." });
+                return;
+            }
+        }
+        else if (ctx.Request.Headers.Referer.FirstOrDefault() is { Length: > 0 } referer
+                 && Uri.TryCreate(referer, UriKind.Absolute, out var refUri))
+        {
+            var refOrigin = $"{refUri.Scheme}://{refUri.Authority}";
+            if (!string.Equals(refOrigin, expectedOrigin, StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Cross-origin referer blocked." });
+                return;
+            }
+        }
+    }
+
+    await next();
+});
+
+// Runs after authentication & authorization so unauthenticated visitors cannot wake protected apps.
+app.UseMiddleware<ServerlessWakeMiddleware>();
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Handlers
@@ -472,7 +607,7 @@ auth.MapPost("/login", async (HttpContext ctx) =>
         Target = user.Username, Timestamp = DateTimeOffset.UtcNow
     }, ctx.RequestAborted);
     return Results.Json(new { authenticated = true, role = user.Role.ToString() });
-});
+}).RequireRateLimiting("auth");
 
 auth.MapPost("/logout", async (HttpContext ctx) =>
 {
@@ -480,19 +615,45 @@ auth.MapPost("/logout", async (HttpContext ctx) =>
     return Results.Ok(new { ok = true });
 }).RequireAuthorization("eh-authenticated");
 
+auth.MapPost("/password", async (HttpContext ctx) =>
+{
+    var userId = CurrentUserId(ctx);
+    if (userId is null) return Results.Unauthorized();
+    var req = await ctx.Request.ReadFromJsonAsync<ChangePasswordRequest>(cancellationToken: ctx.RequestAborted);
+    if (req is null || string.IsNullOrWhiteSpace(req.CurrentPassword) || string.IsNullOrWhiteSpace(req.NewPassword))
+        return Results.BadRequest(new { error = "Current password and new password are required." });
+    if (req.NewPassword.Length < 8)
+        return Results.BadRequest(new { error = "New password must be at least 8 characters." });
+    var user = await store.GetUserByIdAsync(userId.Value, ctx.RequestAborted);
+    if (user is null) return Results.NotFound();
+    if (!PasswordHasher.Verify(req.CurrentPassword, user.PasswordHash, user.PasswordSalt))
+        return Results.Json(new { error = "Current password is incorrect." }, statusCode: StatusCodes.Status401Unauthorized);
+    if (user.TotpEnabled && !authService.ValidateTotpWithReplayGuard(user.Id, user.TotpSecret, req.TotpCode))
+        return Results.BadRequest(new { error = "Enter your current 6-digit TOTP code to change your password." });
+    var (hash, salt) = PasswordHasher.Hash(req.NewPassword);
+    user.PasswordHash = hash;
+    user.PasswordSalt = salt;
+    await store.UpsertUserAsync(user, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = user.Username, Action = "auth.password.change",
+        Target = user.Username, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Ok(new { updated = true });
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("auth");
+
 auth.MapPost("/totp/setup", async (HttpContext ctx) =>
 {
     var userId = CurrentUserId(ctx);
     if (userId is null) return Results.Unauthorized();
     var user = await store.GetUserByIdAsync(userId.Value, ctx.RequestAborted);
     if (user is null) return Results.NotFound();
+    // Stage the pending secret in memory so starting setup never disables an active 2FA secret.
     var secret = TotpService.GenerateSecret();
-    user.TotpSecret = secret;
-    user.TotpEnabled = false;
-    await store.UpsertUserAsync(user, ctx.RequestAborted);
+    authService.StageTotpSetup(user.Id, secret);
     var uri = TotpService.BuildOtpAuthUri("eh.DockManager", user.Username, secret);
     return Results.Json(new { secret, otpauthUri = uri, qrSvg = TotpService.BuildQrSvg(uri) });
-}).RequireAuthorization("eh-authenticated");
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("auth");
 
 auth.MapPost("/totp/enable", async (HttpContext ctx) =>
 {
@@ -500,13 +661,22 @@ auth.MapPost("/totp/enable", async (HttpContext ctx) =>
     if (userId is null) return Results.Unauthorized();
     var req = await ctx.Request.ReadFromJsonAsync<TotpRequest>(cancellationToken: ctx.RequestAborted);
     var user = await store.GetUserByIdAsync(userId.Value, ctx.RequestAborted);
-    if (user?.TotpSecret is null) return Results.BadRequest(new { error = "Run setup first." });
-    if (req is null || !TotpService.ValidateCode(user.TotpSecret, req.Code))
+    if (user is null) return Results.NotFound();
+    var staged = authService.GetStagedTotpSecret(user.Id);
+    if (staged is null) return Results.BadRequest(new { error = "Run setup first (or setup expired)." });
+    if (req is null || !authService.ValidateTotpWithReplayGuard(user.Id, staged, req.Code))
         return Results.BadRequest(new { error = "Invalid code." });
+    user.TotpSecret = vault.ProtectSecret(staged);
     user.TotpEnabled = true;
     await store.UpsertUserAsync(user, ctx.RequestAborted);
+    authService.ClearStagedTotp(user.Id);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = user.Username, Action = "auth.totp.enable",
+        Target = user.Username, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Ok(new { enabled = true });
-}).RequireAuthorization("eh-authenticated");
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("auth");
 
 auth.MapPost("/totp/disable", async (HttpContext ctx) =>
 {
@@ -514,11 +684,28 @@ auth.MapPost("/totp/disable", async (HttpContext ctx) =>
     if (userId is null) return Results.Unauthorized();
     var user = await store.GetUserByIdAsync(userId.Value, ctx.RequestAborted);
     if (user is null) return Results.NotFound();
+    if (user.TotpEnabled)
+    {
+        TotpDisableRequest? req = null;
+        try { req = await ctx.Request.ReadFromJsonAsync<TotpDisableRequest>(cancellationToken: ctx.RequestAborted); }
+        catch { /* body missing */ }
+        if (string.IsNullOrWhiteSpace(req?.Code)
+            || !authService.ValidateTotpWithReplayGuard(user.Id, user.TotpSecret, req.Code))
+        {
+            return Results.BadRequest(new { error = "Enter your current 6-digit TOTP code to disable two-factor authentication." });
+        }
+    }
     user.TotpEnabled = false;
     user.TotpSecret = null;
+    authService.ClearStagedTotp(user.Id);
     await store.UpsertUserAsync(user, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = user.Username, Action = "auth.totp.disable",
+        Target = user.Username, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Ok(new { enabled = false });
-}).RequireAuthorization("eh-authenticated");
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("auth");
 
 // ── Auth: passkeys ───────────────────────────────────────────────────────────
 auth.MapGet("/passkey/list", async (HttpContext ctx) =>
@@ -541,12 +728,14 @@ auth.MapPost("/passkey/register/begin", async (HttpContext ctx) =>
 
 auth.MapPost("/passkey/register/complete", async (HttpContext ctx) =>
 {
+    var userId = CurrentUserId(ctx);
+    if (userId is null) return Results.Unauthorized();
     var body = await ctx.Request.ReadFromJsonAsync<PasskeyCompleteRequest>(cancellationToken: ctx.RequestAborted);
     if (body is null) return Results.BadRequest();
     try
     {
         var passkey = await passkeys.CompleteRegistrationAsync(body.FlowId, body.Credential,
-            body.Name ?? "Passkey", ctx.RequestAborted);
+            body.Name ?? "Passkey", userId.Value, ctx.RequestAborted);
         return Results.Json(new { ok = true, passkey.Id, passkey.Name });
     }
     catch (Exception ex)
@@ -563,7 +752,7 @@ auth.MapPost("/passkey/login/begin", async (HttpContext ctx) =>
         user = await store.GetUserByUsernameAsync(body.Username, ctx.RequestAborted);
     var (flowId, optionsJson) = passkeys.BeginLogin(user);
     return Results.Json(new { flowId, options = JsonNode.Parse(optionsJson) });
-});
+}).RequireRateLimiting("auth");
 
 auth.MapPost("/passkey/login/complete", async (HttpContext ctx) =>
 {
@@ -584,7 +773,7 @@ auth.MapPost("/passkey/login/complete", async (HttpContext ctx) =>
     {
         return Results.BadRequest(new { error = ex.Message });
     }
-});
+}).RequireRateLimiting("auth");
 
 auth.MapDelete("/passkey/{id:long}", async (HttpContext ctx, long id) =>
 {
@@ -614,15 +803,21 @@ auth.MapGet("/saml2/metadata", () =>
     return Results.Content(samlSp.BuildMetadataXml(), "application/samlmetadata+xml");
 }).AllowAnonymous();
 
-auth.MapGet("/saml2/login", async (HttpContext ctx) =>
+var samlReqProtector = services.GetRequiredService<IDataProtectionProvider>().CreateProtector("eh.saml.req");
+
+auth.MapGet("/saml2/login", (HttpContext ctx) =>
 {
     if (!samlSp.IsEnabled) return Results.NotFound(new { error = "SAML SP is not enabled." });
-    var returnUrl = ctx.Request.Query["returnUrl"].FirstOrDefault() ?? "/";
-    var acsUrl = $"{ctx.Request.Scheme}://{ctx.Request.Host}/api/auth/saml2/acs";
+    var rawReturnUrl = ctx.Request.Query["returnUrl"].FirstOrDefault() ?? "/";
+    var returnUrl = rawReturnUrl.StartsWith('/') && !rawReturnUrl.StartsWith("//") ? rawReturnUrl : "/";
+    // Derive ACS URL from the configured portal domain (never trust arbitrary Host headers).
+    var authority = portalPort == 443 ? portalConfigurator.PortalDomain : $"{portalConfigurator.PortalDomain}:{portalPort}";
+    var acsUrl = $"https://{authority}/api/auth/saml2/acs";
     var (url, requestId) = samlSp.BuildLoginRedirect(returnUrl, acsUrl);
-    ctx.Response.Cookies.Append(EhConstants.SamlReplayCacheKey, requestId, new CookieOptions
+    var protectedState = samlReqProtector.Protect(requestId);
+    ctx.Response.Cookies.Append(EhConstants.SamlReplayCacheKey, protectedState, new CookieOptions
     {
-        HttpOnly = true, Secure = true, SameSite = SameSiteMode.None, MaxAge = TimeSpan.FromMinutes(10)
+        HttpOnly = true, Secure = true, SameSite = SameSiteMode.None, Path = "/", MaxAge = TimeSpan.FromMinutes(10)
     });
     return Results.Redirect(url);
 }).AllowAnonymous();
@@ -631,9 +826,24 @@ auth.MapPost("/saml2/acs", async (HttpContext ctx) =>
 {
     try
     {
+        if (!ctx.Request.Cookies.TryGetValue(EhConstants.SamlReplayCacheKey, out var protectedState)
+            || string.IsNullOrWhiteSpace(protectedState))
+        {
+            return Results.BadRequest(new { error = "Missing SAML login state cookie." });
+        }
+        ctx.Response.Cookies.Delete(EhConstants.SamlReplayCacheKey, new CookieOptions
+        {
+            HttpOnly = true, Secure = true, SameSite = SameSiteMode.None, Path = "/"
+        });
+
+        string expectedRequestId;
+        try { expectedRequestId = samlReqProtector.Unprotect(protectedState); }
+        catch { return Results.BadRequest(new { error = "Invalid or tampered SAML login state cookie." }); }
+
         var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
         var query = System.Web.HttpUtility.ParseQueryString(string.Empty);
-        var result = samlSp.HandleAcs(true, query, form.AsNameValueCollection(), ctx.Request.QueryString.Value ?? "");
+        var result = samlSp.HandleAcs(true, query, form.AsNameValueCollection(), ctx.Request.QueryString.Value ?? "",
+            expectedRequestId);
         var email = result.NameId
                     ?? result.Identity.Get(ClaimTypes.Email)
                     ?? result.Identity.Get(ClaimTypes.Name);
@@ -642,7 +852,7 @@ auth.MapPost("/saml2/acs", async (HttpContext ctx) =>
 
         var external = services.GetRequiredService<ExternalIdentityService>();
         var (user, isNew) = await external.ResolveAsync(IdentityProvider.Saml, email,
-            result.Identity.Get(ClaimTypes.Name), result.NameId, ctx.RequestAborted);
+            result.Identity.Get(ClaimTypes.Name), result.NameId, emailVerified: true, ct: ctx.RequestAborted);
         if (isNew)
             await notifier.NotifyAsync("user.pending", "New SAML user awaiting approval",
                 $"{email} authenticated via SAML and requires approval.", new { email }, ctx.RequestAborted);
@@ -669,36 +879,64 @@ security.MapGet("/oidc/{provider}", async (string provider, CancellationToken ct
     var cfg = await store.GetConfigObjectAsync("oidc." + provider, new OidcProviderConfig { Provider = provider }, ct);
     return Results.Json(new
     {
-        cfg.Provider, cfg.Enabled, cfg.ClientId, cfg.Authority, cfg.DisplayName,
+        cfg.Provider, cfg.Enabled, cfg.ClientId, cfg.Authority, cfg.TenantId, cfg.DisplayName,
         hasSecret = !string.IsNullOrEmpty(cfg.ClientSecret)
     });
 });
 
 security.MapPut("/oidc/{provider}", async (string provider, HttpContext ctx) =>
 {
-    var body = await ctx.Request.ReadFromJsonAsync<OidcProviderConfig>(cancellationToken: ctx.RequestAborted);
+    var body = await ctx.Request.ReadFromJsonAsync<OidcProviderUpdateRequest>(cancellationToken: ctx.RequestAborted);
     if (body is null) return Results.BadRequest();
-    body.Provider = provider;
-    if (string.IsNullOrEmpty(body.ClientSecret))
+    var existing = await store.GetConfigObjectAsync("oidc." + provider, new OidcProviderConfig { Provider = provider }, ctx.RequestAborted);
+    var cfg = new OidcProviderConfig
     {
-        var existing = await store.GetConfigObjectAsync("oidc." + provider, new OidcProviderConfig(), ctx.RequestAborted);
-        body.ClientSecret = existing.ClientSecret;
-    }
-    else
-    {
-        body.ClientSecret = vault.EncryptString(body.ClientSecret);
-    }
-    await store.SetConfigObjectAsync("oidc." + provider, body, ctx.RequestAborted);
+        Provider = provider,
+        Enabled = body.Enabled,
+        ClientId = body.ClientId ?? string.Empty,
+        Authority = body.Authority,
+        TenantId = body.TenantId,
+        DisplayName = body.DisplayName,
+        ClientSecret = string.IsNullOrEmpty(body.ClientSecret)
+            ? existing.ClientSecret
+            : vault.ProtectSecret(body.ClientSecret)
+    };
+    await store.SetConfigObjectAsync("oidc." + provider, cfg, ctx.RequestAborted);
     return Results.Ok(new { saved = true, restartRequired = true });
 });
 
 security.MapGet("/saml/sp", async (CancellationToken ct) =>
-    Results.Json(await store.GetConfigObjectAsync("saml.sp", new SamlSpConfig(), ct)));
+{
+    var cfg = await store.GetConfigObjectAsync("saml.sp", new SamlSpConfig(), ct);
+    return Results.Json(new
+    {
+        cfg.Enabled,
+        cfg.EntityId,
+        cfg.IdpMetadataUrl,
+        cfg.IdpMetadataXml,
+        cfg.IdpEntityId,
+        cfg.IdpSsoUrl,
+        cfg.WantAssertionsSigned,
+        hasSpSigningCert = !string.IsNullOrEmpty(cfg.SpSigningCertPfxBase64),
+        cfg.AttributeEmail,
+        cfg.AttributeName,
+        cfg.AttributeGroups,
+        cfg.AdminGroup,
+        cfg.ViewerGroup
+    });
+});
 
 security.MapPut("/saml/sp", async (HttpContext ctx) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<SamlSpConfig>(cancellationToken: ctx.RequestAborted);
     if (body is null) return Results.BadRequest();
+    var existing = await store.GetConfigObjectAsync("saml.sp", new SamlSpConfig(), ctx.RequestAborted);
+    body.SpSigningCertPfxBase64 = string.IsNullOrEmpty(body.SpSigningCertPfxBase64)
+        ? existing.SpSigningCertPfxBase64
+        : vault.ProtectSecret(body.SpSigningCertPfxBase64);
+    body.SpSigningCertPassword = string.IsNullOrEmpty(body.SpSigningCertPassword)
+        ? existing.SpSigningCertPassword
+        : vault.ProtectSecret(body.SpSigningCertPassword);
     await store.SetConfigObjectAsync("saml.sp", body, ctx.RequestAborted);
     await samlSp.ReloadAsync(ctx.RequestAborted);
     return Results.Ok(new { saved = true });
@@ -711,6 +949,11 @@ security.MapPut("/saml/idp", async (HttpContext ctx) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<SamlIdpConfig>(cancellationToken: ctx.RequestAborted);
     if (body is null) return Results.BadRequest();
+    foreach (var sp in body.AllowedSps ?? new List<SamlAllowedSp>())
+    {
+        if (string.IsNullOrWhiteSpace(sp.EntityId) || !UrlSecurity.IsSafeHttpUrl(sp.AcsUrl, requireHttps: true))
+            return Results.BadRequest(new { error = "Every allowed SAML SP must have an EntityId and an https:// AcsUrl." });
+    }
     await store.SetConfigObjectAsync("saml.idp", body, ctx.RequestAborted);
     await samlIdp.ReloadAsync(ctx.RequestAborted);
     return Results.Ok(new { saved = true });
@@ -723,11 +966,43 @@ app.MapGet("/api/saml/idp/metadata", () => Results.Content(samlIdp.GetMetadataXm
 app.MapMethods("/api/saml/idp/sso", new[] { "GET", "POST" }, async (HttpContext ctx) =>
 {
     if (!samlIdp.Config.Enabled) return Results.NotFound(new { error = "SAML IdP is not enabled." });
-    var acs = ctx.Request.Query["acs"].FirstOrDefault()
-              ?? ctx.Request.Form["acs"].FirstOrDefault();
     var user = ctx.User;
     if (user.Identity?.IsAuthenticated != true)
-        return Results.Redirect("/api/auth/saml2/login?returnUrl=" + Uri.EscapeDataString(ctx.Request.Path));
+        return Results.Redirect("/#portal");
+
+    string? acs = null;
+    string? issuer = null;
+    string? requestId = null;
+    string? samlReq = ctx.Request.Query["SAMLRequest"].FirstOrDefault();
+    var isPost = HttpMethods.IsPost(ctx.Request.Method);
+    if (isPost && ctx.Request.HasFormContentType)
+    {
+        var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+        samlReq ??= form["SAMLRequest"].FirstOrDefault();
+        acs = form["acs"].FirstOrDefault();
+    }
+    else
+    {
+        acs = ctx.Request.Query["acs"].FirstOrDefault();
+    }
+
+    if (!string.IsNullOrWhiteSpace(samlReq))
+    {
+        try
+        {
+            (requestId, issuer, var reqAcs) = SamlIdpService.ParseAuthnRequest(samlReq, isPost);
+            if (!string.IsNullOrWhiteSpace(reqAcs)) acs = reqAcs;
+        }
+        catch (Exception ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    // Only issue signed assertions to explicitly registered HTTPS Service Providers.
+    var allowedSp = samlIdp.ValidateSpTarget(acs, issuer);
+    if (allowedSp is null)
+        return Results.BadRequest(new { error = "ACS URL is not registered in SAML IdP AllowedSps." });
 
     var email = user.FindFirst(EhClaims.Email)?.Value ?? user.FindFirst(EhClaims.Username)?.Value ?? "user";
     var attributes = new Dictionary<string, string>
@@ -736,11 +1011,16 @@ app.MapMethods("/api/saml/idp/sso", new[] { "GET", "POST" }, async (HttpContext 
         ["name"] = user.FindFirst(ClaimTypes.Name)?.Value ?? email,
         ["role"] = user.FindFirst(EhClaims.Role)?.Value ?? "Viewer"
     };
-    var responseXml = samlIdp.BuildSignedResponse(acs ?? samlIdp.Config.SsoUrl, null, null, email, attributes);
-    var html = "<html><body onload=\"document.forms[0].submit()\">" +
-               $"<form method=\"post\" action=\"{WebUtility.HtmlEncode(acs)}\">" +
-               $"<input type=\"hidden\" name=\"SAMLResponse\" value=\"{responseXml}\"/>" +
-               "</form></body></html>";
+    var responseXml = samlIdp.BuildSignedResponse(allowedSp.AcsUrl, allowedSp.EntityId, requestId, email, attributes);
+    var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
+    ctx.Response.Headers["Content-Security-Policy"] =
+        $"default-src 'none'; script-src 'nonce-{nonce}'; form-action {allowedSp.AcsUrl}; frame-ancestors 'none'";
+    var html = "<!doctype html><html><body>" +
+               $"<form method=\"post\" action=\"{WebUtility.HtmlEncode(allowedSp.AcsUrl)}\">" +
+               $"<input type=\"hidden\" name=\"SAMLResponse\" value=\"{WebUtility.HtmlEncode(responseXml)}\"/>" +
+               "</form>" +
+               $"<script nonce=\"{nonce}\">document.forms[0].submit();</script>" +
+               "</body></html>";
     return Results.Content(html, "text/html");
 }).AllowAnonymous();
 
@@ -918,7 +1198,7 @@ system.MapGet("/info", async (HttpContext ctx, CancellationToken ct) =>
         samlIdpEnabled = samlIdp.Config.Enabled,
         authentication = ctx.User.Identity?.IsAuthenticated == true
     });
-});
+}).RequireAuthorization("eh-authenticated");
 
 system.MapGet("/audit", async (HttpContext ctx, CancellationToken ct) =>
 {
@@ -1124,8 +1404,30 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     var body = await ctx.Request.ReadFromJsonAsync<ImportRequest>(cancellationToken: ctx.RequestAborted);
     if (body is null || string.IsNullOrWhiteSpace(body.Name) || string.IsNullOrWhiteSpace(body.Url))
         return Results.BadRequest(new { error = "name and url required" });
-    using var client = new HttpClient();
-    var yaml = await client.GetStringAsync(body.Url, ctx.RequestAborted);
+    var (allowed, urlError) = await UrlSecurity.ValidateOutboundUrlAsync(body.Url, allowPrivateNetworks: false, ctx.RequestAborted);
+    if (!allowed) return Results.BadRequest(new { error = urlError ?? "Invalid import URL." });
+
+    var client = services.GetRequiredService<IHttpClientFactory>().CreateClient("import");
+    using var response = await client.GetAsync(body.Url, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
+    if (!response.IsSuccessStatusCode)
+        return Results.BadRequest(new { error = $"Remote server returned {(int)response.StatusCode}." });
+    const int maxImportBytes = 1024 * 1024;
+    if (response.Content.Headers.ContentLength > maxImportBytes)
+        return Results.BadRequest(new { error = "Remote compose file exceeds 1 MB limit." });
+    await using var stream = await response.Content.ReadAsStreamAsync(ctx.RequestAborted);
+    using var ms = new MemoryStream();
+    var buf = new byte[8192];
+    int total = 0;
+    while (true)
+    {
+        var read = await stream.ReadAsync(buf, ctx.RequestAborted);
+        if (read <= 0) break;
+        total += read;
+        if (total > maxImportBytes)
+            return Results.BadRequest(new { error = "Remote compose file exceeds 1 MB limit." });
+        ms.Write(buf, 0, read);
+    }
+    var yaml = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
     await compose.SaveAsync(body.Name, yaml, ctx.RequestAborted);
     return Results.Json(new { imported = true, name = body.Name });
 });
@@ -1588,6 +1890,8 @@ containers.MapGet("/{id}/archive/file", async (string id, HttpContext ctx, Cance
 
 containers.MapPut("/{id}/archive", async (string id, HttpContext ctx, CancellationToken ct) =>
 {
+    var bodySizeFeature = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (bodySizeFeature is { IsReadOnly: false }) bodySizeFeature.MaxRequestBodySize = 64L * 1024 * 1024;
     var client = await ClientForAsync(ctx, ct);
     var path = ctx.Request.Query["path"].FirstOrDefault() ?? "/";
     var fileName = ctx.Request.Query["fileName"].FirstOrDefault();
@@ -1693,7 +1997,7 @@ hosts.MapPost("/", async (HttpContext ctx) =>
         Id = body.Id ?? 0, Name = body.Name, Endpoint = body.Endpoint,
         Kind = Enum.TryParse<DockerHostKind>(body.Kind, true, out var k) ? k : DockerHostKind.UnixSocket,
         Enabled = body.Enabled, WakeOnLanMac = body.WakeOnLanMac, WakeOnLanBroadcast = body.WakeOnLanBroadcast,
-        ClientCertPem = body.ClientCertPem, ClientKeyPem = body.ClientKeyPem, CaCertPem = body.CaCertPem
+        ClientCertPem = body.ClientCertPem, ClientKeyPem = vault.ProtectSecret(body.ClientKeyPem), CaCertPem = body.CaCertPem
     };
     if (host.Kind != DockerHostKind.UnixSocket)
         host.Endpoint = DockerSocketClient.NormalizeEndpoint(host.Endpoint);
@@ -1768,10 +2072,18 @@ clusters.MapPost("/", async (HttpContext ctx) =>
     var cluster = new KubeCluster
     {
         Id = body.Id ?? 0, Name = body.Name, Enabled = body.Enabled,
-        KubeConfigYaml = body.KubeConfigYaml, Token = body.Token,
-        ClientCertPem = body.ClientCertPem, ClientKeyPem = body.ClientKeyPem,
+        KubeConfigYaml = vault.ProtectSecret(body.KubeConfigYaml), Token = vault.ProtectSecret(body.Token),
+        ClientCertPem = body.ClientCertPem, ClientKeyPem = vault.ProtectSecret(body.ClientKeyPem),
         CaCertPem = body.CaCertPem, ServerUrl = body.ServerUrl, Context = body.Context
     };
+    if (cluster.Id != 0 && await store.GetKubeClusterByIdAsync(cluster.Id, ctx.RequestAborted) is { } prevCluster)
+    {
+        if (string.IsNullOrEmpty(cluster.KubeConfigYaml)) cluster.KubeConfigYaml = prevCluster.KubeConfigYaml;
+        if (string.IsNullOrEmpty(cluster.Token)) cluster.Token = prevCluster.Token;
+        if (string.IsNullOrEmpty(cluster.ClientCertPem)) cluster.ClientCertPem = prevCluster.ClientCertPem;
+        if (string.IsNullOrEmpty(cluster.ClientKeyPem)) cluster.ClientKeyPem = prevCluster.ClientKeyPem;
+        if (string.IsNullOrEmpty(cluster.CaCertPem)) cluster.CaCertPem = prevCluster.CaCertPem;
+    }
     await store.UpsertKubeClusterAsync(cluster, ctx.RequestAborted);
     return Results.Json(new { cluster.Id });
 });
@@ -1846,6 +2158,10 @@ portal.MapPut("/apps", async (HttpContext ctx) =>
 {
     var app = await ctx.Request.ReadFromJsonAsync<PortalApp>(cancellationToken: ctx.RequestAborted);
     if (app is null || string.IsNullOrWhiteSpace(app.Subdomain)) return Results.BadRequest();
+    if (!string.IsNullOrWhiteSpace(app.ExternalUrl) && !UrlSecurity.IsSafeHttpUrl(app.ExternalUrl))
+        return Results.BadRequest(new { error = "External URL must use http:// or https://." });
+    if (!string.IsNullOrWhiteSpace(app.Icon) && !UrlSecurity.IsSafeHttpUrl(app.Icon) && !app.Icon.Trim().StartsWith('/'))
+        return Results.BadRequest(new { error = "Icon must be an http(s) URL or relative path." });
     app.Manual = true;
     await store.UpsertPortalAppAsync(app, ctx.RequestAborted);
     await portalConfigurator.RebuildAsync(ctx.RequestAborted);
@@ -1944,7 +2260,7 @@ portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
     var visible = apps.Where(a => a.Auth switch
     {
         PortalAuthMode.Admin => isAdmin,
-        PortalAuthMode.Sso => isAuthed || a.Auth == PortalAuthMode.Sso,
+        PortalAuthMode.Sso => isAuthed,
         _ => true
     });
     // DockManager's own catalogue entry is flagged and protected — see PortalSelf.
@@ -1961,7 +2277,10 @@ portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
         apps = visible.Select(a => new
         {
             a.Id, a.Subdomain, a.Name, a.Icon, a.Category, Auth = a.Auth.ToString(),
-            Autoscale = a.Autoscale.ToString(), a.TargetPort, a.ContainerName, a.ExternalUrl,
+            Autoscale = a.Autoscale.ToString(),
+            TargetPort = isAdmin ? a.TargetPort : null,
+            ContainerName = isAdmin ? a.ContainerName : null,
+            a.ExternalUrl,
             a.SortOrder, a.Hidden, a.Manual, a.AutoDiscovered, self = PortalSelf.IsSelf(a), url = UrlFor(a)
         })
     });
@@ -1977,11 +2296,25 @@ webhooks.MapGet("/", async (CancellationToken ct) =>
     })));
 webhooks.MapPost("/", async (HttpContext ctx) =>
 {
-    var body = await ctx.Request.ReadFromJsonAsync<Webhook>(cancellationToken: ctx.RequestAborted);
+    var body = await ctx.Request.ReadFromJsonAsync<WebhookUpsertRequest>(cancellationToken: ctx.RequestAborted);
     if (body is null || string.IsNullOrWhiteSpace(body.Url)) return Results.BadRequest();
-    if (!string.IsNullOrEmpty(body.Secret)) body.Secret = vault.EncryptString(body.Secret);
-    await store.UpsertWebhookAsync(body, ctx.RequestAborted);
-    return Results.Json(new { body.Id });
+    var (urlOk, urlErr) = await UrlSecurity.ValidateOutboundUrlAsync(body.Url, allowPrivateNetworks: true, ctx.RequestAborted);
+    if (!urlOk) return Results.BadRequest(new { error = urlErr ?? "Invalid webhook URL." });
+
+    var existing = body.Id is > 0
+        ? (await store.GetWebhooksAsync(ctx.RequestAborted)).FirstOrDefault(w => w.Id == body.Id.Value)
+        : null;
+    var hook = existing ?? new Webhook();
+    hook.Id = body.Id ?? 0;
+    hook.Name = body.Name ?? string.Empty;
+    hook.Kind = Enum.TryParse<WebhookKind>(body.Kind, true, out var kind) ? kind : hook.Kind;
+    hook.Url = body.Url.Trim();
+    hook.ChatId = body.ChatId;
+    hook.Enabled = body.Enabled ?? hook.Enabled;
+    if (!string.IsNullOrWhiteSpace(body.Events)) hook.Events = body.Events;
+    if (!string.IsNullOrEmpty(body.Secret)) hook.Secret = vault.ProtectSecret(body.Secret);
+    await store.UpsertWebhookAsync(hook, ctx.RequestAborted);
+    return Results.Json(new { hook.Id });
 });
 webhooks.MapDelete("/{id:long}", async (long id, CancellationToken ct) =>
 {
@@ -2001,7 +2334,7 @@ webhooks.MapPost("/{id:long}/test", async (long id, CancellationToken ct) =>
 // ── Live provenance event feed (SSE) ─────────────────────────────────────────
 app.MapGet("/api/events/stream", (HttpContext ctx, CancellationToken ct) =>
     TypedResults.ServerSentEvents(StreamingEndpoints.AuditEventsAsync(store, ct)))
-    .RequireAuthorization("eh-authenticated");
+    .RequireAuthorization("eh-admin");
 
 // ── WebSocket: Docker exec ───────────────────────────────────────────────────
 app.Map("/ws/exec/{id}", async (HttpContext ctx, string id) =>
@@ -2012,6 +2345,11 @@ app.Map("/ws/exec/{id}", async (HttpContext ctx, string id) =>
     var shell = ctx.Request.Query["cmd"].FirstOrDefault();
     var command = string.IsNullOrWhiteSpace(shell) ? new[] { "/bin/sh" } : ShellSplit(shell);
     var label = string.Join(' ', command);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "container.exec", Target = id, Detail = label, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     try
     {
         var client = await ClientForAsync(ctx, ctx.RequestAborted);
@@ -2035,6 +2373,12 @@ app.Map("/ws/k8s-exec/{clusterId:long}/{ns}/{pod}", async (HttpContext ctx, long
     var container = ctx.Request.Query["container"].FirstOrDefault() ?? "";
     var shell = ctx.Request.Query["cmd"].FirstOrDefault();
     var command = string.IsNullOrWhiteSpace(shell) ? new[] { "/bin/sh" } : ShellSplit(shell);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.pod.exec", Target = $"{cluster.Name}/{ns}/{pod}", Detail = string.Join(' ', command),
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     using var upstream = await kube.ExecAsync(cluster, pod, ns, container, command, ctx.RequestAborted);
     using var socket = await ctx.WebSockets.AcceptWebSocketAsync(new WebSocketAcceptContext { DangerousEnableCompression = true });
     await WebSocketBridge.BridgeK8sAsync(socket, upstream, ctx.RequestAborted);
@@ -2050,14 +2394,17 @@ app.MapGet("/mcp", () => Results.Json(new
 
 app.MapPost("/mcp", async (HttpContext ctx, CancellationToken ct) =>
 {
-    var bearer = ctx.Request.Headers.Authorization.FirstOrDefault()?.Replace("Bearer ", "", StringComparison.OrdinalIgnoreCase);
-    var key = await mcpKeys.ValidateAsync(bearer ?? string.Empty, ct);
+    var authHeader = ctx.Request.Headers.Authorization.FirstOrDefault() ?? string.Empty;
+    var bearer = authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+        ? authHeader["Bearer ".Length..].Trim()
+        : string.Empty;
+    var key = await mcpKeys.ValidateAsync(bearer, ct);
     if (key is null) return Results.Json(new { error = "invalid_token" }, statusCode: StatusCodes.Status401Unauthorized);
 
     using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct);
     var response = await mcpServer.HandleAsync(doc.RootElement, key, ctx.RequestAborted);
     return response is null ? Results.Accepted() : Results.Content(response.ToJsonString(), "application/json");
-});
+}).RequireRateLimiting("mcp");
 
 app.MapReverseProxy();
 
@@ -2142,7 +2489,13 @@ static string BuildExecError(Exception ex, string label)
 // Request/response DTOs
 // ──────────────────────────────────────────────────────────────────────────────
 internal sealed record LoginRequest(string Username, string Password, string? TotpCode);
+internal sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword, string? TotpCode);
 internal sealed record TotpRequest(string Code);
+internal sealed record TotpDisableRequest(string? Code);
+internal sealed record OidcProviderUpdateRequest(bool Enabled, string? ClientId, string? ClientSecret,
+    string? Authority, string? TenantId, string? DisplayName);
+internal sealed record WebhookUpsertRequest(long? Id, string? Name, string? Kind, string Url, string? ChatId,
+    string? Secret, bool? Enabled, string? Events);
 internal sealed record PasskeyCompleteRequest(string FlowId, string Credential, string? Name);
 internal sealed record PasskeyLoginBeginRequest(string? Username);
 internal sealed record ApproveRequest(string? Role);
@@ -2801,7 +3154,10 @@ internal sealed class PrecompressedStaticMiddleware
             return;
         }
 
-        if (!candidate.StartsWith(_webRoot, StringComparison.Ordinal))
+        var webRootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_webRoot));
+        var webRootPrefix = webRootFull + Path.DirectorySeparatorChar;
+        if (!string.Equals(candidate, webRootFull, StringComparison.Ordinal)
+            && !candidate.StartsWith(webRootPrefix, StringComparison.Ordinal))
         {
             await _next(ctx).ConfigureAwait(false);
             return;
@@ -3082,19 +3438,17 @@ internal static class EhAgent
                 https.ClientCertificateMode = Microsoft.AspNetCore.Server.Kestrel.Https.ClientCertificateMode.RequireCertificate;
                 https.ClientCertificateValidation = (cert, chain, errors) =>
                 {
-                    if (errors == SslPolicyErrors.None) return true;
-                    if (clientCa is not null
-                        && cert is System.Security.Cryptography.X509Certificates.X509Certificate2 presented)
+                    // Never accept arbitrary system-CA certificates: require the enrolled internal CA
+                    // and a clientAuth EKU so only DockManager's enrolled client cert can reach Docker.
+                    if (clientCa is null)
                     {
-                        using var built = new System.Security.Cryptography.X509Certificates.X509Chain();
-                        built.ChainPolicy.TrustMode =
-                            System.Security.Cryptography.X509Certificates.X509ChainTrustMode.CustomRootTrust;
-                        built.ChainPolicy.CustomTrustStore.Add(clientCa);
-                        built.ChainPolicy.RevocationMode =
-                            System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck;
-                        built.ChainPolicy.VerificationFlags =
-                            System.Security.Cryptography.X509Certificates.X509VerificationFlags.NoFlag;
-                        if (built.Build(presented)) return true;
+                        log.LogWarning("Rejected agent client certificate: no --tls-ca configured.");
+                        return false;
+                    }
+                    if (cert is System.Security.Cryptography.X509Certificates.X509Certificate2 presented
+                        && CertificateManager.ValidateChainWithEku(presented, clientCa, "1.3.6.1.5.5.7.3.2"))
+                    {
+                        return true;
                     }
                     log.LogWarning("Rejected agent client certificate: {Errors}", errors);
                     return false;

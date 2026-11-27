@@ -4,7 +4,7 @@ title: eh.DockManager
 description: Home-server and enterprise container/cluster control plane, port 443 reverse proxy and app portal, auto-updater, and MCP server built on .NET 11 and React 19.
 tags: [project, dockmanager, architecture]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T16:58:52Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-27T22:16:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -54,6 +54,7 @@ build rules.[^prompt-md]
 | `opencode.json` | OpenCode configuration (default model `openrouter/deepseek/deepseek-v4.1-flash`; DebugMCP and Chrome DevTools MCP servers) |
 | `src/eh.DockManager.Server/` | ASP.NET Core server, implemented: `Program.cs` (hosts everything), `Models/DomainModels.cs`, `Data/SqliteWalStore.cs`, `Security/{CryptoAndCertManager,AuthAndSsoEngine,QrCodeGenerator,AcmeClient}.cs`, `Docker/{DockerSocketClient,DockerStreamDemuxer,NetworkMetricsTracker}.cs`, `Stacks/ComposeAndConverters.cs`, `Kubernetes/KubeClusterService.cs`, `Portal/{YarpPortalProxy,PortalAppCandidates}.cs`, `McpAndWebhooks/McpAndWebhookEngine.cs`, `ILLink.Descriptors.xml` (trimmer roots for XML-DSig; see [SAML 2.0 SSO](/project/saml-sso.md)) |
 | `src/eh.DockManager.Client/` | Vite + React 19 + Tailwind client, implemented: `index.html`, `package.json`, `vite.config.ts`, `tailwind.config.js`, `postcss.config.js`, `tsconfig.json`, and `src/{main.tsx,App.tsx,ui.tsx,icons.tsx,api.ts,types.ts,index.css}` (see [UI & UX conventions](/project/ui-ux.md)) |
+| `tests/eh.DockManager.Server.Tests/` | Zero-dependency .NET 11 security regression test suite (`dotnet run --project tests/eh.DockManager.Server.Tests/eh.DockManager.Server.Tests.csproj`, 13 checks covering PKI/mTLS EKU+SAN, stack path/secret containment, SAML SP/IdP & replay, OIDC/TOTP, registry isolation, SSRF/URL guards, DataProtection vault, and MCP scopes) |
 | `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.env.example` | Multi-stage build and deployment, published as the Docker Hub image `ehudhazan/dockmanager` (the compose file also keeps its `build:` section so `./build.sh` builds and tags `latest` + the date-based version and pushes both); `.env.example` is the host-local template (the real `.env` is gitignored) |
 | `build.sh` | Release helper: exports `BUILD_NUMBER` = `git rev-list --count HEAD`, runs `docker compose build`, tags the image `latest` + the date-based version, and pushes both to Docker Hub (`--no-push` to skip the push) |
 | `AGENTS.md` | Binding knowledge-workflow rules for every agent |

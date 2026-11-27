@@ -491,6 +491,15 @@ public sealed class SqliteWalStore
         return rows > 0;
     }
 
+    /// <summary>Returns true when the assertion/response id is already recorded and unexpired in SQLite.</summary>
+    public async Task<bool> HasSamlAssertionAsync(string id, CancellationToken ct = default)
+    {
+        var found = await QuerySingleAsync(
+            "SELECT 1 AS Found FROM SamlSeenAssertions WHERE Id = $i AND NotOnOrAfter > $n LIMIT 1",
+            r => I32(r, "Found"), ct, ("$i", id), ("$n", Iso(DateTimeOffset.UtcNow))).ConfigureAwait(false);
+        return found == 1;
+    }
+
     public Task PruneSamlAssertionsAsync(CancellationToken ct = default)
         => ExecAsync("DELETE FROM SamlSeenAssertions WHERE NotOnOrAfter < $n", ct, ("$n", Iso(DateTimeOffset.UtcNow)));
 
@@ -518,10 +527,30 @@ public sealed class SqliteWalStore
 
     public async Task<Registry?> GetRegistryForHostAsync(string host, CancellationToken ct = default)
     {
+        var target = NormalizeRegistryHost(host);
+        if (string.IsNullOrEmpty(target)) return null;
         var all = await GetRegistriesAsync(ct).ConfigureAwait(false);
-        return all.FirstOrDefault(r => r.Url.Contains(host, StringComparison.OrdinalIgnoreCase))
-            ?? all.FirstOrDefault(r => r.IsDefault)
-            ?? all.FirstOrDefault();
+        var exact = all.FirstOrDefault(r => string.Equals(NormalizeRegistryHost(r.Url), target, StringComparison.OrdinalIgnoreCase));
+        if (exact is not null) return exact;
+        // Only fall back to the default registry for Docker Hub pulls so private credentials are
+        // never sent to an unrelated third-party registry.
+        if (target == "docker.io")
+            return all.FirstOrDefault(r => r.IsDefault && NormalizeRegistryHost(r.Url) == "docker.io");
+        return null;
+    }
+
+    private static string NormalizeRegistryHost(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+        var raw = value.Trim();
+        var candidate = raw.Contains("://", StringComparison.Ordinal) ? raw : "https://" + raw;
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri) || string.IsNullOrWhiteSpace(uri.Host))
+            return string.Empty;
+        var host = uri.Port > 0 && !uri.IsDefaultPort ? $"{uri.Host}:{uri.Port}" : uri.Host;
+        host = host.ToLowerInvariant();
+        return host is "index.docker.io" or "registry-1.docker.io" or "registry.hub.docker.com"
+            ? "docker.io"
+            : host;
     }
 
     public async Task<long> UpsertRegistryAsync(Registry r, CancellationToken ct = default)

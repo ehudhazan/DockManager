@@ -5,6 +5,7 @@
 **/dist
 src/eh.DockManager.Server/wwwroot
 data
+tests
 .git
 .gitignore
 *.md

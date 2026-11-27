@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T12:41:24Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-27T21:52:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -35,8 +35,14 @@ sources:
 generated, so `https://<subdomain>.<domain>` keeps working. This matches the label "hide from
 portal" and is the opposite of the first implementation, which also dropped the route.[^yarp]
 
-* `GET /api/portal/landing` omits hidden apps. An administrator can add
-  `?includeHidden=true` to get them back; every returned app carries its `hidden` flag.
+* `GET /api/portal/landing` omits hidden apps and enforces `PortalAuthMode`: `Sso` apps are
+  returned only when authenticated (and `Admin` apps only to admins), and internal `ContainerName`/
+  `TargetPort` fields are omitted for non-admin callers. An administrator can add
+  `?includeHidden=true` to reveal hidden apps; every returned app carries its `hidden` flag.
+* `PUT /api/portal/apps`, `POST /api/portal/apps/bulk`, and MCP `save_portal_app` reject any
+  `ExternalUrl` that is not an `http://` or `https://` URL (blocking `javascript:` and other
+  schemes), and `ServerlessWakeMiddleware` runs after authentication/authorization so unauthenticated
+  callers cannot wake protected containers or trigger Wake-on-LAN broadcasts.
 * The Portal view has a **Show hidden** toggle (admins). Hidden cards render dimmed with a
   `hidden` badge, and each card has a hide/unhide (eye) button plus the editor toggle.
 * The editor toggle reads "Hide from the portal" with an explanatory hint.

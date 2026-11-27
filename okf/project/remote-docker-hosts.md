@@ -4,7 +4,7 @@ title: Remote Docker hosts
 description: How DockManager connects to a remote Docker engine — the Unix-socket, mTLS-daemon and single-binary-agent host kinds, the endpoint scheme rules, the certificate validation chain on each side, and the plain-TCP fallback when no certificate is usable.
 tags: [docker, hosts, mtls, agent, tls, runbook]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T12:14:28Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-27T21:52:00Z }
 sources:
   - id: docker-client
     resource: ../../src/eh.DockManager.Server/Docker/DockerSocketClient.cs
@@ -64,13 +64,18 @@ For a TLS host the client accepts the server certificate when **any** of these h
 corresponding rule also decides whether a self-signed daemon can be pinned.[^docker-client]
 
 1. the OS/container trust store trusts it (`SslPolicyErrors.None`);
-2. it chains to DockManager's **internal root CA** (`CertificateManager.ValidateClientCertificate`);
+2. it chains to DockManager's **internal root CA** with the `serverAuth` EKU (`1.3.6.1.5.5.7.3.1`)
+   **and** a DNS or IP SAN matching the target host (`CertificateManager.ValidateServerCertificate`);
 3. its thumbprint **equals** the PEM in the **"CA certificate"** field — i.e. that field is a
    *server-certificate pin*, not a CA bundle.
 
-The exec / attach hijack path (`OpenRawConnectionAsync`) uses a **narrower** callback: only
-rule 2. Terminal and file-browser sessions over a host that is only trusted through the pin
-(rule 3) therefore fail.
+Both `BuildHandler` and the exec/attach hijack path (`OpenRawConnectionAsync`) enforce the same
+three rules. `ClientKeyPem` is encrypted at rest in SQLite with `CryptoVault` (`enc:v1:` prefix)
+and decrypted in memory when loading the mTLS client certificate.
+
+On the `--agent` side (`EhAgent`), client-certificate validation **fails closed** when `--tls-ca`
+is missing, never accepts arbitrary system-CA certificates (`SslPolicyErrors.None` is not trusted),
+and validates exclusively against `/certs/ca.crt` with the `clientAuth` EKU (`1.3.6.1.5.5.7.3.2`).
 
 # Both sides — mTLS daemon (`HttpsMutualTls`)
 

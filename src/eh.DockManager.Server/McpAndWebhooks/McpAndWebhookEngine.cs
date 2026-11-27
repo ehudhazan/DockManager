@@ -175,7 +175,7 @@ public sealed class McpScopes
         if (string.IsNullOrEmpty(target)) return false;
         var pattern = "^" + System.Text.RegularExpressions.Regex.Escape(granted).Replace("\\*", ".*") + "$";
         return System.Text.RegularExpressions.Regex.IsMatch(target.ToLowerInvariant(), pattern,
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100));
     }
 }
 
@@ -310,7 +310,29 @@ public sealed class McpServer
         if (toolName == "container_action" && string.Equals(Arg("action"), "remove", StringComparison.OrdinalIgnoreCase))
             action = "delete";
 
-        if (!scopes.Allows(resource, action, target))
+        var permitted = scopes.Allows(resource, action, target);
+        if (permitted && resource is "container" or "exec" && access.TargetArg == "id"
+            && scopes.TargetLimited(resource) && !string.IsNullOrWhiteSpace(target))
+        {
+            // Canonicalise container IDs/names so passing a hex ID cannot bypass a name-based target scope.
+            try
+            {
+                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                using var inspected = await client.InspectContainerAsync(target, ct).ConfigureAwait(false);
+                if (inspected.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    var canonName = inspected.RootElement.TryGetProperty("Name", out var cn)
+                        ? cn.GetString()?.TrimStart('/') : null;
+                    var canonId = inspected.RootElement.TryGetProperty("Id", out var ci)
+                        ? ci.GetString() : null;
+                    permitted = (canonName is not null && scopes.Allows(resource, action, canonName))
+                             || (canonId is not null && scopes.Allows(resource, action, canonId));
+                }
+            }
+            catch { /* fall back to the raw target check above */ }
+        }
+
+        if (!permitted)
         {
             var scopeHint = $"{resource}:{action}" + (access.TargetArg is null ? "" : ":<name>");
             return Error(idNode, -32003,
@@ -781,15 +803,19 @@ public sealed class McpServer
                 var id = ArgInt("id");
                 var existingHooks = id > 0 ? await _store.GetWebhooksAsync(ct).ConfigureAwait(false) : new List<Webhook>();
                 var hook = existingHooks.FirstOrDefault(w => w.Id == id) ?? new Webhook();
+                var webhookUrl = Arg("url");
+                var (urlOk, urlErr) = await UrlSecurity.ValidateOutboundUrlAsync(webhookUrl, allowPrivateNetworks: true, ct)
+                    .ConfigureAwait(false);
+                if (!urlOk) return Error(idNode, -32602, urlErr ?? "Invalid webhook URL.");
                 hook.Id = id;
                 hook.Name = Arg("name");
                 hook.Kind = Enum.TryParse<WebhookKind>(Arg("kind"), true, out var kind) ? kind : WebhookKind.GenericHmac;
-                hook.Url = Arg("url");
+                hook.Url = webhookUrl;
                 hook.ChatId = Arg("chatId");
                 hook.Events = string.IsNullOrEmpty(Arg("events")) ? hook.Events : Arg("events");
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("enabled", out _)) hook.Enabled = ArgBool("enabled");
                 var secret = Arg("secret");
-                if (!string.IsNullOrEmpty(secret)) hook.Secret = secret;
+                if (!string.IsNullOrEmpty(secret)) hook.Secret = _vault.ProtectSecret(secret);
                 await _store.UpsertWebhookAsync(hook, ct).ConfigureAwait(false);
                 await Audit("webhook.save", hook.Name, null);
                 return TextResult(idNode, $"Webhook '{hook.Name}' saved (id {hook.Id}).");
@@ -994,13 +1020,24 @@ public sealed class McpServer
                 var app = existing ?? new PortalApp { Subdomain = subdomain };
                 app.Name = string.IsNullOrEmpty(Arg("name")) ? app.Name : Arg("name");
                 if (!string.IsNullOrEmpty(Arg("category"))) app.Category = Arg("category");
-                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("icon", out _)) app.Icon = Arg("icon");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("icon", out _))
+                {
+                    var icon = Arg("icon").Trim();
+                    if (icon.Length > 0 && !UrlSecurity.IsSafeHttpUrl(icon) && !icon.StartsWith('/'))
+                        return Error(idNode, -32602, "icon must be an http(s) URL or a relative path.");
+                    app.Icon = icon.Length == 0 ? null : icon;
+                }
                 if (Enum.TryParse<PortalAuthMode>(Arg("auth"), true, out var auth)) app.Auth = auth;
                 if (Enum.TryParse<AutoscaleMode>(Arg("autoscale"), true, out var autoscale)) app.Autoscale = autoscale;
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("targetPort", out _))
                     app.TargetPort = ArgInt("targetPort");
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("externalUrl", out _))
-                    app.ExternalUrl = Arg("externalUrl");
+                {
+                    var extUrl = Arg("externalUrl").Trim();
+                    if (extUrl.Length > 0 && !UrlSecurity.IsSafeHttpUrl(extUrl))
+                        return Error(idNode, -32602, "externalUrl must use http:// or https://.");
+                    app.ExternalUrl = extUrl.Length == 0 ? null : extUrl;
+                }
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("hidden", out _)) app.Hidden = ArgBool("hidden");
                 app.Manual = true;
                 await _store.UpsertPortalAppAsync(app, ct).ConfigureAwait(false);
@@ -1219,7 +1256,7 @@ public sealed class McpServer
                 if (Arg("wakeOnLanMac").Length > 0) host.WakeOnLanMac = Arg("wakeOnLanMac");
                 if (Arg("wakeOnLanBroadcast").Length > 0) host.WakeOnLanBroadcast = Arg("wakeOnLanBroadcast");
                 if (Arg("clientCertPem").Length > 0) host.ClientCertPem = Arg("clientCertPem");
-                if (Arg("clientKeyPem").Length > 0) host.ClientKeyPem = Arg("clientKeyPem");
+                if (Arg("clientKeyPem").Length > 0) host.ClientKeyPem = _vault.ProtectSecret(Arg("clientKeyPem"));
                 if (Arg("caCertPem").Length > 0) host.CaCertPem = Arg("caCertPem");
                 await _store.UpsertDockerHostAsync(host, ct).ConfigureAwait(false);
                 _docker.Invalidate(host.Id);
@@ -1246,10 +1283,10 @@ public sealed class McpServer
                 cluster.Id = id;
                 cluster.Name = Arg("name");
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("enabled", out _)) cluster.Enabled = ArgBool("enabled");
-                if (Arg("kubeConfigYaml").Length > 0) cluster.KubeConfigYaml = Arg("kubeConfigYaml");
-                if (Arg("token").Length > 0) cluster.Token = Arg("token");
+                if (Arg("kubeConfigYaml").Length > 0) cluster.KubeConfigYaml = _vault.ProtectSecret(Arg("kubeConfigYaml"));
+                if (Arg("token").Length > 0) cluster.Token = _vault.ProtectSecret(Arg("token"));
                 if (Arg("clientCertPem").Length > 0) cluster.ClientCertPem = Arg("clientCertPem");
-                if (Arg("clientKeyPem").Length > 0) cluster.ClientKeyPem = Arg("clientKeyPem");
+                if (Arg("clientKeyPem").Length > 0) cluster.ClientKeyPem = _vault.ProtectSecret(Arg("clientKeyPem"));
                 if (Arg("caCertPem").Length > 0) cluster.CaCertPem = Arg("caCertPem");
                 if (Arg("serverUrl").Length > 0) cluster.ServerUrl = Arg("serverUrl");
                 if (Arg("context").Length > 0) cluster.Context = Arg("context");
@@ -1296,9 +1333,9 @@ public sealed class McpServer
                 var secretName = Arg("secretName");
                 if (name.Length == 0 || secretName.Length == 0)
                     return Error(idNode, -32602, "name and secretName are required.");
-                await _compose.SetSecretAsync(secretName, Arg("value"), ct).ConfigureAwait(false);
+                await _compose.SetStackSecretAsync(name, secretName, Arg("value"), ct).ConfigureAwait(false);
                 await Audit("stack.secret", name, secretName);
-                return TextResult(idNode, $"Secret '{secretName}' stored.");
+                return TextResult(idNode, $"Secret '{secretName}' stored for stack '{name}'.");
             }
 
             default:
@@ -1525,12 +1562,14 @@ public sealed class WebhookNotifier : IEventNotifier
 {
     private readonly SqliteWalStore _store;
     private readonly IHttpClientFactory _http;
+    private readonly CryptoVault _vault;
     private readonly ILogger<WebhookNotifier> _log;
 
-    public WebhookNotifier(SqliteWalStore store, IHttpClientFactory http, ILogger<WebhookNotifier> log)
+    public WebhookNotifier(SqliteWalStore store, IHttpClientFactory http, CryptoVault vault, ILogger<WebhookNotifier> log)
     {
         _store = store;
         _http = http;
+        _vault = vault;
         _log = log;
     }
 
@@ -1589,6 +1628,12 @@ public sealed class WebhookNotifier : IEventNotifier
     private async Task SendAsync(HttpClient client, Webhook hook, string eventType, string title, string message,
         object? payload, CancellationToken ct)
     {
+        var (urlOk, urlErr) = await UrlSecurity.ValidateOutboundUrlAsync(hook.Url, allowPrivateNetworks: true, ct)
+            .ConfigureAwait(false);
+        if (!urlOk)
+            throw new InvalidOperationException(urlErr ?? "Blocked webhook destination URL.");
+
+        var secret = _vault.UnprotectSecret(hook.Secret, tryLegacyCiphertext: true);
         var text = $"{title}\n{message}";
         switch (hook.Kind)
         {
@@ -1631,15 +1676,15 @@ public sealed class WebhookNotifier : IEventNotifier
                 using var request = new HttpRequestMessage(HttpMethod.Post, hook.Url) { Content = new StringContent(text) };
                 request.Headers.TryAddWithoutValidation("Title", title);
                 request.Headers.TryAddWithoutValidation("Tags", "container,server");
-                if (!string.IsNullOrEmpty(hook.Secret))
-                    request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + hook.Secret);
+                if (!string.IsNullOrEmpty(secret))
+                    request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + secret);
                 await SendAsync(client, request, ct).ConfigureAwait(false);
                 break;
             }
             case WebhookKind.Gotify:
             {
                 var url = hook.Url.TrimEnd('/') + "/message";
-                if (!string.IsNullOrEmpty(hook.Secret)) url += "?token=" + Uri.EscapeDataString(hook.Secret);
+                if (!string.IsNullOrEmpty(secret)) url += "?token=" + Uri.EscapeDataString(secret);
                 await PostJsonAsync(client, url, new { title, message, priority = 5 }, ct).ConfigureAwait(false);
                 break;
             }
@@ -1659,9 +1704,9 @@ public sealed class WebhookNotifier : IEventNotifier
                     Content = new StringContent(json, Encoding.UTF8, "application/json")
                 };
                 request.Headers.TryAddWithoutValidation("X-EHDM-Event", eventType);
-                if (!string.IsNullOrEmpty(hook.Secret))
+                if (!string.IsNullOrEmpty(secret))
                 {
-                    var mac = new HMACSHA256(Encoding.UTF8.GetBytes(hook.Secret));
+                    using var mac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
                     var signature = Convert.ToHexString(mac.ComputeHash(Encoding.UTF8.GetBytes(json))).ToLowerInvariant();
                     request.Headers.TryAddWithoutValidation("X-Hub-Signature-256", "sha256=" + signature);
                 }

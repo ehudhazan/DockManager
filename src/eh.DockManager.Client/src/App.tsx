@@ -1188,7 +1188,10 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
                 live={liveMetrics}
                 canEdit={isAdmin}
                 onEdit={() => setEditing(app)}
-                onOpen={() => window.open(app.url ?? '#', '_blank')}
+                onOpen={() => {
+                  const target = app.url ?? '';
+                  if (/^https?:\/\//i.test(target)) window.open(target, '_blank', 'noopener,noreferrer');
+                }}
                 onTerminal={() => app.containerName && openTerminal(app.name, api.execUrl(app.containerName, '/bin/sh'))}
                 onToggleHidden={() => toggleHidden(app)}
                 onDelete={() => deleteApp(app)}
@@ -5116,8 +5119,22 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
   const [keys, setKeys] = useState<McpKeyInfo[]>([]);
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qrSvg: string; otpauthUri: string } | null>(null);
   const [totpCode, setTotpCode] = useState('');
+  const [totpDisableOpen, setTotpDisableOpen] = useState(false);
+  const [totpDisableCode, setTotpDisableCode] = useState('');
   const [samlSp, setSamlSp] = useState<Record<string, unknown>>({});
+  const [samlIdp, setSamlIdp] = useState<{
+    enabled: boolean;
+    entityId: string;
+    ssoUrl: string;
+    assertionLifetimeMinutes: number;
+    allowedSps: { entityId: string; acsUrl: string }[];
+  }>({ enabled: false, entityId: '', ssoUrl: '', assertionLifetimeMinutes: 5, allowedSps: [] });
+  const [oidcTab, setOidcTab] = useState<'google' | 'microsoft'>('google');
   const [oidcGoogle, setOidcGoogle] = useState<Record<string, unknown>>({});
+  const [oidcMicrosoft, setOidcMicrosoft] = useState<Record<string, unknown>>({});
+  const [curPassword, setCurPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [pwTotp, setPwTotp] = useState('');
   const [keyModalOpen, setKeyModalOpen] = useState(false);
   const [editingKey, setEditingKey] = useState<McpKeyInfo | null>(null);
   const [rotatedKey, setRotatedKey] = useState<{ name: string; token: string } | null>(null);
@@ -5126,7 +5143,23 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
     api.passkeys().then(setPasskeys).catch(() => undefined);
     api.mcpKeys().then(setKeys).catch(() => undefined);
     api.samlSp().then(setSamlSp).catch(() => undefined);
+    api.samlIdp().then((d) => {
+      const raw = d as Record<string, unknown>;
+      setSamlIdp({
+        enabled: Boolean(raw.enabled),
+        entityId: (raw.entityId as string) ?? '',
+        ssoUrl: (raw.ssoUrl as string) ?? '',
+        assertionLifetimeMinutes: Number(raw.assertionLifetimeMinutes ?? 5),
+        allowedSps: Array.isArray(raw.allowedSps)
+          ? (raw.allowedSps as { entityId?: string; acsUrl?: string }[]).map((sp) => ({
+              entityId: sp.entityId ?? '',
+              acsUrl: sp.acsUrl ?? ''
+            }))
+          : []
+      });
+    }).catch(() => undefined);
     api.oidcProvider('google').then(setOidcGoogle).catch(() => undefined);
+    api.oidcProvider('microsoft').then(setOidcMicrosoft).catch(() => undefined);
   }, []);
 
   useEffect(load, [load]);
@@ -5208,9 +5241,48 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
             <button className="btn-primary" onClick={async () => { setTotpCode(''); setTotpSetup(await api.totpSetup()); }}>
               <Icon name="lock" className="h-4 w-4" /> Set up TOTP
             </button>
-            <button className="btn-ghost" onClick={() => api.totpDisable().then(() => notify('TOTP disabled', 'success'))}>Disable</button>
+            <button className="btn-ghost" onClick={() => { setTotpDisableCode(''); setTotpDisableOpen(true); }}>Disable</button>
           </div>
         </Section>
+
+        {totpDisableOpen && (
+          <Modal title="Disable two-factor authentication" onClose={() => setTotpDisableOpen(false)}>
+            <div className="space-y-3">
+              <p className="text-xs text-slate-400">
+                Enter the current 6-digit code from your authenticator app to confirm disabling two-factor authentication.
+              </p>
+              <Field label="Current 6-digit code">
+                <input
+                  className="input tracking-[0.4em]"
+                  placeholder="000000"
+                  value={totpDisableCode}
+                  onChange={(e) => setTotpDisableCode(e.target.value)}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                />
+              </Field>
+              <div className="flex justify-end gap-2">
+                <button className="btn-ghost" onClick={() => setTotpDisableOpen(false)}>Cancel</button>
+                <button
+                  className="btn-primary"
+                  disabled={totpDisableCode.trim().length !== 6}
+                  onClick={async () => {
+                    try {
+                      await api.totpDisable(totpDisableCode.trim());
+                      notify('TOTP disabled', 'success');
+                      setTotpDisableOpen(false);
+                      setTotpDisableCode('');
+                    } catch (error) {
+                      notify((error as Error).message, 'error');
+                    }
+                  }}
+                >
+                  Confirm disable
+                </button>
+              </div>
+            </div>
+          </Modal>
+        )}
 
         {totpSetup && (
           <Modal title="Set up two-factor authentication" onClose={() => setTotpSetup(null)}>
@@ -5241,13 +5313,70 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
           </Modal>
         )}
 
+        <Section title="Change password" info="Rotate your local DockManager password. Requires your current password (and current TOTP code if 2FA is active).">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Field label="Current password">
+              <input className="input" type="password" autoComplete="current-password" value={curPassword} onChange={(e) => setCurPassword(e.target.value)} />
+            </Field>
+            <Field label="New password" hint="At least 8 characters.">
+              <input className="input" type="password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            </Field>
+          </div>
+          <Field label="TOTP code (if 2FA enabled)" className="mt-2">
+            <input className="input tracking-[0.3em]" placeholder="000000" inputMode="numeric" autoComplete="one-time-code" value={pwTotp} onChange={(e) => setPwTotp(e.target.value)} />
+          </Field>
+          <button
+            className="btn-primary mt-3"
+            disabled={!curPassword || newPassword.length < 8}
+            onClick={async () => {
+              try {
+                await api.changePassword(curPassword, newPassword, pwTotp.trim() || undefined);
+                notify('Password updated', 'success');
+                setCurPassword('');
+                setNewPassword('');
+                setPwTotp('');
+              } catch (error) {
+                notify((error as Error).message, 'error');
+              }
+            }}
+          >
+            Update password
+          </button>
+        </Section>
+
         <Section title="Google / Microsoft OIDC" info="OAuth2 / OpenID Connect. Unknown emails are created as Pending and must be approved in Users.">
-          <Field label="Google Client ID"><input className="input" value={(oidcGoogle.clientId as string) ?? ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientId: e.target.value })} /></Field>
-          <Field label="Google Client Secret" className="mt-2"><input className="input" type="password" placeholder={oidcGoogle.hasSecret ? '(unchanged)' : ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientSecret: e.target.value })} /></Field>
-          <label className="mt-2 flex items-center gap-2 text-sm">
-            <Toggle checked={Boolean(oidcGoogle.enabled)} onChange={(value) => setOidcGoogle({ ...oidcGoogle, enabled: value })} label="OIDC enabled" /> Enabled
-          </label>
-          <button className="btn-primary mt-3" onClick={async () => { await api.saveOidcProvider('google', oidcGoogle); notify('OIDC saved (restart to apply)', 'success'); }}>Save Google OIDC</button>
+          <div className="mb-3 flex gap-1">
+            <button type="button" className={oidcTab === 'google' ? 'btn-primary px-3 py-1 text-xs' : 'btn-ghost px-3 py-1 text-xs'} onClick={() => setOidcTab('google')}>Google</button>
+            <button type="button" className={oidcTab === 'microsoft' ? 'btn-primary px-3 py-1 text-xs' : 'btn-ghost px-3 py-1 text-xs'} onClick={() => setOidcTab('microsoft')}>Microsoft</button>
+          </div>
+          {oidcTab === 'google' ? (
+            <>
+              <Field label="Google Client ID"><input className="input" value={(oidcGoogle.clientId as string) ?? ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientId: e.target.value })} /></Field>
+              <Field label="Google Client Secret" className="mt-2"><input className="input" type="password" placeholder={oidcGoogle.hasSecret ? '(unchanged)' : ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientSecret: e.target.value })} /></Field>
+              <label className="mt-2 flex items-center gap-2 text-sm">
+                <Toggle checked={Boolean(oidcGoogle.enabled)} onChange={(value) => setOidcGoogle({ ...oidcGoogle, enabled: value })} label="Google OIDC enabled" /> Enabled
+              </label>
+              <button className="btn-primary mt-3" onClick={async () => {
+                try { await api.saveOidcProvider('google', oidcGoogle); notify('Google OIDC saved (restart to apply)', 'success'); }
+                catch (error) { notify((error as Error).message, 'error'); }
+              }}>Save Google OIDC</button>
+            </>
+          ) : (
+            <>
+              <Field label="Microsoft Client ID"><input className="input" value={(oidcMicrosoft.clientId as string) ?? ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, clientId: e.target.value })} /></Field>
+              <Field label="Microsoft Client Secret" className="mt-2"><input className="input" type="password" placeholder={oidcMicrosoft.hasSecret ? '(unchanged)' : ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, clientSecret: e.target.value })} /></Field>
+              <Field label="Tenant ID" className="mt-2" hint="Strongly recommended: pin your Entra ID tenant GUID/domain so accounts from external tenants cannot sign in.">
+                <input className="input font-mono text-xs" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" value={(oidcMicrosoft.tenantId as string) ?? ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, tenantId: e.target.value })} />
+              </Field>
+              <label className="mt-2 flex items-center gap-2 text-sm">
+                <Toggle checked={Boolean(oidcMicrosoft.enabled)} onChange={(value) => setOidcMicrosoft({ ...oidcMicrosoft, enabled: value })} label="Microsoft OIDC enabled" /> Enabled
+              </label>
+              <button className="btn-primary mt-3" onClick={async () => {
+                try { await api.saveOidcProvider('microsoft', oidcMicrosoft); notify('Microsoft OIDC saved (restart to apply)', 'success'); }
+                catch (error) { notify((error as Error).message, 'error'); }
+              }}>Save Microsoft OIDC</button>
+            </>
+          )}
         </Section>
 
         <Section title="SAML 2.0 Service Provider" info="Connect Microsoft Entra ID, Google Workspace, Okta or JumpCloud. Download the SP metadata to configure your IdP.">
@@ -5270,11 +5399,103 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
           >
             <input className="input font-mono text-xs" value={(samlSp.idpMetadataUrl as string) ?? ''} onChange={(e) => setSamlSp({ ...samlSp, idpMetadataUrl: e.target.value })} placeholder="https://idp.example.com/app/metadata" />
           </Field>
+          <label className="mt-2 flex items-center gap-2 text-sm">
+            <Toggle checked={Boolean(samlSp.enabled)} onChange={(value) => setSamlSp({ ...samlSp, enabled: value })} label="SAML SP enabled" /> Enabled
+          </label>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <a className="btn-ghost" href={api.samlMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> SP metadata</a>
-            <a className="btn-ghost" href={api.samlIdpMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> IdP metadata</a>
           </div>
-          <button className="btn-primary mt-3" onClick={async () => { await api.saveSamlSp(samlSp); notify('SAML SP saved', 'success'); }}>Save SAML SP</button>
+          <button className="btn-primary mt-3" onClick={async () => {
+            try { await api.saveSamlSp(samlSp); notify('SAML SP saved', 'success'); }
+            catch (error) { notify((error as Error).message, 'error'); }
+          }}>Save SAML SP</button>
+        </Section>
+
+        <Section
+          title="SAML 2.0 Identity Provider"
+          info="Let self-hosted apps trust DockManager as their SAML 2.0 Identity Provider. Only explicitly registered HTTPS Service Providers can receive signed assertions."
+          actions={<a className="btn-ghost px-2 py-1 text-xs" href={api.samlIdpMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> IdP metadata</a>}
+        >
+          <label className="mb-2 flex items-center gap-2 text-sm">
+            <Toggle checked={samlIdp.enabled} onChange={(value) => setSamlIdp({ ...samlIdp, enabled: value })} label="SAML IdP enabled" /> Enabled
+          </label>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Field label="IdP Entity ID">
+              <input className="input font-mono text-xs" value={samlIdp.entityId} onChange={(e) => setSamlIdp({ ...samlIdp, entityId: e.target.value })} />
+            </Field>
+            <Field label="Assertion lifetime (min)">
+              <input className="input" type="number" min={1} max={60} value={samlIdp.assertionLifetimeMinutes} onChange={(e) => setSamlIdp({ ...samlIdp, assertionLifetimeMinutes: Number(e.target.value) || 5 })} />
+            </Field>
+          </div>
+          <Field label="IdP SSO URL" className="mt-2">
+            <input className="input font-mono text-xs" value={samlIdp.ssoUrl} onChange={(e) => setSamlIdp({ ...samlIdp, ssoUrl: e.target.value })} />
+          </Field>
+          <div className="mt-3">
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="label mb-0">Allowed Service Providers</span>
+              <button
+                type="button"
+                className="btn-ghost px-2 py-1 text-xs"
+                onClick={() => setSamlIdp({ ...samlIdp, allowedSps: [...samlIdp.allowedSps, { entityId: '', acsUrl: '' }] })}
+              >
+                <Icon name="plus" className="h-3.5 w-3.5" /> Add SP
+              </button>
+            </div>
+            <div className="space-y-2">
+              {samlIdp.allowedSps.map((sp, idx) => (
+                <div key={idx} className="grid gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+                  <Field label="SP Entity ID">
+                    <input
+                      className="input font-mono text-xs"
+                      placeholder="https://app.example.com/saml"
+                      value={sp.entityId}
+                      onChange={(e) => {
+                        const next = [...samlIdp.allowedSps];
+                        next[idx] = { ...next[idx], entityId: e.target.value };
+                        setSamlIdp({ ...samlIdp, allowedSps: next });
+                      }}
+                    />
+                  </Field>
+                  <Field label="ACS URL (https://)">
+                    <input
+                      className="input font-mono text-xs"
+                      placeholder="https://app.example.com/saml/acs"
+                      value={sp.acsUrl}
+                      onChange={(e) => {
+                        const next = [...samlIdp.allowedSps];
+                        next[idx] = { ...next[idx], acsUrl: e.target.value };
+                        setSamlIdp({ ...samlIdp, allowedSps: next });
+                      }}
+                    />
+                  </Field>
+                  <button
+                    type="button"
+                    className="btn-ghost px-2 py-2 text-xs text-rose-300"
+                    aria-label="Remove allowed SP"
+                    onClick={() => setSamlIdp({ ...samlIdp, allowedSps: samlIdp.allowedSps.filter((_, i) => i !== idx) })}
+                  >
+                    <Icon name="trash" className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+              {samlIdp.allowedSps.length === 0 && (
+                <div className="text-xs text-slate-400">No Service Providers registered yet — /api/saml/idp/sso rejects all requests until at least one HTTPS SP is added.</div>
+              )}
+            </div>
+          </div>
+          <button
+            className="btn-primary mt-3"
+            onClick={async () => {
+              try {
+                await api.saveSamlIdp(samlIdp);
+                notify('SAML IdP saved', 'success');
+              } catch (error) {
+                notify((error as Error).message, 'error');
+              }
+            }}
+          >
+            Save SAML IdP
+          </button>
         </Section>
 
         <Section

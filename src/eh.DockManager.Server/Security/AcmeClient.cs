@@ -252,8 +252,7 @@ public sealed class AcmeClient
             return key;
         }
         var created = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        File.WriteAllText(path, created.ExportECPrivateKeyPem());
-        CryptoVault.TryRestrict(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        CryptoVault.WriteRestrictedText(path, created.ExportECPrivateKeyPem());
         return created;
     }
 

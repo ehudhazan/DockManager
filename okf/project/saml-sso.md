@@ -4,7 +4,7 @@ title: SAML 2.0 SSO (SP & IdP)
 description: How DockManager acts as a SAML 2.0 Service Provider and Identity Provider, the dedicated signing certificate each side persists, why AuthnRequests need an explicit flag, and the trimming prerequisite for XML-DSig.
 tags: [security, saml, sso, certificates, trimming]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T16:58:52Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-27T22:16:00Z }
 sources:
   - id: auth-engine
     resource: ../../src/eh.DockManager.Server/Security/AuthAndSsoEngine.cs
@@ -46,14 +46,30 @@ never invalidates SAML trust and vice versa.[^auth-engine]
 
 | Side | File | Password | Fallback chain |
 |------|------|----------|----------------|
-| SP | `sp-signing.pfx` | `eh-dockmanager-sp` | operator `SpSigningCertPfxBase64`/`SpSigningCertPassword` → existing `sp-signing.pfx` → generate |
-| IdP | `idp-signing.pfx` | `eh-dockmanager-idp` | existing `idp-signing.pfx` → generate |
+| SP | `sp-signing.pfx` | `CryptoVault.DeriveSubkeyHex("saml-sp")` (legacy fallback `eh-dockmanager-sp`) | operator `SpSigningCertPfxBase64`/`SpSigningCertPassword` (encrypted in SQLite) → existing `sp-signing.pfx` → generate |
+| IdP | `idp-signing.pfx` | `CryptoVault.DeriveSubkeyHex("saml-idp")` (legacy fallback `eh-dockmanager-idp`) | existing `idp-signing.pfx` → generate |
 
 `SamlSpService.LoadOrCreateSpSigningCertificate` reuses the persisted SP PFX when it is more
 than seven days from expiry, otherwise issues a fresh 2048-bit RSA self-signed certificate
-(`CN=eh.DockManager SAML SP, O=eh.DockManager`, five-year validity) and writes it with
-`0600` permissions via `CryptoVault.TryRestrict`. The certificate is created lazily, the
-first time the SP is enabled.
+(`CN=eh.DockManager SAML SP, O=eh.DockManager`, five-year validity) and writes it atomically with
+`0600` permissions via `CryptoVault.WriteRestrictedBytes`. The certificate is created lazily, the
+first time the SP is enabled. `GET /api/security/saml/sp` redacts `SpSigningCertPfxBase64` and
+`SpSigningCertPassword` (returning `hasSpSigningCert`).
+
+# Hardening & validation
+
+* **SP `InResponseTo` & replay protection**: `/api/auth/saml2/login` derives the ACS URL from the
+  configured `PortalDomain` (ignoring untrusted `Host` headers) and stores the request ID encrypted
+  with ASP.NET Core Data Protection in `__Host-eh_saml_req`. `/api/auth/saml2/acs` requires and
+  clears that cookie, verifies `InResponseTo` matches, enforces a 512 KB cap on decoded/deflated
+  payloads before `GuardXml`, and records both the response ID and request ID in
+  `SamlAssertionReplayProtector` (which checks SQLite across restarts and fails closed on errors).
+* **IdP SP allowlist & `AudienceRestriction`**: `SamlIdpConfig.AllowedSps` lists trusted Service
+  Providers (`EntityId` + exact `https://` `AcsUrl`). `/api/saml/idp/sso` rejects any request whose
+  ACS URL is not registered, always sets `<AudienceRestriction>` to the matched `EntityId`, and
+  uses a per-request CSP nonce script instead of an inline `onload` handler. The **Security & SSO**
+  view (`SAML 2.0 Identity Provider` section) manages `enabled`, `entityId`, `ssoUrl`,
+  `assertionLifetimeMinutes`, and the `allowedSps` list directly.
 
 # AuthnRequest signing
 

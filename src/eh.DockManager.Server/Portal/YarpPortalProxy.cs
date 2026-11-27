@@ -246,6 +246,19 @@ public sealed class ServerlessWakeMiddleware
             return;
         }
 
+        // Enforce portal auth before starting a stopped container or sending Wake-on-LAN packets.
+        var permitted = app.Auth switch
+        {
+            PortalAuthMode.Admin => context.User.IsInRole(nameof(UserRole.Admin)),
+            PortalAuthMode.Sso => context.User.Identity?.IsAuthenticated == true,
+            _ => true
+        };
+        if (!permitted)
+        {
+            await _next(context).ConfigureAwait(false);
+            return;
+        }
+
         try
         {
             await EnsureAwakeAsync(app, context.RequestAborted).ConfigureAwait(false);

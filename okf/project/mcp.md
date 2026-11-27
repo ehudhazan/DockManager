@@ -4,7 +4,7 @@ title: MCP server permissions & audit
 description: How the built-in MCP server authenticates scoped bearer keys, the resource:action[:target] scope grammar it enforces, the tool surface it exposes, and how every MCP action is attributed in the audit log.
 tags: [mcp, security, permissions, audit, api, scopes]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T12:41:24Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-27T21:52:00Z }
 sources:
   - id: mcp-src
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
@@ -60,7 +60,15 @@ by `+`; an optional third part restricts the grant to named targets (globs allow
   argument) and, if not permitted, returns JSON-RPC error `-32003` naming the missing grant.
   `container_action` with `action=remove` requires the independent `delete` grant.
 * A target-restricted grant also filters list results to the permitted names via
-  `McpScopes.AllowsTarget`.
+  `McpScopes.AllowsTarget`. For target-limited `container` and `exec` tools, the server resolves
+  the container's canonical name and ID via Docker inspect before authorizing, so passing a hex ID
+  cannot bypass a name-based scope.
+* `save_stack_secret` stores secrets in the stack-scoped namespace `secret:<stackName>:<secretName>`
+  (`ComposeStackService.SetStackSecretAsync`), so a key limited to one stack cannot overwrite
+  another stack's or global vault secrets.
+* `POST /mcp` enforces strict `Authorization: Bearer ` prefix parsing and per-IP rate limiting
+  (120 req/min). `save_webhook`, `save_host`, and `save_cluster` encrypt sensitive credentials via
+  `CryptoVault`, and `save_portal_app` restricts `externalUrl`/`icon` to `http(s)` URLs.
 
 # Key lifecycle
 
@@ -122,10 +130,10 @@ Every MCP action is written to `AuditLogs` with `Actor = Mcp` and **`ActorDetail
 provenance feed renders `actorDetail`, so a WebUI action shows the **username** and an MCP action
 shows the **key name**.
 
-`GET /api/events/stream` emits exactly the same JSON shape as `GET /api/system/audit`
-(`id`, `actor`, `actorDetail`, `action`, `target`, `detail`, `success`, `timestamp`); before the
-fix the live feed emitted a different envelope (`type`/`message`) and live rows lost their action
-and key.[^program-cs]
+`GET /api/events/stream` requires the `eh-admin` policy (matching `GET /api/system/audit`) and emits
+exactly the same JSON shape (`id`, `actor`, `actorDetail`, `action`, `target`, `detail`, `success`,
+`timestamp`); before the fix the live feed emitted a different envelope (`type`/`message`) and live
+rows lost their action and key.[^program-cs]
 
 # Related
 

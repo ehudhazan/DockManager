@@ -314,11 +314,9 @@ public sealed class OidcProviderConfig
     public string Provider { get; set; } = "google"; // google | microsoft
     public bool Enabled { get; set; }
     public string ClientId { get; set; } = string.Empty;
-
-    [JsonIgnore]
     public string? ClientSecret { get; set; }
-
     public string? Authority { get; set; }
+    public string? TenantId { get; set; }
     public string? DisplayName { get; set; }
 }
 
@@ -340,12 +338,19 @@ public sealed class SamlSpConfig
     public string ViewerGroup { get; set; } = "dockmanager-viewers";
 }
 
+public sealed class SamlAllowedSp
+{
+    public string EntityId { get; set; } = string.Empty;
+    public string AcsUrl { get; set; } = string.Empty;
+}
+
 public sealed class SamlIdpConfig
 {
     public bool Enabled { get; set; }
     public string EntityId { get; set; } = "https://dock.lan/saml/idp";
     public string SsoUrl { get; set; } = "https://dock.lan/api/saml/idp/sso";
     public int AssertionLifetimeMinutes { get; set; } = 5;
+    public List<SamlAllowedSp> AllowedSps { get; set; } = new();
 }
 
 public sealed class AcmeConfig

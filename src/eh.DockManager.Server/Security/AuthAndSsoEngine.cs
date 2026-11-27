@@ -138,15 +138,24 @@ public static class TotpService
     }
 
     public static bool ValidateCode(string base32Secret, string? code, int window = 1)
+        => ValidateCode(base32Secret, code, out _, window);
+
+    public static bool ValidateCode(string base32Secret, string? code, out long matchedStep, int window = 1)
     {
+        matchedStep = 0;
         if (string.IsNullOrWhiteSpace(code) || code.Length != Digits) return false;
         foreach (var c in code) if (!char.IsDigit(c)) return false;
         var now = DateTimeOffset.UtcNow;
+        var currentStep = now.ToUnixTimeSeconds() / PeriodSeconds;
         var supplied = Encoding.ASCII.GetBytes(code);
         for (int i = -window; i <= window; i++)
         {
             var candidate = Encoding.ASCII.GetBytes(ComputeCode(base32Secret, now.AddSeconds(i * PeriodSeconds)));
-            if (CryptographicOperations.FixedTimeEquals(candidate, supplied)) return true;
+            if (CryptographicOperations.FixedTimeEquals(candidate, supplied))
+            {
+                matchedStep = currentStep + i;
+                return true;
+            }
         }
         return false;
     }
@@ -186,42 +195,83 @@ public sealed class SamlAssertionReplayProtector : ITokenReplayCache
             _log.LogWarning("Rejected replayed SAML token {Key}.", key);
             return false;
         }
-        _seen[key] = expiresOnOffset;
         try
         {
-            return _store.TryInsertSamlAssertionAsync(new SamlSeenAssertion
+            var inserted = _store.TryInsertSamlAssertionAsync(new SamlSeenAssertion
             {
                 Id = key,
                 Issuer = "replay-cache",
                 NotOnOrAfter = expiresOnOffset
             }).GetAwaiter().GetResult();
+            if (!inserted)
+            {
+                _seen[key] = expiresOnOffset;
+                _log.LogWarning("Rejected replayed SAML token {Key} (durable store).", key);
+                return false;
+            }
+            _seen[key] = expiresOnOffset;
+            return true;
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "Replay cache persistence failed for {Key}; using in-memory only.", key);
-            return true;
+            _log.LogError(ex, "Replay cache persistence failed for {Key}; failing closed.", key);
+            return false;
         }
     }
 
     public bool TryFind(string key)
-        => !string.IsNullOrEmpty(key) && _seen.TryGetValue(key, out var exp) && exp > DateTimeOffset.UtcNow;
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        if (_seen.TryGetValue(key, out var exp) && exp > DateTimeOffset.UtcNow) return true;
+        try
+        {
+            if (_store.HasSamlAssertionAsync(key).GetAwaiter().GetResult())
+            {
+                _seen[key] = DateTimeOffset.UtcNow.AddMinutes(10);
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Replay cache lookup failed for {Key}; failing closed.", key);
+            return true;
+        }
+    }
 
     /// <summary>Explicitly records a ResponseId so a replayed top-level response is rejected.</summary>
     public bool RecordResponseId(string responseId, string issuer, DateTimeOffset notOnOrAfter)
     {
+        if (string.IsNullOrWhiteSpace(responseId)) return false;
         var key = "resp:" + responseId;
-        _seen[key] = notOnOrAfter;
+        if (_seen.TryGetValue(key, out var existing) && existing > DateTimeOffset.UtcNow)
+        {
+            _log.LogWarning("Rejected replayed SAML response {ResponseId}.", responseId);
+            return false;
+        }
         try
         {
-            return _store.TryInsertSamlAssertionAsync(new SamlSeenAssertion
+            var inserted = _store.TryInsertSamlAssertionAsync(new SamlSeenAssertion
             {
                 Id = key,
                 ResponseId = responseId,
                 Issuer = issuer,
                 NotOnOrAfter = notOnOrAfter
             }).GetAwaiter().GetResult();
+            if (!inserted)
+            {
+                _seen[key] = notOnOrAfter;
+                _log.LogWarning("Rejected replayed SAML response {ResponseId} (durable store).", responseId);
+                return false;
+            }
+            _seen[key] = notOnOrAfter;
+            return true;
         }
-        catch { return true; }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Replay cache persistence failed for SAML response {ResponseId}; failing closed.", responseId);
+            return false;
+        }
     }
 
     public void Prune() => _store.PruneSamlAssertionsAsync().GetAwaiter().GetResult();
@@ -234,6 +284,7 @@ public sealed class SamlSpService
     private readonly SamlAssertionReplayProtector _replay;
     private readonly IHttpClientFactory _http;
     private readonly CertificateManager _certs;
+    private readonly CryptoVault _vault;
     private readonly ILogger<SamlSpService> _log;
 
     private Saml2Configuration? _configuration;
@@ -241,12 +292,13 @@ public sealed class SamlSpService
     private DateTimeOffset _builtAt = DateTimeOffset.MinValue;
 
     public SamlSpService(SqliteWalStore store, SamlAssertionReplayProtector replay,
-        IHttpClientFactory http, CertificateManager certs, ILogger<SamlSpService> log)
+        IHttpClientFactory http, CertificateManager certs, CryptoVault vault, ILogger<SamlSpService> log)
     {
         _store = store;
         _replay = replay;
         _http = http;
         _certs = certs;
+        _vault = vault;
         _log = log;
     }
 
@@ -300,6 +352,7 @@ public sealed class SamlSpService
 
             if (!string.IsNullOrWhiteSpace(metadataXml))
             {
+                GuardXml(metadataXml);
                 var entity = new EntityDescriptor().ReadIdPSsoDescriptor(metadataXml);
                 config.AllowedIssuer ??= entity.EntityId ?? _spConfig.IdpEntityId;
                 var idp = entity.IdPSsoDescriptor;
@@ -336,8 +389,10 @@ public sealed class SamlSpService
         {
             try
             {
-                var bytes = Convert.FromBase64String(_spConfig.SpSigningCertPfxBase64);
-                return X509CertificateLoader.LoadPkcs12(bytes, _spConfig.SpSigningCertPassword,
+                var pfxBase64 = _vault.UnprotectSecret(_spConfig.SpSigningCertPfxBase64) ?? _spConfig.SpSigningCertPfxBase64;
+                var pfxPassword = _vault.UnprotectSecret(_spConfig.SpSigningCertPassword) ?? _spConfig.SpSigningCertPassword;
+                var bytes = Convert.FromBase64String(pfxBase64);
+                return X509CertificateLoader.LoadPkcs12(bytes, pfxPassword,
                     X509KeyStorageFlags.Exportable);
             }
             catch (Exception ex)
@@ -347,12 +402,15 @@ public sealed class SamlSpService
         }
 
         var path = Path.Combine(EhConstants.CertsDir, "sp-signing.pfx");
-        const string password = "eh-dockmanager-sp";
+        const string legacyPassword = "eh-dockmanager-sp";
+        var password = _vault.DeriveSubkeyHex("saml-sp");
         if (File.Exists(path))
         {
             try
             {
-                var existing = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.Exportable);
+                X509Certificate2 existing;
+                try { existing = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.Exportable); }
+                catch { existing = X509CertificateLoader.LoadPkcs12FromFile(path, legacyPassword, X509KeyStorageFlags.Exportable); }
                 if (existing.NotAfter > DateTimeOffset.UtcNow.AddDays(7)) return existing;
             }
             catch (Exception ex)
@@ -370,11 +428,11 @@ public sealed class SamlSpService
         req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, false));
         var now = DateTimeOffset.UtcNow.AddDays(-1);
         using var self = req.CreateSelfSigned(now, now.AddYears(5));
-        File.WriteAllBytes(path, self.Export(X509ContentType.Pfx, password));
-        CryptoVault.TryRestrict(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var exported = self.Export(X509ContentType.Pfx, password);
+        CryptoVault.WriteRestrictedBytes(path, exported);
         _log.LogInformation("Issued dedicated SAML SP signing certificate at {Path} (expires {Expiry:u}).",
             path, self.NotAfter);
-        return X509CertificateLoader.LoadPkcs12(self.Export(X509ContentType.Pfx, password), password,
+        return X509CertificateLoader.LoadPkcs12(exported, password,
             X509KeyStorageFlags.Exportable);
     }
 
@@ -430,12 +488,15 @@ public sealed class SamlSpService
     }
 
     /// <summary>
-    /// Hardened ACS handler. Performs XXE/XML-bomb validation on the raw message before delegating to
-    /// ITfoxtec for signature and condition validation.
+    /// Hardened ACS handler. Enforces bounded decoding, XXE/XML-bomb validation, mandatory
+    /// <c>InResponseTo</c> state binding, and durable response/assertion replay rejection.
     /// </summary>
     public SamlAssertionResult HandleAcs(bool isPost, NameValueCollection query, NameValueCollection form,
-        string rawQueryString)
+        string rawQueryString, string? expectedInResponseTo = null)
     {
+        if (string.IsNullOrWhiteSpace(expectedInResponseTo))
+            throw new InvalidOperationException("Missing or expired SAML login state cookie.");
+
         var encoded = isPost ? form["SAMLResponse"] : query["SAMLResponse"];
         if (string.IsNullOrEmpty(encoded))
             throw new InvalidOperationException("Missing SAMLResponse payload.");
@@ -458,39 +519,70 @@ public sealed class SamlSpService
         if (response.Status != Saml2StatusCodes.Success)
             throw new InvalidOperationException($"SAML authentication failed with status {response.Status}.");
 
+        if (!string.Equals(response.InResponseToAsString, expectedInResponseTo, StringComparison.Ordinal))
+            throw new InvalidOperationException("SAML InResponseTo does not match the initiated login request.");
+
         var identity = response.ClaimsIdentity;
         var nameId = identity.Get(ClaimTypes.NameIdentifier)
                      ?? identity.Get("http://schemas.itfoxtec.com/ws/2014/02/identity/claims/saml2sessionnameid")
                      ?? identity.Get(ClaimTypes.Name);
         var sessionIndex = identity.Get("http://schemas.itfoxtec.com/ws/2014/02/identity/claims/saml2sessionindex");
 
-        var responseId = response.InResponseToAsString;
+        var responseId = response.IdAsString;
+        var inResponseTo = response.InResponseToAsString;
         var notOnOrAfter = DateTimeOffset.UtcNow.AddMinutes(10);
-        if (!string.IsNullOrEmpty(responseId))
-            _replay.RecordResponseId(responseId, GetLiveConfiguration().Issuer ?? "sp", notOnOrAfter);
+        var issuer = GetLiveConfiguration().Issuer ?? "sp";
+        if (!string.IsNullOrEmpty(responseId) && !_replay.RecordResponseId(responseId, issuer, notOnOrAfter))
+            throw new InvalidOperationException("Replayed SAML response detected.");
+        if (!string.IsNullOrEmpty(inResponseTo) && !_replay.RecordResponseId("irt:" + inResponseTo, issuer, notOnOrAfter))
+            throw new InvalidOperationException("Replayed SAML request state detected.");
 
         return new SamlAssertionResult(identity, nameId, sessionIndex, responseId);
     }
 
-    private static string DecodePost(string value) => Encoding.UTF8.GetString(Convert.FromBase64String(value));
+    private const int MaxDecodedXmlBytes = 524_288;
 
-    private static string DecodeRedirect(string value)
+    internal static string DecodePost(string value)
     {
-        var raw = Convert.FromBase64String(Uri.UnescapeDataString(value));
+        if (value.Length > (MaxDecodedXmlBytes * 4 / 3) + 16)
+            throw new InvalidOperationException("SAML payload exceeds maximum allowed size.");
+        var bytes = Convert.FromBase64String(value);
+        if (bytes.Length > MaxDecodedXmlBytes)
+            throw new InvalidOperationException("SAML XML exceeds maximum allowed size.");
+        return Encoding.UTF8.GetString(bytes);
+    }
+
+    internal static string DecodeRedirect(string value)
+    {
+        var unescaped = Uri.UnescapeDataString(value);
+        if (unescaped.Length > (MaxDecodedXmlBytes * 4 / 3) + 16)
+            throw new InvalidOperationException("SAML redirect payload exceeds maximum allowed size.");
+        var raw = Convert.FromBase64String(unescaped);
         using var input = new MemoryStream(raw);
         using var deflate = new DeflateStream(input, CompressionMode.Decompress);
-        using var reader = new StreamReader(deflate, Encoding.UTF8);
-        return reader.ReadToEnd();
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        int total = 0;
+        while (true)
+        {
+            var read = deflate.Read(buffer, 0, buffer.Length);
+            if (read <= 0) break;
+            total += read;
+            if (total > MaxDecodedXmlBytes)
+                throw new InvalidOperationException("Decompressed SAML payload exceeds maximum allowed size.");
+            output.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
     }
 
     /// <summary>Rejects DTDs, external entity resolution, and oversized documents before unbinding.</summary>
-    private static void GuardXml(string xml)
+    internal static void GuardXml(string xml)
     {
         var settings = new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Prohibit,
             XmlResolver = null,
-            MaxCharactersInDocument = 524_288,
+            MaxCharactersInDocument = MaxDecodedXmlBytes,
             MaxCharactersFromEntities = 0,
             IgnoreComments = true,
             ConformanceLevel = ConformanceLevel.Document
@@ -508,14 +600,16 @@ public sealed class SamlIdpService
 {
     private readonly SqliteWalStore _store;
     private readonly CertificateManager _certs;
+    private readonly CryptoVault _vault;
     private readonly ILogger<SamlIdpService> _log;
     private SamlIdpConfig _config = new();
     private X509Certificate2? _signingCertificate;
 
-    public SamlIdpService(SqliteWalStore store, CertificateManager certs, ILogger<SamlIdpService> log)
+    public SamlIdpService(SqliteWalStore store, CertificateManager certs, CryptoVault vault, ILogger<SamlIdpService> log)
     {
         _store = store;
         _certs = certs;
+        _vault = vault;
         _log = log;
     }
 
@@ -530,12 +624,15 @@ public sealed class SamlIdpService
     private X509Certificate2 LoadOrCreateSigningCertificate()
     {
         var path = Path.Combine(EhConstants.CertsDir, "idp-signing.pfx");
-        const string password = "eh-dockmanager-idp";
+        const string legacyPassword = "eh-dockmanager-idp";
+        var password = _vault.DeriveSubkeyHex("saml-idp");
         if (File.Exists(path))
         {
             try
             {
-                var existing = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.Exportable);
+                X509Certificate2 existing;
+                try { existing = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.Exportable); }
+                catch { existing = X509CertificateLoader.LoadPkcs12FromFile(path, legacyPassword, X509KeyStorageFlags.Exportable); }
                 if (existing.NotAfter > DateTimeOffset.UtcNow.AddDays(7)) return existing;
             }
             catch (Exception ex) { _log.LogWarning(ex, "Reloading SAML IdP signing certificate."); }
@@ -549,10 +646,44 @@ public sealed class SamlIdpService
             X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
         var now = DateTimeOffset.UtcNow.AddDays(-1);
         using var self = req.CreateSelfSigned(now, now.AddYears(5));
-        File.WriteAllBytes(path, self.Export(X509ContentType.Pfx, password));
-        CryptoVault.TryRestrict(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        return X509CertificateLoader.LoadPkcs12(self.Export(X509ContentType.Pfx, password), password,
+        var exported = self.Export(X509ContentType.Pfx, password);
+        CryptoVault.WriteRestrictedBytes(path, exported);
+        return X509CertificateLoader.LoadPkcs12(exported, password,
             X509KeyStorageFlags.Exportable);
+    }
+
+    /// <summary>Parses a SAML AuthnRequest (POST or Redirect binding) safely after XXE/size checks.</summary>
+    public static (string? RequestId, string? Issuer, string? AcsUrl) ParseAuthnRequest(string? encoded, bool isPost)
+    {
+        if (string.IsNullOrWhiteSpace(encoded)) return (null, null, null);
+        var xml = isPost ? SamlSpService.DecodePost(encoded) : SamlSpService.DecodeRedirect(encoded);
+        SamlSpService.GuardXml(xml);
+        var doc = XDocument.Parse(xml, LoadOptions.None);
+        var root = doc.Root;
+        if (root is null || !string.Equals(root.Name.LocalName, "AuthnRequest", StringComparison.Ordinal))
+            throw new InvalidOperationException("Invalid SAML AuthnRequest.");
+        var requestId = root.Attribute("ID")?.Value;
+        var acsUrl = root.Attribute("AssertionConsumerServiceURL")?.Value;
+        var issuer = root.Elements().FirstOrDefault(e => e.Name.LocalName == "Issuer")?.Value?.Trim();
+        return (requestId, issuer, acsUrl);
+    }
+
+    /// <summary>Validates that the requested ACS URL belongs to an explicitly registered HTTPS SP.</summary>
+    public SamlAllowedSp? ValidateSpTarget(string? acsUrl, string? requestedEntityId)
+    {
+        if (string.IsNullOrWhiteSpace(acsUrl) || !UrlSecurity.IsSafeHttpUrl(acsUrl, requireHttps: true))
+            return null;
+        var trimmedAcs = acsUrl.Trim();
+        foreach (var sp in _config.AllowedSps ?? Enumerable.Empty<SamlAllowedSp>())
+        {
+            if (string.IsNullOrWhiteSpace(sp.AcsUrl) || string.IsNullOrWhiteSpace(sp.EntityId)) continue;
+            if (!string.Equals(sp.AcsUrl.Trim(), trimmedAcs, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.IsNullOrWhiteSpace(requestedEntityId)
+                && !string.Equals(sp.EntityId.Trim(), requestedEntityId.Trim(), StringComparison.Ordinal))
+                continue;
+            return sp;
+        }
+        return null;
     }
 
     public string GetMetadataXml()
@@ -577,10 +708,14 @@ public sealed class SamlIdpService
     }
 
     /// <summary>Builds and signs a SAMLResponse for the given user; returns base64 for the POST binding.</summary>
-    public string BuildSignedResponse(string acsUrl, string? audience, string? inResponseTo,
+    public string BuildSignedResponse(string acsUrl, string audience, string? inResponseTo,
         string subjectNameId, IDictionary<string, string> attributes)
     {
         if (_signingCertificate is null) throw new InvalidOperationException("SAML IdP signing certificate unavailable.");
+        if (!UrlSecurity.IsSafeHttpUrl(acsUrl, requireHttps: true))
+            throw new InvalidOperationException("SAML IdP ACS URL must be a registered HTTPS endpoint.");
+        if (string.IsNullOrWhiteSpace(audience))
+            throw new InvalidOperationException("SAML IdP assertion requires an AudienceRestriction.");
         var now = DateTimeOffset.UtcNow;
         var notOnOrAfter = now.AddMinutes(_config.AssertionLifetimeMinutes);
         var responseId = "_" + Guid.NewGuid().ToString("N");
@@ -608,11 +743,11 @@ public sealed class SamlIdpService
                     new XElement(saml + "SubjectConfirmationData",
                         new XAttribute("NotOnOrAfter", notOnOrAfter.ToString("O")),
                         new XAttribute("Recipient", acsUrl),
-                        inResponseTo is null ? new XAttribute("InResponseTo", "") : new XAttribute("InResponseTo", inResponseTo)))),
+                        string.IsNullOrWhiteSpace(inResponseTo) ? null : new XAttribute("InResponseTo", inResponseTo)))),
             new XElement(saml + "Conditions",
                 new XAttribute("NotBefore", now.AddMinutes(-1).ToString("O")),
                 new XAttribute("NotOnOrAfter", notOnOrAfter.ToString("O")),
-                audience is null ? null : new XElement(saml + "AudienceRestriction",
+                new XElement(saml + "AudienceRestriction",
                     new XElement(saml + "Audience", audience))),
             new XElement(saml + "AuthnStatement",
                 new XAttribute("AuthnInstant", now.ToString("O")),
@@ -694,21 +829,34 @@ public sealed class ExternalIdentityService
 
     /// <summary>
     /// Returns the local user for the given external identity, creating a <see cref="UserRole.Pending"/>
-    /// account when it is unknown. The caller is responsible for firing the pending-user webhook.
+    /// account when it is unknown. Never auto-links an external identity into a Local Admin account,
+    /// and requires a verified email before linking across providers.
     /// </summary>
     public async Task<(User User, bool IsNew)> ResolveAsync(IdentityProvider provider, string email,
-        string? displayName, string? subject = null, CancellationToken ct = default)
+        string? displayName, string? subject = null, bool emailVerified = false, CancellationToken ct = default)
     {
         var normalized = email.Trim().ToLowerInvariant();
-        var user = await _store.GetUserByEmailAsync(normalized, ct).ConfigureAwait(false)
-                   ?? await _store.GetUserByUsernameAsync(normalized, ct).ConfigureAwait(false);
+        var user = await _store.GetUserByEmailAsync(normalized, ct).ConfigureAwait(false);
         if (user is not null)
         {
             if (user.Provider == IdentityProvider.Local)
             {
-                // Link an existing local account rather than creating a duplicate.
+                if (user.Role == UserRole.Admin)
+                {
+                    _log.LogWarning("Blocked automatic {Provider} linking to local Admin account {Email}.", provider, normalized);
+                    throw new InvalidOperationException("External login cannot automatically link to a local administrator account.");
+                }
+                if (!emailVerified)
+                {
+                    _log.LogWarning("Blocked unverified {Provider} login linking to local account {Email}.", provider, normalized);
+                    throw new InvalidOperationException("Identity provider did not verify this email address.");
+                }
                 user.LastLoginAt = DateTimeOffset.UtcNow;
                 await _store.UpsertUserAsync(user, ct).ConfigureAwait(false);
+            }
+            else if (user.Provider != provider && !emailVerified)
+            {
+                throw new InvalidOperationException("Identity provider did not verify this email address.");
             }
             return (user, false);
         }
@@ -797,10 +945,11 @@ public sealed class PasskeyService
     }
 
     public async Task<Passkey> CompleteRegistrationAsync(string flowId, string attestationJson,
-        string passkeyName, CancellationToken ct = default)
+        string passkeyName, long expectedUserId, CancellationToken ct = default)
     {
         var ceremony = TakeCeremony(flowId, out var userId);
-        if (userId is null) throw new InvalidOperationException("Unknown passkey registration ceremony.");
+        if (userId is null || userId.Value != expectedUserId)
+            throw new InvalidOperationException("Unknown passkey registration ceremony.");
         var options = CredentialCreateOptions.FromJson(ceremony.OptionsJson);
         var raw = JsonSerializer.Deserialize<AuthenticatorAttestationRawResponse>(attestationJson,
             Fido2Json.Options) ?? throw new InvalidOperationException("Invalid attestation payload.");
@@ -824,7 +973,7 @@ public sealed class PasskeyService
             Transports = (result.Transports ?? Array.Empty<AuthenticatorTransport>()).Select(t => (uint)t).ToArray(),
             BackupEligible = result.IsBackupEligible,
             BackupState = result.IsBackedUp,
-            UserVerified = true,
+            UserVerified = false,
             CreatedAt = DateTimeOffset.UtcNow
         };
         await _store.AddPasskeyAsync(passkey, ct).ConfigureAwait(false);
@@ -868,7 +1017,10 @@ public sealed class PasskeyService
             StoredPublicKey = stored.PublicKey,
             StoredSignatureCounter = (uint)stored.SignCount,
             IsUserHandleOwnerOfCredentialIdCallback = (p, token) =>
-                Task.FromResult(p.CredentialId.SequenceEqual(stored.CredentialId))
+                Task.FromResult(
+                    p.CredentialId.SequenceEqual(stored.CredentialId)
+                    && (p.UserHandle is null || p.UserHandle.Length == 0
+                        || string.Equals(Encoding.UTF8.GetString(p.UserHandle), stored.UserId.ToString(), StringComparison.Ordinal)))
         }, ct).ConfigureAwait(false);
 
         stored.SignCount = result.SignCount;
@@ -926,12 +1078,43 @@ internal static class Fido2Json
 public sealed class AuthService
 {
     private readonly SqliteWalStore _store;
+    private readonly CryptoVault _vault;
     private readonly ILogger<AuthService> _log;
+    private readonly ConcurrentDictionary<long, (string Secret, DateTimeOffset Expires)> _pendingTotp = new();
+    private readonly ConcurrentDictionary<long, long> _lastTotpStep = new();
 
-    public AuthService(SqliteWalStore store, ILogger<AuthService> log)
+    public AuthService(SqliteWalStore store, CryptoVault vault, ILogger<AuthService> log)
     {
         _store = store;
+        _vault = vault;
         _log = log;
+    }
+
+    /// <summary>Stages a new TOTP secret in memory without disabling an active 2FA configuration.</summary>
+    public void StageTotpSetup(long userId, string secret)
+    {
+        _pendingTotp[userId] = (secret, DateTimeOffset.UtcNow.AddMinutes(5));
+        var now = DateTimeOffset.UtcNow;
+        foreach (var kv in _pendingTotp)
+            if (kv.Value.Expires < now) _pendingTotp.TryRemove(kv.Key, out _);
+    }
+
+    public string? GetStagedTotpSecret(long userId)
+        => _pendingTotp.TryGetValue(userId, out var entry) && entry.Expires >= DateTimeOffset.UtcNow
+            ? entry.Secret
+            : null;
+
+    public void ClearStagedTotp(long userId) => _pendingTotp.TryRemove(userId, out _);
+
+    /// <summary>Validates a TOTP code and rejects replay of the same or earlier time step.</summary>
+    public bool ValidateTotpWithReplayGuard(long userId, string? storedOrPlainSecret, string? code)
+    {
+        var secret = _vault.UnprotectSecret(storedOrPlainSecret);
+        if (string.IsNullOrEmpty(secret)) return false;
+        if (!TotpService.ValidateCode(secret, code, out var step)) return false;
+        if (_lastTotpStep.TryGetValue(userId, out var prev) && step <= prev) return false;
+        _lastTotpStep[userId] = step;
+        return true;
     }
 
     public async Task<User?> EnsureBootstrapAdminAsync(string username, string password, CancellationToken ct = default)
@@ -973,7 +1156,7 @@ public sealed class AuthService
         if (user.TotpEnabled)
         {
             if (string.IsNullOrEmpty(totpCode)) return (LoginOutcome.RequiresTotp, user);
-            if (string.IsNullOrEmpty(user.TotpSecret) || !TotpService.ValidateCode(user.TotpSecret, totpCode))
+            if (!ValidateTotpWithReplayGuard(user.Id, user.TotpSecret, totpCode))
                 return (LoginOutcome.InvalidCredentials, null);
         }
         user.LastLoginAt = DateTimeOffset.UtcNow;

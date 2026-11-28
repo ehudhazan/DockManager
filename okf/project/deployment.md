@@ -4,7 +4,7 @@ title: Host preparation
 description: "Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback."
 tags: [deployment, compose, permissions, bootstrap]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T08:15:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T09:07:00Z }
 sources:
   - id: compose-file
     resource: ../../docker-compose.yml
@@ -128,6 +128,15 @@ In addition to Docker Compose, production-ready Kubernetes manifests are provide
   locally and `docker compose build` retags it). The container and compose project are still
   named `eh-dockmanager`, so `docker logs eh-dockmanager` and the `.env`/`./data` steps above
   are unchanged.
+* **Snap Docker (`snap.docker.dockerd`) AppArmor conflict.** On Ubuntu hosts using the
+  Snap package of Docker, `snap.docker.dockerd` runs confined and AppArmor blocks the
+  profile transition to `docker-default` when `no-new-privileges:true` is set, failing
+  with `exec /app/eh-dockmanager: operation not permitted` (exit `255`) before the binary
+  starts. Recommended fix: switch to the official `apt` `docker-ce` package. Workaround
+  if keeping Snap Docker: clear `security_opt` in a local `docker-compose.override.yml`
+  (`security_opt: []`) or comment out `no-new-privileges:true` in `docker-compose.yml`
+  (keep `cap_drop: [ALL]` and `read_only: true`). See the quick-start and troubleshooting
+  comments in [`docker-compose.yml`](../../docker-compose.yml).
 * **Publishing to Docker Hub.** `./build.sh` builds, tags the image both `latest` and the
   date-based version (`yyyy.M.d.<buildNumber>`), and pushes both tags from the build host
   (the operator's `docker login` credentials in `~/.docker/config.json` are already in

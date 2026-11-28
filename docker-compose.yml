@@ -1,18 +1,30 @@
 # File: docker-compose.yml
 #
-# Host preparation (required):
-#   * The image runs as uid/gid 64198 (distroless, non-root). Docker creates a
-#     missing bind-mount directory as root:root, so the first run fails with
-#     "Access to the path '/data/stacks' is denied". Pre-create the directory and
-#     give it to the container's uid/gid:
-#       mkdir -p data && sudo chown -R 64198:64198 data
-#   * The container must be in the host's docker group to read the socket. Set
-#     DOCKER_GID to the host's group id (getent group docker | cut -d: -f3) in
-#     .env, or the default 999 below is used.
+# Quick start (run in the directory containing this file):
+#   1. Pre-create ./data owned by the container's non-root uid/gid (64198:64198):
+#        mkdir -p data && sudo chown -R 64198:64198 data
+#   2. Create .env with your host's docker group id (required to read /var/run/docker.sock):
+#        echo "DOCKER_GID=$(getent group docker | cut -d: -f3)" > .env
+#      (Or copy .env.example to .env and edit DOCKER_GID, EHDM_PORTAL_DOMAIN, EHDM_LAN_IP,
+#       and optionally EHDM_ADMIN_USER / EHDM_ADMIN_PASSWORD.)
+#   3. Start with the prebuilt Docker Hub image:
+#        docker compose pull && docker compose up -d --no-build
+#      (Or `docker compose up -d` when building from a full repo checkout.)
+#   4. If EHDM_ADMIN_PASSWORD was left empty, read the generated first-run password:
+#        docker logs eh-dockmanager | grep "Initial admin"
+#
+# Troubleshooting — Snap Docker (Ubuntu `snap install docker`):
+#   Snap's `snap.docker.dockerd` AppArmor profile blocks `no-new-privileges:true`,
+#   causing `exec /app/eh-dockmanager: operation not permitted` (exit 255).
+#   Recommended: use the official Docker Engine (`apt` `docker-ce`) instead of Snap.
+#   Workaround if keeping Snap Docker: comment out `no-new-privileges:true` below
+#   (or create a local `docker-compose.override.yml` with `security_opt: []`).
+#
 name: eh-dockmanager
 
 services:
   eh-dockmanager:
+    # Remove/skip `build:` (or pass `--no-build`) if deploying without the source repo.
     build:
       context: .
       args:
@@ -32,6 +44,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./data:/data
+    # Must match the host's `docker` group GID (`getent group docker | cut -d: -f3`).
     group_add:
       - "${DOCKER_GID:-999}"
     environment:
@@ -42,10 +55,12 @@ services:
       - EHDM_PORTAL_DOMAIN=${EHDM_PORTAL_DOMAIN:-dock.lan}
       - EHDM_LAN_IP=${EHDM_LAN_IP:-10.10.1.1}
       # First-run bootstrap administrator (only used when the users table is empty).
+      # Leave EHDM_ADMIN_PASSWORD empty to auto-generate a random 16-byte password.
       - EHDM_ADMIN_USER=${EHDM_ADMIN_USER:-admin}
       - EHDM_ADMIN_PASSWORD=${EHDM_ADMIN_PASSWORD:-}
     read_only: true
     security_opt:
+      # Comment out if running under Snap Docker (`snap.docker.dockerd` AppArmor conflict).
       - no-new-privileges:true
     cap_drop:
       - ALL

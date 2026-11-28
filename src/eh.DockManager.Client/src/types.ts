@@ -591,4 +591,5 @@ export type ViewKey =
   | 'hosts'
   | 'users'
   | 'security'
+  | 'updates'
   | 'settings';

@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:55:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:57:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -194,12 +194,13 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   tips describing the SP entity id and the IdP metadata URL.
 * **Passkey guidance.** The Passkeys section carries a callout explaining that browsers refuse
   WebAuthn on a certificate-error origin and pointing at the `ca.crt` download.
-* **Settings explains itself.** The TLS section lists concise per-platform steps for trusting
+* **Settings & Updates.** The Settings TLS section lists concise per-platform steps for trusting
   `ca.crt` (Windows / macOS / Linux / iOS / Android) and warns to browse by hostname, not IP; a
   **Let's Encrypt** section configures automatic HTTPS — see
-  [Let's Encrypt (ACME v2)](/project/lets-encrypt.md); and a **Self-update** section lets admins
-  check for a new DockManager image, trigger a step-up-guarded **Update now**, and configure an
-  automatic daily (`HH:mm`), weekly (day + `HH:mm`), or interval schedule.
+  [Let's Encrypt (ACME v2)](/project/lets-encrypt.md). App version checking and self-update
+  scheduling live on their own admin-only **Updates** view (`#updates`, under `Configure` in `NAV`),
+  where admins check for a new DockManager image, trigger a step-up-guarded **Update now**, and
+  configure an automatic daily (`HH:mm`), weekly (day + `HH:mm`), or interval schedule.
 * **Installable app (PWA).** `public/manifest.webmanifest` (name, `standalone`, **raster PNG icons**
   at 192/512 plus maskable variants and an SVG extra), a pass-through `public/sw.js` registered from
   `main.tsx`, a PNG `apple-touch-icon`, and the `apple-*` meta tags make the client installable. A

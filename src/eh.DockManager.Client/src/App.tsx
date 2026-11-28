@@ -113,6 +113,8 @@ const NAV: NavItem[] = [
     blurb: 'Accounts, roles, approvals and per-user access.' },
   { key: 'security', label: 'Security', icon: 'shield', group: 'Configure', adminOnly: true,
     blurb: 'Passkeys, TOTP, SSO providers and MCP API keys.' },
+  { key: 'updates', label: 'Updates', icon: 'download', group: 'Configure', adminOnly: true,
+    blurb: 'Check for new DockManager versions, apply self-updates and configure the update schedule.' },
   { key: 'settings', label: 'Settings', icon: 'settings', group: 'Configure', adminOnly: true,
     blurb: 'Hostname, TLS certificate, storage paths and system information.' }
 ];
@@ -446,6 +448,7 @@ export default function App() {
           )}
           {view === 'users' && <UsersView notify={notify} session={session} />}
           {view === 'security' && <SecurityAndSsoView notify={notify} />}
+          {view === 'updates' && <UpdatesView notify={notify} />}
           {view === 'settings' && <SettingsView notify={notify} />}
         </main>
       </div>
@@ -8024,6 +8027,20 @@ function certCovers(cert: CertificateInfo | undefined, domain: string): boolean 
   return dns.includes(`*.${parts.slice(1).join('.')}`);
 }
 
+function UpdatesView({ notify }: { notify: Notify }) {
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="Updates"
+        icon="download"
+        subtitle="Check for newer DockManager versions and configure automatic self-updates."
+        info="Pulls the configured DockManager image via the local Docker socket and recreates this container using a short-lived helper container from the new image. The UI reloads automatically once the new container is healthy."
+      />
+      <SelfUpdateSection notify={notify} />
+    </div>
+  );
+}
+
 /** Grouped display preferences (kept in localStorage, applied by every relevant view). */
 function SelfUpdateSection({ notify }: { notify: Notify }) {
   const [status, setStatus] = useState<SelfUpdateStatus | null>(null);
@@ -8531,8 +8548,6 @@ function SettingsView({ notify }: { notify: Notify }) {
           </div>
         )}
       </Section>
-
-      <SelfUpdateSection notify={notify} />
 
       <DisplaySettings />
 

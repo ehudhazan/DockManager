@@ -4,7 +4,7 @@ title: Host preparation
 description: Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback.
 tags: [deployment, compose, permissions, bootstrap]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T13:36:43Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-27T22:30:00Z }
 sources:
   - id: compose-file
     resource: ../../docker-compose.yml
@@ -107,7 +107,7 @@ container list confirms the Docker socket is reachable through the `group_add` g
   (the operator's `docker login` credentials in `~/.docker/config.json` are already in
   place). The version tag pins the release; `latest` follows the newest build. Run
   `./build.sh --no-push` to build and tag without publishing. The last push
-  (`2026-11-14T13:35Z`, via `./build.sh`) carried tags `latest` and `2026.11.14.10` with the
-  same digest `sha256:a2cf4769eb950f6a35f6eb36138e36a0e4e828230f98c3975b823bd71f0c45ae`. See
+  (`2026-11-27T22:29Z`) carried tags `latest` and `2026.11.27.12` (commit `acbb3d8`) with the
+  same digest `sha256:4c095bf4b05c123d4f5d831f6aad6b589abbc87248e7dfe1cf7d63fdc4034d33`. See
   the Publishing bullet in [Stack constraints](/project/stack-constraints.md) for the build
   ordering rule.

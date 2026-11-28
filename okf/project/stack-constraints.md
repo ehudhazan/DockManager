@@ -4,7 +4,7 @@ title: Stack constraints
 description: Binding dependency, build, container, port, and storage constraints for eh.DockManager, including the audited NuGet allowlist and banned packages.
 tags: [constraints, dependencies, build, security]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-27T22:30:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T08:15:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -69,9 +69,9 @@ failures, and are accepted per the allowlist below.
   operator's `~/.docker/config.json` (`docker login`); no push happens in CI or in the
   Dockerfile. Pass `./build.sh --no-push` to build and tag locally without publishing. The
   version tag pins the exact release; `latest` is the moving convenience tag. Last
-  successful push: `2026-11-27T22:29Z`, which pushed both `latest` and
-  `2026.11.27.12` (git commit count 12, commit `acbb3d8`) with digest
-  `sha256:4c095bf4b05c123d4f5d831f6aad6b589abbc87248e7dfe1cf7d63fdc4034d33`. Always publish
+  successful push: `2026-11-28T08:14Z`, which pushed both `latest` and
+  `2026.11.28.15` (git commit count 15, commit `b0425e7`) with digest
+  `sha256:dfe78fab96f2d0d62e150a86c2348f817f75ccc054c23ed5459aed56cf9a6898`. Always publish
   through `./build.sh`, so the pushed layer carries the git-commit-count build number; a
   plain `docker compose build` leaves `BUILD_NUMBER` empty, stamps a clock fallback, and
   does not push.

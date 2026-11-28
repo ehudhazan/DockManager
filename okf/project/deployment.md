@@ -133,7 +133,7 @@ In addition to Docker Compose, production-ready Kubernetes manifests are provide
   (the operator's `docker login` credentials in `~/.docker/config.json` are already in
   place). The version tag pins the release; `latest` follows the newest build. Run
   `./build.sh --no-push` to build and tag without publishing. The last push
-  (`2026-11-27T22:29Z`) carried tags `latest` and `2026.11.27.12` (commit `acbb3d8`) with the
-  same digest `sha256:4c095bf4b05c123d4f5d831f6aad6b589abbc87248e7dfe1cf7d63fdc4034d33`. See
+  (`2026-11-28T08:14Z`) carried tags `latest` and `2026.11.28.15` (commit `b0425e7`) with the
+  same digest `sha256:dfe78fab96f2d0d62e150a86c2348f817f75ccc054c23ed5459aed56cf9a6898`. See
   the Publishing bullet in [Stack constraints](/project/stack-constraints.md) for the build
   ordering rule.

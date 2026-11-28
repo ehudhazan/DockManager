@@ -228,6 +228,22 @@ public sealed class WeeklyScheduleSlot
     public string Time { get; set; } = "04:00"; // HH:mm (24h local time)
 }
 
+public sealed class SelfUpdateConfig
+{
+    public bool Enabled { get; set; }
+    public int IntervalMinutes { get; set; } = 1440; // 1440 = daily, 10080 = weekly
+    public string DailyTime { get; set; } = "04:00";
+    public List<WeeklyScheduleSlot>? Schedule { get; set; }
+    public bool PruneOldImages { get; set; } = true;
+    public DateTimeOffset? LastCheckedAt { get; set; }
+    public DateTimeOffset? LastUpdatedAt { get; set; }
+    public string? LastError { get; set; }
+    public bool UpdateAvailable { get; set; }
+    public string? CurrentImageId { get; set; }
+    public string? LatestImageId { get; set; }
+    public string? ImageName { get; set; }
+}
+
 public sealed class StackMeta
 {
     public string Name { get; set; } = string.Empty;

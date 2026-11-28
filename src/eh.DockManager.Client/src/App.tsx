@@ -67,6 +67,7 @@ import type {
   PortalAppInput,
   PortalCandidate,
   RegistryInfo,
+  SelfUpdateStatus,
   SessionUser,
   StackSummary,
   SystemInfo,
@@ -1425,12 +1426,19 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   const [showHidden, setShowHidden] = useState(false);
   const [editing, setEditing] = useState<PortalApp | null>(null);
   const [addingAvailable, setAddingAvailable] = useState(false);
+  const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.portal', 30);
 
   const load = useCallback(() => {
     api.landing(showHidden && isAdmin).then(setLanding).catch((e) => notify((e as Error).message, 'error'));
   }, [notify, showHidden, isAdmin]);
 
   useEffect(load, [load]);
+
+  useEffect(() => {
+    if (refresh <= 0) return undefined;
+    const timer = window.setInterval(load, refresh * 1000);
+    return () => window.clearInterval(timer);
+  }, [load, refresh]);
 
   const toggleHidden = async (app: PortalApp) => {
     try {
@@ -1517,13 +1525,14 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
         subtitle={landing ? `Published at https://${landing.domain} · ${landing.apps.length} application${landing.apps.length === 1 ? '' : 's'}` : 'Loading applications…'}
         info={
           <>
-            This is the public landing page. Each card is a container or external link that DockManager
-            reverse-proxies under <code>https://&lt;subdomain&gt;.{landing?.domain ?? 'dock.lan'}</code>. Edit a card
-            to change its name, icon, category or access mode; drag cards or use the arrows to reorder within a category; press <code>/</code> to search.
+            This is the public landing page. Each row is a container or external link that DockManager
+            reverse-proxies under <code>https://{landing?.domain ?? 'dock.lan'}/&lt;app&gt;/</code>. Edit an entry
+            to change its name, icon, category or access mode; drag rows or use the arrows to reorder within a category; press <code>/</code> to search.
           </>
         }
         actions={
           <>
+            <RefreshControl value={refresh} onChange={setRefresh} />
             <button className="btn-ghost" onClick={async () => { await api.refreshPortal(); load(); notify('Discovery refreshed', 'success'); }}>
               <Icon name="refreshCw" className="h-4 w-4" /> Refresh
             </button>
@@ -7899,7 +7908,226 @@ function certCovers(cert: CertificateInfo | undefined, domain: string): boolean 
 }
 
 /** Grouped display preferences (kept in localStorage, applied by every relevant view). */
+function SelfUpdateSection({ notify }: { notify: Notify }) {
+  const [status, setStatus] = useState<SelfUpdateStatus | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [interval, setInterval] = useState(1440);
+  const [dailyTime, setDailyTime] = useState('04:00');
+  const [schedule, setSchedule] = useState<{ day: number; time: string }[]>(DEFAULT_WEEKLY_SCHEDULE);
+  const [prune, setPrune] = useState(true);
+  const [busy, setBusy] = useState<'check' | 'apply' | 'save' | null>(null);
+
+  const syncFrom = useCallback((s: SelfUpdateStatus) => {
+    setStatus(s);
+    setEnabled(s.enabled);
+    setInterval(s.intervalMinutes);
+    setDailyTime(s.dailyTime || '04:00');
+    setSchedule(s.schedule && s.schedule.length > 0 ? s.schedule : DEFAULT_WEEKLY_SCHEDULE);
+    setPrune(s.pruneOldImages);
+  }, []);
+
+  useEffect(() => {
+    api.selfUpdateStatus().then(syncFrom).catch(() => undefined);
+  }, [syncFrom]);
+
+  const toggleDay = (day: number) => {
+    setSchedule((prev) => {
+      const exists = prev.some((slot) => slot.day === day);
+      if (exists) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((slot) => slot.day !== day);
+      }
+      return [...prev, { day, time: '04:00' }].sort((a, b) => a.day - b.day);
+    });
+  };
+
+  const checkNow = async () => {
+    setBusy('check');
+    try {
+      const next = await api.checkSelfUpdate();
+      syncFrom(next);
+      if (next.lastError) notify(next.lastError, 'error');
+      else notify(next.updateAvailable ? 'A new DockManager image is available' : 'DockManager is up to date', next.updateAvailable ? 'info' : 'success');
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const applyNow = async () => {
+    setBusy('apply');
+    try {
+      const res = await api.applySelfUpdate();
+      notify(res.message || 'Self-update started; DockManager will restart shortly.', 'success', 8000);
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const saveSchedule = async () => {
+    setBusy('save');
+    try {
+      const next = await api.saveSelfUpdate({
+        enabled,
+        intervalMinutes: interval,
+        dailyTime,
+        schedule: interval === 10080 ? schedule : DEFAULT_WEEKLY_SCHEDULE,
+        pruneOldImages: prune
+      });
+      syncFrom(next);
+      notify('Self-update schedule saved', 'success');
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Section
+      title="Self-update"
+      description="Check for newer DockManager container images and update automatically or on demand."
+      info="Pulls the configured DockManager image via the local Docker socket and recreates this container using a short-lived helper container from the new image. The UI reloads automatically once the new container is healthy."
+    >
+      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+        {status && (
+          <StatusPill
+            status={!status.supported ? 'unavailable' : status.updateAvailable ? 'update available' : 'up to date'}
+          />
+        )}
+        <span>Version <code className="font-mono text-slate-200">{status ? `v${status.currentVersion}` : '—'}</code></span>
+        {status?.imageName && <span>Image <code className="font-mono text-slate-200">{status.imageName}</code></span>}
+        {status?.lastCheckedAt && <span className="text-slate-400">Checked {formatRelative(status.lastCheckedAt)}</span>}
+        {status?.lastUpdatedAt && <span className="text-slate-400">Updated {formatRelative(status.lastUpdatedAt)}</span>}
+      </div>
+
+      {status && !status.supported && status.unsupportedReason && (
+        <div className="mt-3">
+          <Callout tone="warn" title="Self-update unavailable">{status.unsupportedReason}</Callout>
+        </div>
+      )}
+
+      {status?.lastError && (
+        <div className="mt-3">
+          <Callout tone="bad" title="Last self-update error">{status.lastError}</Callout>
+        </div>
+      )}
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button type="button" className="btn-ghost" disabled={busy !== null || !status?.supported} onClick={checkNow}>
+          <Icon name="refreshCw" className="h-4 w-4" /> {busy === 'check' ? 'Checking…' : 'Check for new version'}
+        </button>
+        {status?.updateAvailable && (
+          <ConfirmButton
+            label={busy === 'apply' ? 'Updating…' : 'Update now'}
+            confirmLabel="Confirm self-update"
+            busy={busy === 'apply'}
+            onConfirm={applyNow}
+          />
+        )}
+      </div>
+
+      <div className="mt-4 space-y-3 border-t border-ink-800/80 pt-3">
+        <div className="flex flex-wrap items-center gap-4 text-sm">
+          <label className="flex items-center gap-2">
+            <Toggle checked={enabled} onChange={setEnabled} label="Automatic self-update enabled" /> Automatic updates
+          </label>
+          <label className="flex items-center gap-2">
+            Schedule
+            <select
+              className="input w-36 py-1"
+              value={INTERVAL_PRESETS.some((p) => p.minutes === interval) ? String(interval) : 'custom'}
+              aria-label="Self-update schedule interval"
+              onChange={(e) => { if (e.target.value !== 'custom') setInterval(Number(e.target.value)); }}
+            >
+              {INTERVAL_PRESETS.map((preset) => (
+                <option key={preset.minutes} value={preset.minutes}>{preset.label}</option>
+              ))}
+              <option value="custom">Custom…</option>
+            </select>
+            <input
+              className="input w-20 py-1"
+              type="number"
+              min={1}
+              value={interval}
+              aria-label="Self-update interval in minutes"
+              onChange={(e) => setInterval(Number(e.target.value))}
+            />
+            <span className="text-slate-400">min</span>
+          </label>
+          {interval === 1440 && (
+            <label className="flex items-center gap-2 text-xs text-slate-300">
+              Time
+              <input
+                type="time"
+                className="input w-28 py-1 text-xs"
+                value={dailyTime}
+                aria-label="Daily self-update time"
+                onChange={(e) => setDailyTime(e.target.value || '04:00')}
+              />
+            </label>
+          )}
+          <label className="flex items-center gap-2">
+            <Toggle checked={prune} onChange={setPrune} label="Prune old DockManager images" /> Prune old images
+          </label>
+          <button type="button" className="btn-primary px-3 py-1.5 text-xs" disabled={busy !== null} onClick={saveSchedule}>
+            {busy === 'save' ? 'Saving…' : 'Save schedule'}
+          </button>
+        </div>
+
+        {interval === 10080 && (
+          <div className="space-y-2 border-t border-ink-800/60 pt-2">
+            <div className="text-xs text-slate-400">Weekly schedule (days and local run time):</div>
+            <div className="flex flex-wrap gap-1.5">
+              {WEEK_DAYS.map((d) => {
+                const active = schedule.some((s) => s.day === d.day);
+                return (
+                  <button
+                    key={d.day}
+                    type="button"
+                    onClick={() => toggleDay(d.day)}
+                    aria-pressed={active}
+                    className={classNames(
+                      'rounded-full border px-2.5 py-1 text-xs transition-colors',
+                      active
+                        ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
+                        : 'border-ink-700 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    {d.short}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {schedule.map((slot) => {
+                const info = WEEK_DAYS.find((d) => d.day === slot.day);
+                return (
+                  <label key={slot.day} className="flex items-center gap-2 rounded-lg border border-ink-800 bg-ink-950/60 px-2.5 py-1 text-xs">
+                    <span className="text-slate-300">{info?.name ?? slot.day}</span>
+                    <input
+                      type="time"
+                      className="input w-28 py-0.5 text-xs"
+                      value={slot.time}
+                      aria-label={`${info?.name ?? slot.day} self-update time`}
+                      onChange={(e) => setSchedule((prev) => prev.map((s) => (s.day === slot.day ? { ...s, time: e.target.value || '04:00' } : s)))}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </Section>
+  );
+}
+
 function DisplaySettings() {
+  const [portalRefresh, setPortalRefresh] = usePersistentState<number>('ehdm.refresh.portal', 30);
   const [dashboardRefresh, setDashboardRefresh] = usePersistentState<number>('ehdm.refresh.dashboard', 10);
   const [containerRefresh, setContainerRefresh] = usePersistentState<number>('ehdm.refresh.containers', 5);
   const [stackRefresh, setStackRefresh] = usePersistentState<number>('ehdm.refresh.stacks', 30);
@@ -7911,7 +8139,11 @@ function DisplaySettings() {
       description="Defaults for auto-refresh and log presentation. Stored in this browser only."
       info="Each view can still override its own refresh interval while you are on it; these are the defaults a new visit starts with."
     >
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div>
+          <div className="label">Portal refresh</div>
+          <RefreshControl value={portalRefresh} onChange={setPortalRefresh} label="Portal" />
+        </div>
         <div>
           <div className="label">Dashboard refresh</div>
           <RefreshControl value={dashboardRefresh} onChange={setDashboardRefresh} label="Dashboard" />
@@ -8182,6 +8414,8 @@ function SettingsView({ notify }: { notify: Notify }) {
           </div>
         )}
       </Section>
+
+      <SelfUpdateSection notify={notify} />
 
       <DisplaySettings />
 

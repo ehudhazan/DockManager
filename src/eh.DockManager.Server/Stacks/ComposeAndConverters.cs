@@ -1384,49 +1384,8 @@ public sealed class StackAutoUpdateWorker : BackgroundService
     }
 
     public static bool IsDue(StackMeta meta, DateTimeOffset nowLocal)
-    {
-        if (!meta.AutoUpdateEnabled) return false;
-        if (meta.AutoUpdateIntervalMinutes == 10080)
-        {
-            var slots = meta.AutoUpdateSchedule is { Count: > 0 }
-                ? meta.AutoUpdateSchedule
-                : new List<WeeklyScheduleSlot> { new() { Day = (int)DayOfWeek.Friday, Time = "04:00" } };
-
-            DateTimeOffset? latestScheduled = null;
-            foreach (var slot in slots)
-            {
-                if (slot.Day < 0 || slot.Day > 6) continue;
-                var time = TimeOnly.TryParseExact(slot.Time, "HH:mm",
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    System.Globalization.DateTimeStyles.None, out var parsed)
-                    ? parsed
-                    : new TimeOnly(4, 0);
-
-                var targetDow = (DayOfWeek)slot.Day;
-                var daysBack = ((int)nowLocal.DayOfWeek - (int)targetDow + 7) % 7;
-                var candidateDate = nowLocal.Date.AddDays(-daysBack);
-                var candidateLocal = new DateTime(candidateDate.Year, candidateDate.Month, candidateDate.Day,
-                    time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
-                var offset = TimeZoneInfo.Local.GetUtcOffset(candidateLocal);
-                var candidate = new DateTimeOffset(candidateLocal, offset);
-                if (candidate > nowLocal)
-                {
-                    candidateDate = candidateDate.AddDays(-7);
-                    candidateLocal = new DateTime(candidateDate.Year, candidateDate.Month, candidateDate.Day,
-                        time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
-                    candidate = new DateTimeOffset(candidateLocal, TimeZoneInfo.Local.GetUtcOffset(candidateLocal));
-                }
-                if (latestScheduled is null || candidate > latestScheduled.Value)
-                    latestScheduled = candidate;
-            }
-
-            return latestScheduled is not null
-                && (meta.LastUpdateCheckAt is null || meta.LastUpdateCheckAt.Value < latestScheduled.Value);
-        }
-
-        return meta.LastUpdateCheckAt is null
-            || (nowLocal - meta.LastUpdateCheckAt.Value).TotalMinutes >= Math.Max(1, meta.AutoUpdateIntervalMinutes);
-    }
+        => ScheduleEvaluator.IsDue(meta.AutoUpdateEnabled, meta.AutoUpdateIntervalMinutes,
+            meta.AutoUpdateSchedule, null, meta.LastUpdateCheckAt, nowLocal);
 
     private async Task RunCycleAsync(CancellationToken ct)
     {
@@ -1458,5 +1417,70 @@ public sealed class StackAutoUpdateWorker : BackgroundService
             }
         }
     }
+}
+
+/// <summary>Shared schedule evaluator for interval, daily (at HH:mm), and weekly (day + HH:mm) jobs.</summary>
+public static class ScheduleEvaluator
+{
+    public static bool IsDue(bool enabled, int intervalMinutes, List<WeeklyScheduleSlot>? weeklySchedule,
+        string? dailyTime, DateTimeOffset? lastRunAt, DateTimeOffset nowLocal)
+    {
+        if (!enabled) return false;
+
+        if (intervalMinutes == 1440 && !string.IsNullOrWhiteSpace(dailyTime))
+        {
+            var time = ParseTime(dailyTime);
+            var todayLocal = new DateTime(nowLocal.Year, nowLocal.Month, nowLocal.Day,
+                time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
+            var candidate = new DateTimeOffset(todayLocal, TimeZoneInfo.Local.GetUtcOffset(todayLocal));
+            if (candidate > nowLocal)
+            {
+                var yday = todayLocal.AddDays(-1);
+                candidate = new DateTimeOffset(yday, TimeZoneInfo.Local.GetUtcOffset(yday));
+            }
+            return lastRunAt is null || lastRunAt.Value < candidate;
+        }
+
+        if (intervalMinutes == 10080)
+        {
+            var slots = weeklySchedule is { Count: > 0 }
+                ? weeklySchedule
+                : new List<WeeklyScheduleSlot> { new() { Day = (int)DayOfWeek.Friday, Time = "04:00" } };
+
+            DateTimeOffset? latestScheduled = null;
+            foreach (var slot in slots)
+            {
+                if (slot.Day < 0 || slot.Day > 6) continue;
+                var time = ParseTime(slot.Time);
+                var targetDow = (DayOfWeek)slot.Day;
+                var daysBack = ((int)nowLocal.DayOfWeek - (int)targetDow + 7) % 7;
+                var candidateDate = nowLocal.Date.AddDays(-daysBack);
+                var candidateLocal = new DateTime(candidateDate.Year, candidateDate.Month, candidateDate.Day,
+                    time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
+                var candidate = new DateTimeOffset(candidateLocal, TimeZoneInfo.Local.GetUtcOffset(candidateLocal));
+                if (candidate > nowLocal)
+                {
+                    candidateDate = candidateDate.AddDays(-7);
+                    candidateLocal = new DateTime(candidateDate.Year, candidateDate.Month, candidateDate.Day,
+                        time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
+                    candidate = new DateTimeOffset(candidateLocal, TimeZoneInfo.Local.GetUtcOffset(candidateLocal));
+                }
+                if (latestScheduled is null || candidate > latestScheduled.Value)
+                    latestScheduled = candidate;
+            }
+
+            return latestScheduled is not null && (lastRunAt is null || lastRunAt.Value < latestScheduled.Value);
+        }
+
+        return lastRunAt is null
+            || (nowLocal - lastRunAt.Value).TotalMinutes >= Math.Max(1, intervalMinutes);
+    }
+
+    private static TimeOnly ParseTime(string? value)
+        => TimeOnly.TryParseExact(value, "HH:mm",
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var parsed)
+            ? parsed
+            : new TimeOnly(4, 0);
 }
 

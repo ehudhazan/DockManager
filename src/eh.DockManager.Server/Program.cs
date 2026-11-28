@@ -64,6 +64,12 @@ if (args.Contains("--agent"))
     return;
 }
 
+if (args.Contains("--self-update"))
+{
+    await EhSelfUpdater.RunAsync();
+    return;
+}
+
 Directory.CreateDirectory(EhConstants.DataDir);
 Directory.CreateDirectory(EhConstants.StacksDir);
 Directory.CreateDirectory(EhConstants.CertsDir);
@@ -158,6 +164,8 @@ builder.Services.AddSingleton<WakeOnLanService>();
 builder.Services.AddSingleton<PortalDiscoveryService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<PortalDiscoveryService>());
 builder.Services.AddHostedService<StackAutoUpdateWorker>();
+builder.Services.AddSingleton<SelfUpdateService>();
+builder.Services.AddHostedService<SelfUpdateWorker>();
 builder.Services.AddSingleton<AcmeChallengeStore>();
 builder.Services.AddSingleton<AcmeClient>();
 builder.Services.AddHostedService<AcmeRenewalWorker>();
@@ -1423,6 +1431,53 @@ system.MapPost("/acme/issue", async (HttpContext ctx, CancellationToken ct) =>
     }, ct);
 
     return Results.Json(new { ok = result.Success, domains = result.Domains, notAfter = result.NotAfter, error = result.Error });
+}).RequireAuthorization("eh-admin");
+
+system.MapGet("/self-update", async (SelfUpdateService su, CancellationToken ct) =>
+    Results.Json(await su.GetStatusAsync(BuildVersion(), ct)))
+    .RequireAuthorization("eh-admin");
+
+system.MapPut("/self-update", async (HttpContext ctx, SelfUpdateService su, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<SelfUpdateRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest();
+    var cfg = await su.GetConfigAsync(ct);
+    cfg.Enabled = body.Enabled;
+    cfg.IntervalMinutes = Math.Max(1, body.IntervalMinutes);
+    cfg.DailyTime = string.IsNullOrWhiteSpace(body.DailyTime) ? "04:00" : body.DailyTime.Trim();
+    cfg.Schedule = body.IntervalMinutes == 10080
+        ? (body.Schedule is { Count: > 0 }
+            ? body.Schedule
+            : new List<WeeklyScheduleSlot> { new() { Day = (int)DayOfWeek.Friday, Time = "04:00" } })
+        : body.Schedule;
+    cfg.PruneOldImages = body.PruneOldImages;
+    if (cfg.Enabled && cfg.LastCheckedAt is null && (cfg.IntervalMinutes == 1440 || cfg.IntervalMinutes == 10080))
+        cfg.LastCheckedAt = DateTimeOffset.UtcNow;
+    await su.SaveConfigAsync(cfg, ct);
+
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "system.self_update.config", Target = "eh-dockmanager",
+        Detail = cfg.Enabled ? $"enabled ({cfg.IntervalMinutes}m)" : "disabled",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+
+    return Results.Json(await su.GetStatusAsync(BuildVersion(), ct));
+}).RequireAuthorization("eh-admin");
+
+system.MapPost("/self-update/check", async (SelfUpdateService su, CancellationToken ct) =>
+    Results.Json(await su.CheckAsync(BuildVersion(), ct)))
+    .RequireAuthorization("eh-admin");
+
+system.MapPost("/self-update/apply", async (HttpContext ctx, SelfUpdateService su, CancellationToken ct) =>
+{
+    if (await RequireStepUpResultAsync(ctx, "self-update DockManager", ct) is { } stepUp) return stepUp;
+    var res = await su.ApplyUpdateAsync(BuildVersion(), ActorKind.WebUi,
+        ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return res.Started
+        ? Results.Json(res, statusCode: StatusCodes.Status202Accepted)
+        : Results.BadRequest(new { error = res.Message });
 }).RequireAuthorization("eh-admin");
 
 // ── Stacks ───────────────────────────────────────────────────────────────────
@@ -2721,6 +2776,8 @@ internal sealed record SaveStackRequest
 internal sealed record StackActionRequest(string Action);
 internal sealed record AutoUpdateRequest(bool Enabled, int IntervalMinutes, bool PruneOldImages, bool RollbackOnFailure,
     List<WeeklyScheduleSlot>? Schedule = null);
+internal sealed record SelfUpdateRequest(bool Enabled, int IntervalMinutes, string? DailyTime,
+    List<WeeklyScheduleSlot>? Schedule, bool PruneOldImages);
 internal sealed record ContainerActionRequest(string Action);
 internal sealed record RunContainerRequest(string Image, string? Name, string? Command, string[]? Env, string[]? Ports, string? RestartPolicy, bool? Start);
 internal sealed record PullRequest(string Image, string? Tag, long? RegistryId);

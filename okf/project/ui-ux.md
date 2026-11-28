@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:10:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:25:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -42,7 +42,10 @@ mobile. This concept records the conventions so later changes stay consistent.[^
 * **Info affordance (`i`).** `InfoTip` renders a small `i` button: it opens on tap and on hover —
   hover only when the pointer reports `hover: hover`, because a touch tap also synthesises
   `mouseenter` and would leave the balloon stuck open — closes on outside-pointer or `Escape`, and
-  is never nested inside another button. The balloon is rendered through a **portal on
+  is never nested inside another button. When shown, the balloon uses `pointer-events-auto` and a
+  short hover-leave grace timer across both the trigger and the portalled balloon so users can move
+  their pointer into scrollable balloons (such as long image label lists) and click/drag scrollbars
+  without dismissing them. The balloon is rendered through a **portal on
   `document.body`** as a `position: fixed` box placed from the trigger's viewport rect: clamped
   horizontally to the viewport (8 px margin), flipped above the trigger when it would run off the
   bottom edge, re-placed on resize or any scroll, and painted at `z-[65]` so it sits above the
@@ -134,7 +137,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   MCP client at `/mcp`, that users are manageable over MCP **except Admin accounts**, and that the key
   **name** is what appears in the audit log; see [MCP server permissions & audit](/project/mcp.md).
 * **Refresh control everywhere it matters.** A compact **Refresh** dropdown (Off / 1s / 5s / 10s / 30s /
-  1m / 5m / 10m / 30m) replaces the old Live checkbox on the Dashboard, Containers, Stacks and Images
+  1m / 5m / 10m / 30m) replaces the old Live checkbox on the Portal, Dashboard, Containers, Stacks and Images
   views; the chosen interval is persisted per view (`ehdm.refresh.*`) and the defaults are editable in
   Settings → **Display settings**. The legacy 5 s/12 s timers are gone.
 * **Expandable operational info.** `Expand` is a disclosure: an always-visible summary line plus details
@@ -190,7 +193,9 @@ mobile. This concept records the conventions so later changes stay consistent.[^
 * **Settings explains itself.** The TLS section lists concise per-platform steps for trusting
   `ca.crt` (Windows / macOS / Linux / iOS / Android) and warns to browse by hostname, not IP; a
   **Let's Encrypt** section configures automatic HTTPS — see
-  [Let's Encrypt (ACME v2)](/project/lets-encrypt.md).
+  [Let's Encrypt (ACME v2)](/project/lets-encrypt.md); and a **Self-update** section lets admins
+  check for a new DockManager image, trigger a step-up-guarded **Update now**, and configure an
+  automatic daily (`HH:mm`), weekly (day + `HH:mm`), or interval schedule.
 * **Installable app (PWA).** `public/manifest.webmanifest` (name, `standalone`, **raster PNG icons**
   at 192/512 plus maskable variants and an SVG extra), a pass-through `public/sw.js` registered from
   `main.tsx`, a PNG `apple-touch-icon`, and the `apple-*` meta tags make the client installable. A

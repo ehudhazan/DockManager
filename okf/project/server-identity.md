@@ -4,7 +4,7 @@ title: Server identity & hostname settings
 description: How the portal hostname is configured and how it drives the TLS certificate and portal app URLs, including the settings and user-update API endpoints.
 tags: [settings, hostname, portal-domain, tls, certificate, users, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:01:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:20:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -94,6 +94,9 @@ certificate is active it replaces the internal leaf and the startup re-issue ste
 | `POST` | `/api/users` | Create a local user (username, password, optional email/role); PBKDF2-hashed, audited |
 | `GET`/`PUT` | `/api/system/acme` | Read/save the Let's Encrypt config (domain, email, staging) |
 | `POST` | `/api/system/acme/issue` | Issue or renew a Let's Encrypt certificate now and hot-swap it |
+| `GET`/`PUT` | `/api/system/self-update` | Read/save DockManager self-update status and schedule (daily at `HH:mm`, weekly day/time, or interval) |
+| `POST` | `/api/system/self-update/check` | Pull the configured DockManager image and check whether a newer image ID is available |
+| `POST` | `/api/system/self-update/apply` | Step-up guarded; spawns a detached `--self-update` helper container from the new image to recreate DockManager |
 
 All require the `eh-admin` policy. API responses are sent with `Cache-Control: no-store`.[^program-cs]
 

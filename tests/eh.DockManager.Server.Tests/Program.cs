@@ -520,6 +520,53 @@ try
         await Task.CompletedTask;
     });
 
+    await TestAsync("21. ScheduleEvaluator supports daily HH:mm schedules", async () =>
+    {
+        var tz = TimeZoneInfo.Local;
+        var before4 = new DateTimeOffset(2026, 11, 28, 3, 50, 0, tz.GetUtcOffset(new DateTime(2026, 11, 28, 3, 50, 0)));
+        var after4 = new DateTimeOffset(2026, 11, 28, 4, 5, 0, tz.GetUtcOffset(new DateTime(2026, 11, 28, 4, 5, 0)));
+        var yesterdayAfter4 = after4.AddDays(-1);
+        Assert(!ScheduleEvaluator.IsDue(true, 1440, null, "04:00", yesterdayAfter4, before4), "Should not be due before today's 04:00");
+        Assert(ScheduleEvaluator.IsDue(true, 1440, null, "04:00", yesterdayAfter4, after4), "Should be due after today's 04:00");
+        Assert(!ScheduleEvaluator.IsDue(true, 1440, null, "04:00", after4, after4.AddMinutes(10)), "Should not re-run on same day");
+        await Task.CompletedTask;
+    });
+
+    await TestAsync("22. SelfUpdateService.BuildCloneCreateConfig clones binds, env, ports and custom networks", async () =>
+    {
+        using var doc = JsonDocument.Parse("""
+            {
+              "Id": "abc123def456",
+              "Name": "/eh-dockmanager",
+              "Config": {
+                "Image": "ehudhazan/dockmanager:latest",
+                "Env": ["EHDM_PORTAL_DOMAIN=ehapdm.duckdns.org"],
+                "Labels": {"com.docker.compose.project": "eh-dockmanager"},
+                "ExposedPorts": {"443/tcp": {}}
+              },
+              "HostConfig": {
+                "Binds": ["/var/run/docker.sock:/var/run/docker.sock", "./data:/data"],
+                "PortBindings": {"443/tcp": [{"HostIp": "", "HostPort": "443"}]},
+                "GroupAdd": ["999"],
+                "ReadonlyRootfs": true
+              },
+              "NetworkSettings": {
+                "Networks": {"eh-dockmanager_default": {}, "bridge": {}}
+              }
+            }
+            """);
+        var json = SelfUpdateService.BuildCloneCreateConfig(doc.RootElement, "ehudhazan/dockmanager:latest");
+        using var cloned = JsonDocument.Parse(json);
+        Assert(cloned.RootElement.GetProperty("Image").GetString() == "ehudhazan/dockmanager:latest", "Cloned image should match");
+        Assert(cloned.RootElement.GetProperty("HostConfig").GetProperty("ReadonlyRootfs").GetBoolean(), "ReadonlyRootfs should be preserved");
+        Assert(cloned.RootElement.GetProperty("HostConfig").GetProperty("GroupAdd")[0].GetString() == "999", "GroupAdd should be preserved");
+        Assert(cloned.RootElement.GetProperty("NetworkingConfig").GetProperty("EndpointsConfig").TryGetProperty("eh-dockmanager_default", out _),
+            "Custom compose network should be preserved");
+        Assert(!cloned.RootElement.GetProperty("NetworkingConfig").GetProperty("EndpointsConfig").TryGetProperty("bridge", out _),
+            "Default bridge network should not be duplicated in EndpointsConfig");
+        await Task.CompletedTask;
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

@@ -22,6 +22,7 @@ import type {
   PortalAppInput,
   PortalCandidatesResponse,
   RegistryInfo,
+  SelfUpdateStatus,
   SessionUser,
   StackSecretMeta,
   StackStats,
@@ -152,6 +153,18 @@ export const api = {
     put<{ saved: boolean; directory: string }>('/api/system/acme', payload),
   issueAcme: () =>
     post<{ ok: boolean; domains: string[]; notAfter?: string | null; error?: string | null }>('/api/system/acme/issue'),
+
+  // ── Self-update ─────────────────────────────────────────────────────────
+  selfUpdateStatus: () => get<SelfUpdateStatus>('/api/system/self-update'),
+  saveSelfUpdate: (payload: {
+    enabled: boolean;
+    intervalMinutes: number;
+    dailyTime: string;
+    schedule: { day: number; time: string }[];
+    pruneOldImages: boolean;
+  }) => put<SelfUpdateStatus>('/api/system/self-update', payload),
+  checkSelfUpdate: () => post<SelfUpdateStatus>('/api/system/self-update/check'),
+  applySelfUpdate: () => post<{ started: boolean; message: string }>('/api/system/self-update/apply'),
 
   // ── Portal ──────────────────────────────────────────────────────────────
   landing: (includeHidden = false) =>

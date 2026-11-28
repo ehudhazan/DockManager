@@ -111,7 +111,31 @@ export function InfoTip({ label, children, className }: { label: string; childre
   const [hovered, setHovered] = useState(false);
   const ref = useRef<HTMLSpanElement | null>(null);
   const tipRef = useRef<HTMLSpanElement | null>(null);
+  const leaveTimer = useRef<number | null>(null);
   const shown = open || hovered;
+
+  const cancelLeave = () => {
+    if (leaveTimer.current !== null) {
+      window.clearTimeout(leaveTimer.current);
+      leaveTimer.current = null;
+    }
+  };
+
+  const enterHover = () => {
+    cancelLeave();
+    // Hover-open is for real pointers only: a touch tap also synthesises mouseenter,
+    // which would otherwise leave the balloon stuck open on a phone.
+    if (window.matchMedia('(hover: hover)').matches) setHovered(true);
+  };
+
+  const scheduleLeave = () => {
+    cancelLeave();
+    leaveTimer.current = window.setTimeout(() => {
+      setHovered(false);
+    }, 140);
+  };
+
+  useEffect(() => () => cancelLeave(), []);
 
   // The balloon is rendered in a portal on `document.body` and positioned from the
   // trigger's viewport rect. Two reasons:
@@ -162,7 +186,8 @@ export function InfoTip({ label, children, className }: { label: string; childre
   useEffect(() => {
     if (!open) return undefined;
     const onDown = (event: PointerEvent) => {
-      if (!ref.current?.contains(event.target as Node)) setOpen(false);
+      const target = event.target as Node;
+      if (!ref.current?.contains(target) && !tipRef.current?.contains(target)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setOpen(false);
@@ -179,12 +204,8 @@ export function InfoTip({ label, children, className }: { label: string; childre
     <span
       ref={ref}
       className={classNames('relative inline-flex align-middle', className)}
-      onMouseEnter={() => {
-        // Hover-open is for real pointers only: a touch tap also synthesises mouseenter,
-        // which would otherwise leave the balloon stuck open on a phone.
-        if (window.matchMedia('(hover: hover)').matches) setHovered(true);
-      }}
-      onMouseLeave={() => setHovered(false)}
+      onMouseEnter={enterHover}
+      onMouseLeave={scheduleLeave}
     >
       <button
         type="button"
@@ -202,11 +223,13 @@ export function InfoTip({ label, children, className }: { label: string; childre
         <span
           ref={tipRef}
           role="tooltip"
+          onMouseEnter={enterHover}
+          onMouseLeave={scheduleLeave}
           className={classNames(
             // z-[65]: above every overlay (cards, bottom sheet and modals at z-50/z-60), below
             // the toast (z-[70]) — a ball of text must never end up behind a dialog.
-            'pointer-events-none fixed z-[65] w-64 max-w-[78vw] rounded-xl border border-ink-700 bg-ink-850 p-3 text-left text-xs font-normal normal-case leading-relaxed tracking-normal text-slate-300 shadow-2xl transition-opacity duration-150',
-            shown ? 'visible opacity-100' : 'invisible opacity-0'
+            'fixed z-[65] w-64 max-w-[78vw] rounded-xl border border-ink-700 bg-ink-850 p-3 text-left text-xs font-normal normal-case leading-relaxed tracking-normal text-slate-300 shadow-2xl transition-opacity duration-150',
+            shown ? 'pointer-events-auto visible opacity-100' : 'pointer-events-none invisible opacity-0'
           )}
         >
           {children}

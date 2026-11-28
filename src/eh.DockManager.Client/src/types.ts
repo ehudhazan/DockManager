@@ -91,6 +91,25 @@ export interface WeeklyScheduleSlot {
   time: string; // HH:mm
 }
 
+export interface SelfUpdateStatus {
+  supported: boolean;
+  unsupportedReason?: string | null;
+  currentVersion: string;
+  containerName?: string | null;
+  imageName?: string | null;
+  currentImageId?: string | null;
+  latestImageId?: string | null;
+  updateAvailable: boolean;
+  enabled: boolean;
+  intervalMinutes: number;
+  dailyTime: string;
+  schedule: WeeklyScheduleSlot[];
+  pruneOldImages: boolean;
+  lastCheckedAt?: string | null;
+  lastUpdatedAt?: string | null;
+  lastError?: string | null;
+}
+
 export interface StackSummary {
   name: string;
   state: string;

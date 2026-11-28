@@ -4,7 +4,7 @@ title: eh.DockManager
 description: Home-server and enterprise container/cluster control plane, port 443 reverse proxy and app portal, auto-updater, and MCP server built on .NET 11 and React 19.
 tags: [project, dockmanager, architecture]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T08:15:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:20:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -52,7 +52,7 @@ build rules.[^prompt-md]
 | `README.md` | Project README: features, architecture, quick start, configuration, HTTPS/trust, auth, MCP, development and publishing |
 | `global.json` | .NET SDK pin (`11.0.100`, `rollForward: latestMajor`) |
 | `opencode.json` | OpenCode configuration (default model `openrouter/deepseek/deepseek-v4.1-flash`; DebugMCP and Chrome DevTools MCP servers) |
-| `src/eh.DockManager.Server/` | ASP.NET Core server, implemented: `Program.cs` (hosts everything), `Models/DomainModels.cs`, `Data/SqliteWalStore.cs`, `Security/{CryptoAndCertManager,AuthAndSsoEngine,QrCodeGenerator,AcmeClient}.cs`, `Docker/{DockerSocketClient,DockerStreamDemuxer,NetworkMetricsTracker}.cs`, `Stacks/{ComposeAndConverters,ComposeSchemaValidator}.cs`, `Kubernetes/KubeClusterService.cs`, `Portal/{YarpPortalProxy,PortalAppCandidates,PortalSelf}.cs`, `McpAndWebhooks/McpAndWebhookEngine.cs`, `ILLink.Descriptors.xml` (trimmer roots for XML-DSig; see [SAML 2.0 SSO](/project/saml-sso.md)) |
+| `src/eh.DockManager.Server/` | ASP.NET Core server, implemented: `Program.cs` (hosts everything, plus `--health-probe`, `--agent`, `--self-update`), `Models/DomainModels.cs`, `Data/SqliteWalStore.cs`, `Security/{CryptoAndCertManager,AuthAndSsoEngine,QrCodeGenerator,AcmeClient}.cs`, `Docker/{DockerSocketClient,DockerStreamDemuxer,NetworkMetricsTracker,SelfUpdateService}.cs`, `Stacks/{ComposeAndConverters,ComposeSchemaValidator}.cs`, `Kubernetes/KubeClusterService.cs`, `Portal/{YarpPortalProxy,PortalAppCandidates,PortalSelf}.cs`, `McpAndWebhooks/McpAndWebhookEngine.cs`, `ILLink.Descriptors.xml` (trimmer roots for XML-DSig; see [SAML 2.0 SSO](/project/saml-sso.md)) |
 | `src/eh.DockManager.Client/` | Vite + React 19 + Tailwind client, implemented: `index.html`, `package.json`, `vite.config.ts`, `tailwind.config.js`, `postcss.config.js`, `tsconfig.json`, and `src/{main.tsx,App.tsx,ui.tsx,icons.tsx,yaml.ts,utils.ts,api.ts,types.ts,index.css}` (see [UI & UX conventions](/project/ui-ux.md)) |
 | `tests/eh.DockManager.Server.Tests/` | Zero-dependency .NET 11 security & integration regression test suite (`dotnet run --project tests/eh.DockManager.Server.Tests/eh.DockManager.Server.Tests.csproj`, 17 checks covering PKI/mTLS EKU+SAN, stack path/secret/`.env` containment, Vault metadata/delete, SAML SP/IdP & replay, OIDC/TOTP & step-up confirmation, registry isolation, SSRF/URL guards, DataProtection vault, MCP scopes, and MCP multi-host `hostId` validation) |
 | `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.env.example` | Multi-stage build and deployment, published as the Docker Hub image `ehudhazan/dockmanager` (the compose file also keeps its `build:` section so `./build.sh` builds and tags `latest` + the date-based version and pushes both); `.env.example` is the host-local template (the real `.env` is gitignored) |

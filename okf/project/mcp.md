@@ -4,7 +4,7 @@ title: MCP server permissions & audit
 description: How the built-in MCP server authenticates scoped bearer keys, the resource:action[:target] scope grammar it enforces, the tool surface it exposes, and how every MCP action is attributed in the audit log.
 tags: [mcp, security, permissions, audit, api, scopes]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-27T21:52:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
 sources:
   - id: mcp-src
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
@@ -86,7 +86,13 @@ provenance feed shows who changed which key. Because the key **name** is what ap
 
 # Tool surface
 
-**60 tools** cover the control plane, grouped by resource:
+**60 tools** cover the control plane, grouped by resource. Every Docker-backed container, image, and
+stack-runtime tool (`list_containers`, `get_container`, `container_action`, `get_container_logs`,
+`exec_command`, `create_container`, `list_container_files`, `read_container_file`, `list_images`,
+`get_image`, `pull_image`, `remove_image`, `prune_unused_images`, `deploy_stack`, `stack_action`)
+accepts an optional numeric `hostId` parameter to target any configured Docker host (defaulting to
+the local host when omitted; unknown or non-positive IDs return JSON-RPC `-32602`, and target-limited
+container/exec scope canonicalization inspects the container on the requested `hostId`):
 
 | Resource | Tools |
 |----------|-------|

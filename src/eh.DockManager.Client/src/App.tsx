@@ -1,9 +1,10 @@
 // File: src/eh.DockManager.Client/src/App.tsx
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { api } from './api';
+import { api, setStepUpHandler } from './api';
 import { Icon, type IconName } from './icons';
 import {
   Callout,
@@ -154,6 +155,27 @@ export default function App() {
   const [inspector, setInspector] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastId = useRef(0);
+  const [stepUpPrompt, setStepUpPrompt] = useState<{ action?: string; error?: string } | null>(null);
+  const stepUpResolverRef = useRef<((code: string | null) => void) | null>(null);
+
+  useEffect(() => {
+    setStepUpHandler((context) => new Promise<string | null>((resolve) => {
+      stepUpResolverRef.current = resolve;
+      setStepUpPrompt(context);
+    }));
+    return () => {
+      setStepUpHandler(null);
+      stepUpResolverRef.current?.(null);
+      stepUpResolverRef.current = null;
+    };
+  }, []);
+
+  const resolveStepUp = useCallback((code: string | null) => {
+    const resolver = stepUpResolverRef.current;
+    stepUpResolverRef.current = null;
+    setStepUpPrompt(null);
+    resolver?.(code);
+  }, []);
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
@@ -394,7 +416,22 @@ export default function App() {
       )}
 
       {inspector && (
-        <ContainerInspector id={inspector} onClose={() => setInspector(null)} notify={notify} openTerminal={openTerminal} />
+        <ContainerInspector
+          id={inspector}
+          hostId={activeHost}
+          onClose={() => setInspector(null)}
+          notify={notify}
+          openTerminal={openTerminal}
+        />
+      )}
+
+      {stepUpPrompt && (
+        <StepUpTotpModal
+          action={stepUpPrompt.action}
+          error={stepUpPrompt.error}
+          onSubmit={(code) => resolveStepUp(code)}
+          onCancel={() => resolveStepUp(null)}
+        />
       )}
 
       <TerminalDrawer
@@ -406,6 +443,68 @@ export default function App() {
 
       {toast && <Toast key={toast.id} toast={toast} onClose={closeToast} />}
     </div>
+  );
+}
+
+/** Step-up TOTP confirmation dialog triggered automatically when a destructive call requires 2FA verification. */
+function StepUpTotpModal({
+  action,
+  error,
+  onSubmit,
+  onCancel
+}: {
+  action?: string;
+  error?: string;
+  onSubmit: (code: string) => void;
+  onCancel: () => void;
+}) {
+  const [code, setCode] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setCode('');
+    inputRef.current?.focus();
+  }, [action, error]);
+
+  const submit = () => {
+    const trimmed = code.trim();
+    if (trimmed.length === 6) onSubmit(trimmed);
+  };
+
+  return (
+    <Modal title="Confirm destructive action" onClose={onCancel}>
+      <form
+        className="space-y-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <p className="text-xs leading-relaxed text-slate-300">
+          Enter your current 6-digit authenticator code to confirm{' '}
+          <strong className="text-slate-100">{action || 'this destructive action'}</strong>.
+          Verification stays active for 2 minutes so follow-up actions complete smoothly.
+        </p>
+        {error && <Callout tone="bad">{error}</Callout>}
+        <Field label="Authenticator code (6 digits)">
+          <input
+            ref={inputRef}
+            className="input tracking-[0.4em]"
+            placeholder="000000"
+            value={code}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            inputMode="numeric"
+            autoComplete="one-time-code"
+          />
+        </Field>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-ghost" onClick={onCancel}>Cancel</button>
+          <button type="submit" className="btn-danger" disabled={code.trim().length !== 6}>
+            <Icon name="shieldCheck" className="h-4 w-4" /> Verify &amp; continue
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -2935,12 +3034,18 @@ function ContainersView({
   const actions = (container: DockerContainerSummary, compact: boolean) => (
     <div className={classNames('flex flex-wrap gap-1', compact ? '' : 'justify-end')}>
       <button className="btn-ghost px-2 py-1 text-xs" onClick={() => inspect(container.Id)}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
-      <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh'))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
+      <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
       <button className="btn-ghost px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, 'restart')}><Icon name="rotateCw" className="h-3.5 w-3.5" /> Restart</button>
       <button className="btn-ghost px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, container.State === 'running' ? 'stop' : 'start')}>
         <Icon name={container.State === 'running' ? 'stopCircle' : 'play'} className="h-3.5 w-3.5" />
         {container.State === 'running' ? 'Stop' : 'Start'}
       </button>
+      <ConfirmButton
+        label="Remove"
+        confirmLabel="Confirm remove"
+        busy={busyId === container.Id}
+        onConfirm={() => act(container.Id, 'remove')}
+      />
     </div>
   );
 
@@ -2950,7 +3055,7 @@ function ContainersView({
         title="Containers"
         icon="box"
         subtitle="Everything running on the selected host."
-        info="Use Inspect for live CPU/RAM, network and a file browser, Exec for a shell, and the action buttons to restart, stop or start. Auto-refresh is configurable."
+        info="Use Inspect for live CPU/RAM, network and a file browser, Exec for a shell, and the action buttons to restart, stop, start or remove. On mobile, swipe a card right for start/stop & restart or left for exec & remove."
         actions={
           <>
             <RefreshControl value={refresh} onChange={setRefresh} />
@@ -3028,7 +3133,15 @@ function ContainersView({
 
       <div className="space-y-3 md:hidden">
         {filtered.map((container) => (
-          <div key={container.Id} className="card space-y-3 p-3">
+          <SwipeableContainerCard
+            key={container.Id}
+            container={container}
+            busy={busyId === container.Id}
+            onStartStop={() => act(container.Id, container.State === 'running' ? 'stop' : 'start')}
+            onRestart={() => act(container.Id, 'restart')}
+            onExec={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}
+            onRemove={() => act(container.Id, 'remove')}
+          >
             <div className="flex items-center gap-2">
               <div className="min-w-0 flex-1">
                 <div className="truncate text-sm font-medium">{containerName(container)}</div>
@@ -3052,9 +3165,172 @@ function ContainersView({
               <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={containerPorts(container)} created={container.Created} sizeRwBytes={container.SizeRw} />
             </Expand>
             {actions(container, true)}
-          </div>
+          </SwipeableContainerCard>
         ))}
         {filtered.length === 0 && <EmptyState icon="box" title="No containers match" />}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Mobile container card with touch swipe gestures:
+ * - Swipe right to reveal Start/Stop and Restart quick actions.
+ * - Swipe left to reveal Exec and Remove quick actions.
+ * Vertical scrolling is preserved by locking horizontal swipe only when |dx| > |dy| * 1.2,
+ * and `overflow-hidden` clips everything to the card bounds so mobile views never side-scroll.
+ */
+function SwipeableContainerCard({
+  container,
+  busy,
+  onStartStop,
+  onRestart,
+  onExec,
+  onRemove,
+  children
+}: {
+  container: DockerContainerSummary;
+  busy: boolean;
+  onStartStop: () => void;
+  onRestart: () => void;
+  onExec: () => void;
+  onRemove: () => void;
+  children: ReactNode;
+}) {
+  const LEFT_MAX = 148;
+  const RIGHT_MAX = 148;
+  const SNAP_THRESHOLD = 56;
+  const [offset, setOffset] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const startRef = useRef<{ x: number; y: number; base: number; axis: 'none' | 'x' | 'y' } | null>(null);
+  const running = container.State === 'running';
+
+  useEffect(() => {
+    if (!confirmRemove) return undefined;
+    const t = window.setTimeout(() => setConfirmRemove(false), 3500);
+    return () => window.clearTimeout(t);
+  }, [confirmRemove]);
+
+  const close = () => {
+    setOffset(0);
+    setConfirmRemove(false);
+  };
+
+  return (
+    <div className="relative overflow-hidden rounded-xl border border-ink-700/80 bg-ink-950">
+      {/* Left tray (revealed on swipe right): Start/Stop + Restart */}
+      <div
+        className="absolute inset-y-0 left-0 flex items-stretch"
+        style={{ width: LEFT_MAX }}
+        aria-hidden={offset <= 0}
+      >
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => { close(); onStartStop(); }}
+          className={classNames(
+            'flex flex-1 flex-col items-center justify-center gap-1 px-2 text-[11px] font-medium transition-colors',
+            running
+              ? 'bg-amber-950/90 text-amber-200 active:bg-amber-900'
+              : 'bg-emerald-950/90 text-emerald-200 active:bg-emerald-900'
+          )}
+        >
+          <Icon name={running ? 'stopCircle' : 'play'} className="h-4 w-4" />
+          {running ? 'Stop' : 'Start'}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => { close(); onRestart(); }}
+          className="flex flex-1 flex-col items-center justify-center gap-1 border-l border-ink-800 bg-sky-950/90 px-2 text-[11px] font-medium text-sky-200 active:bg-sky-900"
+        >
+          <Icon name="rotateCw" className="h-4 w-4" />
+          Restart
+        </button>
+      </div>
+
+      {/* Right tray (revealed on swipe left): Exec + Remove */}
+      <div
+        className="absolute inset-y-0 right-0 flex items-stretch"
+        style={{ width: RIGHT_MAX }}
+        aria-hidden={offset >= 0}
+      >
+        <button
+          type="button"
+          onClick={() => { close(); onExec(); }}
+          className="flex flex-1 flex-col items-center justify-center gap-1 bg-ink-850 px-2 text-[11px] font-medium text-accent active:bg-ink-800"
+        >
+          <Icon name="terminal" className="h-4 w-4" />
+          Exec
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            if (!confirmRemove) {
+              setConfirmRemove(true);
+              return;
+            }
+            close();
+            onRemove();
+          }}
+          className={classNames(
+            'flex flex-1 flex-col items-center justify-center gap-1 border-l border-ink-800 px-2 text-[11px] font-medium transition-colors',
+            confirmRemove
+              ? 'bg-red-700 text-white active:bg-red-600'
+              : 'bg-red-950/90 text-red-200 active:bg-red-900'
+          )}
+        >
+          <Icon name={confirmRemove ? 'alertTriangle' : 'trash'} className="h-4 w-4" />
+          {confirmRemove ? 'Sure?' : 'Remove'}
+        </button>
+      </div>
+
+      {/* Foreground card */}
+      <div
+        className={classNames(
+          'relative space-y-3 rounded-xl bg-ink-900/95 p-3 touch-pan-y',
+          dragging ? '' : 'transition-transform duration-200 ease-out motion-reduce:transition-none'
+        )}
+        style={{ transform: `translate3d(${offset}px, 0, 0)` }}
+        onClick={() => { if (offset !== 0) close(); }}
+        onTouchStart={(event) => {
+          if (event.touches.length !== 1) return;
+          const t = event.touches[0];
+          startRef.current = { x: t.clientX, y: t.clientY, base: offset, axis: 'none' };
+        }}
+        onTouchMove={(event) => {
+          const s = startRef.current;
+          if (!s || event.touches.length !== 1) return;
+          const t = event.touches[0];
+          const dx = t.clientX - s.x;
+          const dy = t.clientY - s.y;
+          if (s.axis === 'none') {
+            if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+            s.axis = Math.abs(dx) > Math.abs(dy) * 1.2 ? 'x' : 'y';
+            if (s.axis === 'x') setDragging(true);
+          }
+          if (s.axis !== 'x') return;
+          const next = Math.max(-RIGHT_MAX, Math.min(LEFT_MAX, s.base + dx));
+          setOffset(next);
+        }}
+        onTouchEnd={() => {
+          const s = startRef.current;
+          startRef.current = null;
+          setDragging(false);
+          if (!s || s.axis !== 'x') return;
+          if (offset >= SNAP_THRESHOLD) setOffset(LEFT_MAX);
+          else if (offset <= -SNAP_THRESHOLD) setOffset(-RIGHT_MAX);
+          else setOffset(0);
+        }}
+        onTouchCancel={() => {
+          startRef.current = null;
+          setDragging(false);
+          setOffset(0);
+        }}
+      >
+        {children}
       </div>
     </div>
   );
@@ -3304,11 +3580,13 @@ function ContainerStatsPanel({
 
 function ContainerInspector({
   id,
+  hostId,
   onClose,
   notify,
   openTerminal
 }: {
   id: string;
+  hostId?: number;
   onClose: () => void;
   notify: Notify;
   openTerminal: OpenTerminal;
@@ -3325,7 +3603,7 @@ function ContainerInspector({
 
   useEffect(() => {
     if (tab !== 'logs') return undefined;
-    const source = new EventSource(api.logsUrl(id, 300, logTimestamps), { withCredentials: true });
+    const source = new EventSource(api.logsUrl(id, 300, logTimestamps, hostId), { withCredentials: true });
     source.onmessage = (event) => {
       try {
         setLogs((prev) => [...prev, JSON.parse(event.data) as { stream: string; line: string }].slice(-500));
@@ -3334,11 +3612,11 @@ function ContainerInspector({
       }
     };
     return () => source.close();
-  }, [id, tab, logTimestamps]);
+  }, [id, hostId, tab, logTimestamps]);
 
   const loadFiles = useCallback(
     (target: string) => {
-      api.archiveList(id, target)
+      api.archiveList(id, target, hostId)
         .then((list) => {
           setEntries(
             [...list].sort((a, b) =>
@@ -3349,7 +3627,7 @@ function ContainerInspector({
         })
         .catch((e) => notify((e as Error).message, 'error'));
     },
-    [id, notify]
+    [id, hostId, notify]
   );
 
   const visibleLogs = logs.filter((entry) => {
@@ -3382,7 +3660,7 @@ function ContainerInspector({
               <option value="/bin/ash">/bin/ash</option>
               <option value="/bin/busybox sh">busybox sh</option>
             </select>
-            <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(id.slice(0, 12), api.execUrl(id, shell))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
+            <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(id.slice(0, 12), api.execUrl(id, shell, hostId))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
             <button className="btn-ghost px-2 py-1 text-xs" onClick={onClose} aria-label="Close inspector"><Icon name="x" className="h-4 w-4" /></button>
           </div>
         </div>
@@ -3390,8 +3668,8 @@ function ContainerInspector({
         <div className="flex-1 overflow-y-auto p-4">
           {tab === 'stats' && (
             <div className="space-y-4">
-              <ContainerStatsPanel id={id} />
-              <button className="btn-ghost w-full" disabled={scanning} onClick={async () => { setScanning(true); try { setCves(await api.cveScan(id)); } catch (error) { notify((error as Error).message, 'error'); } finally { setScanning(false); } }}>
+              <ContainerStatsPanel id={id} hostId={hostId} />
+              <button className="btn-ghost w-full" disabled={scanning} onClick={async () => { setScanning(true); try { setCves(await api.cveScan(id, hostId)); } catch (error) { notify((error as Error).message, 'error'); } finally { setScanning(false); } }}>
                 <Icon name="shieldCheck" className="h-4 w-4" /> {scanning ? 'Scanning…' : 'Run agentless CVE scan (OSV.dev)'}
               </button>
               {cves.map((cve) => (
@@ -3434,7 +3712,7 @@ function ContainerInspector({
                 {entries.map((entry) => (
                   <div key={entry.name} className="flex items-center gap-2 px-3 py-2 text-sm">
                     <Icon name={entry.isDirectory ? 'folder' : 'file'} className="h-4 w-4 text-slate-400" />
-                    <button className="truncate text-left hover:text-accent" onClick={() => (entry.isDirectory ? loadFiles(entry.name) : window.open(api.archiveFileUrl(id, entry.name), '_blank'))}>{entry.name}</button>
+                    <button className="truncate text-left hover:text-accent" onClick={() => (entry.isDirectory ? loadFiles(entry.name) : window.open(api.archiveFileUrl(id, entry.name, hostId), '_blank'))}>{entry.name}</button>
                     <span className="ml-auto shrink-0 text-xs text-slate-400">{entry.isDirectory ? '—' : formatBytes(entry.size)}</span>
                   </div>
                 ))}

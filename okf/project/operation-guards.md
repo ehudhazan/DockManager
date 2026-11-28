@@ -4,7 +4,7 @@ title: Operation guards across UI, MCP and server
 description: The rule that an operation's allow/block decision is defined once server-side and applied on every surface — client UI, MCP and REST — in the same change.
 tags: [convention, guards, permissions, mcp, ui, api]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T12:41:24Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -57,6 +57,28 @@ accident of where the guard happened to be written.
 
 All four landed in the same change — see [Portal visibility & ordering](/project/portal.md) and
 [MCP server permissions & audit](/project/mcp.md).
+
+# Worked example — step-up TOTP for destructive actions
+
+Destructive REST endpoints (`DELETE` on stacks, images, registries, hosts, clusters, portal apps,
+webhooks, users, passkeys, MCP keys; `POST` on MCP key rotate, SSL regenerate, image prune, stack
+`down`, and container `remove`/`kill`) require step-up TOTP confirmation when the signed-in user has
+2FA enabled:
+
+1. **Server:** `AuthService.RequireStepUpAsync` (`Security/AuthAndSsoEngine.cs`) is the single
+   authority. Users without TOTP pass immediately; users with TOTP must supply a fresh, non-replayed
+   6-digit code in `X-EHDM-Totp` (or hold an active 2-minute step-up window opened by a prior
+   verification or `POST /api/auth/totp/step-up` so bulk deletes succeed smoothly). Logout and TOTP
+   disable clear the window immediately.
+2. **REST:** returns `403` with `{"error": …, "requiresStepUp": true, "action": …}` and audits
+   verified step-ups as `auth.totp.step_up`.[^program-cs]
+3. **Client:** `api.ts` (`req()`) intercepts `403` + `requiresStepUp: true`, invokes the registered
+   `StepUpTotpModal` in `App.tsx`, and retries the exact request with `X-EHDM-Totp` without
+   per-view boilerplate.[^client-src]
+4. **MCP (deliberate surface difference):** MCP is non-interactive and authenticates via scoped
+   bearer keys (`ehdm_…`) rather than user cookie sessions; destructive MCP actions are instead gated
+   by the independent `delete` scope (`write` never implies `delete`), as documented in
+   [MCP server permissions & audit](/project/mcp.md).[^mcp]
 
 # Checklist for a new guard
 

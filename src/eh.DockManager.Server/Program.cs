@@ -561,21 +561,53 @@ async Task<string> ResolveContainerKeyAsync(DockerSocketClient client, string id
 long? CurrentUserId(HttpContext ctx) =>
     long.TryParse(ctx.User.FindFirst(EhClaims.UserId)?.Value, out var id) ? id : null;
 
+async Task<IResult?> RequireStepUpResultAsync(HttpContext ctx, string actionLabel, CancellationToken ct)
+{
+    var userId = CurrentUserId(ctx);
+    if (userId is null) return Results.Unauthorized();
+    var code = ctx.Request.Headers["X-EHDM-Totp"].FirstOrDefault();
+    var (outcome, verifiedNow) = await authService.RequireStepUpAsync(userId.Value, code, ct);
+    if (outcome == AuthService.StepUpOutcome.Allowed)
+    {
+        if (verifiedNow)
+        {
+            await store.AddAuditAsync(new AuditLog
+            {
+                Actor = ActorKind.WebUi,
+                ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+                Action = "auth.totp.step_up",
+                Target = actionLabel,
+                Timestamp = DateTimeOffset.UtcNow
+            }, ct);
+        }
+        return null;
+    }
+    var message = outcome == AuthService.StepUpOutcome.InvalidCode
+        ? "Invalid 6-digit TOTP code. Please try again."
+        : $"Enter your 6-digit TOTP code to confirm: {actionLabel}.";
+    return Results.Json(new { error = message, requiresStepUp = true, action = actionLabel },
+        statusCode: StatusCodes.Status403Forbidden);
+}
+
 // ── Auth: local, TOTP, session ───────────────────────────────────────────────
 var auth = app.MapGroup("/api/auth");
 
-auth.MapGet("/me", (HttpContext ctx) =>
+auth.MapGet("/me", async (HttpContext ctx) =>
 {
     if (ctx.User.Identity?.IsAuthenticated != true) return Results.Json(new { authenticated = false });
+    var userId = CurrentUserId(ctx);
+    var user = userId is not null ? await store.GetUserByIdAsync(userId.Value, ctx.RequestAborted) : null;
     return Results.Json(new
     {
         authenticated = true,
-        id = CurrentUserId(ctx),
+        id = userId,
         username = ctx.User.FindFirst(EhClaims.Username)?.Value,
         email = ctx.User.FindFirst(EhClaims.Email)?.Value,
         role = ctx.User.FindFirst(EhClaims.Role)?.Value,
         provider = ctx.User.FindFirst(EhClaims.Provider)?.Value,
-        amr = ctx.User.FindFirst(EhClaims.Amr)?.Value
+        amr = ctx.User.FindFirst(EhClaims.Amr)?.Value,
+        totpEnabled = user?.TotpEnabled ?? false,
+        stepUpExpiresAt = userId is not null ? authService.GetStepUpExpiry(userId.Value) : null
     });
 });
 
@@ -611,6 +643,7 @@ auth.MapPost("/login", async (HttpContext ctx) =>
 
 auth.MapPost("/logout", async (HttpContext ctx) =>
 {
+    if (CurrentUserId(ctx) is { } uid) authService.ClearStepUp(uid);
     await ctx.SignOutAsync("eh.cookie");
     return Results.Ok(new { ok = true });
 }).RequireAuthorization("eh-authenticated");
@@ -698,6 +731,7 @@ auth.MapPost("/totp/disable", async (HttpContext ctx) =>
     user.TotpEnabled = false;
     user.TotpSecret = null;
     authService.ClearStagedTotp(user.Id);
+    authService.ClearStepUp(user.Id);
     await store.UpsertUserAsync(user, ctx.RequestAborted);
     await store.AddAuditAsync(new AuditLog
     {
@@ -705,6 +739,27 @@ auth.MapPost("/totp/disable", async (HttpContext ctx) =>
         Target = user.Username, Timestamp = DateTimeOffset.UtcNow
     }, ctx.RequestAborted);
     return Results.Ok(new { enabled = false });
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("auth");
+
+auth.MapPost("/totp/step-up", async (HttpContext ctx) =>
+{
+    var userId = CurrentUserId(ctx);
+    if (userId is null) return Results.Unauthorized();
+    var req = await ctx.Request.ReadFromJsonAsync<TotpRequest>(cancellationToken: ctx.RequestAborted);
+    var (outcome, expiresAt) = await authService.VerifyStepUpAsync(userId.Value, req?.Code, ctx.RequestAborted);
+    if (outcome != AuthService.StepUpOutcome.Allowed)
+    {
+        var msg = outcome == AuthService.StepUpOutcome.Required
+            ? "Enter your 6-digit TOTP code."
+            : "Invalid 6-digit TOTP code.";
+        return Results.Json(new { error = msg, requiresStepUp = true }, statusCode: StatusCodes.Status403Forbidden);
+    }
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "auth.totp.step_up", Target = "session", Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Ok(new { verified = true, expiresAt });
 }).RequireAuthorization("eh-authenticated").RequireRateLimiting("auth");
 
 // ── Auth: passkeys ───────────────────────────────────────────────────────────
@@ -781,6 +836,7 @@ auth.MapDelete("/passkey/{id:long}", async (HttpContext ctx, long id) =>
     if (userId is null) return Results.Unauthorized();
     var list = await store.GetPasskeysAsync(userId.Value, ctx.RequestAborted);
     if (list.All(p => p.Id != id)) return Results.NotFound();
+    if (await RequireStepUpResultAsync(ctx, $"delete passkey #{id}", ctx.RequestAborted) is { } stepUp) return stepUp;
     await store.DeletePasskeyAsync(id, ctx.RequestAborted);
     return Results.Ok(new { ok = true });
 }).RequireAuthorization("eh-authenticated");
@@ -1047,6 +1103,7 @@ users.MapPost("/{id:long}/approve", async (long id, HttpContext ctx) =>
 users.MapDelete("/{id:long}", async (long id, HttpContext ctx) =>
 {
     if (CurrentUserId(ctx) == id) return Results.BadRequest(new { error = "You cannot delete yourself." });
+    if (await RequireStepUpResultAsync(ctx, $"delete user #{id}", ctx.RequestAborted) is { } stepUp) return stepUp;
     await store.DeleteUserAsync(id, ctx.RequestAborted);
     return Results.Ok(new { deleted = true });
 });
@@ -1147,6 +1204,7 @@ mcpKeysGroup.MapPut("/{id:long}", async (long id, HttpContext ctx) =>
 // Rotate the secret: the new token is returned once and the old one stops working immediately.
 mcpKeysGroup.MapPost("/{id:long}/rotate", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"rotate MCP API key #{id}", ct) is { } stepUp) return stepUp;
     var rotated = await mcpKeys.RotateAsync(id, ct);
     if (rotated is null) return Results.NotFound();
     await store.AddAuditAsync(new AuditLog
@@ -1158,6 +1216,7 @@ mcpKeysGroup.MapPost("/{id:long}/rotate", async (long id, HttpContext ctx, Cance
 });
 mcpKeysGroup.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"revoke MCP API key #{id}", ct) is { } stepUp) return stepUp;
     var key = await store.GetMcpApiKeyByIdAsync(id, ct);
     await store.DeleteMcpApiKeyAsync(id, ct);
     await store.AddAuditAsync(new AuditLog
@@ -1227,6 +1286,7 @@ system.MapGet("/network", (HttpContext ctx) =>
 
 system.MapPost("/ssl/regenerate", async (HttpContext ctx) =>
 {
+    if (await RequireStepUpResultAsync(ctx, "regenerate TLS certificate", ctx.RequestAborted) is { } stepUp) return stepUp;
     var body = await ctx.Request.ReadFromJsonAsync<RegenerateCertRequest>(cancellationToken: ctx.RequestAborted)
                ?? new RegenerateCertRequest();
     var cert = certificateManager.RegenerateServerCertificate(body.DnsNames, body.IpAddresses);
@@ -1652,8 +1712,9 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
     return Results.Json(new { saved = true, services = doc.Services.Keys });
 });
 
-stacks.MapDelete("/{name}", async (string name, CancellationToken ct) =>
+stacks.MapDelete("/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"delete stack '{name}'", ct) is { } stepUp) return stepUp;
     await compose.DeleteAsync(name, ct);
     return Results.Ok(new { deleted = true });
 });
@@ -1671,14 +1732,18 @@ stacks.MapPost("/{name}/deploy", async (string name, HttpContext ctx) =>
 stacks.MapPost("/{name}/action", async (string name, HttpContext ctx) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<StackActionRequest>(cancellationToken: ctx.RequestAborted);
+    var hostId = long.TryParse(ctx.Request.Query["hostId"], out var h) ? h : (long?)null;
+    if (string.Equals(body?.Action, "down", StringComparison.OrdinalIgnoreCase)
+        && await RequireStepUpResultAsync(ctx, $"tear down stack '{name}'", ctx.RequestAborted) is { } stepUp)
+        return stepUp;
     switch (body?.Action)
     {
-        case "start": await compose.StartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted); break;
-        case "stop": await compose.StopStackAsync(name, ActorKind.WebUi, ctx.RequestAborted); break;
-        case "restart": await compose.RestartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted); break;
-        case "down": await compose.DownStackAsync(name, ActorKind.WebUi, ctx.RequestAborted); break;
+        case "start": await compose.StartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
+        case "stop": await compose.StopStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
+        case "restart": await compose.RestartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
+        case "down": await compose.DownStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
         case "update":
-            var updated = await compose.AutoUpdateAsync(name, ctx.RequestAborted);
+            var updated = await compose.AutoUpdateAsync(name, ctx.RequestAborted, hostId);
             return Results.Json(updated);
         default: return Results.BadRequest(new { error = "Unknown action." });
     }
@@ -1808,6 +1873,9 @@ containers.MapGet("/{id}", async (string id, HttpContext ctx, CancellationToken 
 containers.MapPost("/{id}/action", async (string id, HttpContext ctx, CancellationToken ct) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<ContainerActionRequest>(cancellationToken: ct);
+    if (body?.Action is "remove" or "kill"
+        && await RequireStepUpResultAsync(ctx, $"{body.Action} container '{id}'", ct) is { } stepUp)
+        return stepUp;
     var client = await ClientForAsync(ctx, ct);
     switch (body?.Action)
     {
@@ -1909,9 +1977,10 @@ containers.MapPost("/{id}/export-compose", async (string id, HttpContext ctx, Ca
     return Results.Json(new { yaml = composeParser.Serialize(composeDoc), name = composeDoc.Name });
 });
 
-containers.MapPost("/{id}/cve-scan", async (string id, CancellationToken ct) =>
+containers.MapPost("/{id}/cve-scan", async (string id, HttpContext ctx, CancellationToken ct) =>
 {
-    var findings = await cveScanner.ScanAsync(id, ct);
+    var hostId = long.TryParse(ctx.Request.Query["hostId"], out var h) ? h : (long?)null;
+    var findings = await cveScanner.ScanAsync(id, ct, hostId);
     if (findings.Count > 0)
         await notifier.NotifyAsync("cve.alert", "Vulnerabilities detected",
             $"{findings.Count} findings for container {id}.", new { container = id, count = findings.Count }, ct);
@@ -1928,6 +1997,7 @@ images.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
 });
 images.MapPost("/prune", async (HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, "prune unused images", ct) is { } stepUp) return stepUp;
     var client = await ClientForAsync(ctx, ct);
     var dangling = ctx.Request.Query["dangling"].FirstOrDefault() == "true";
     using var doc = await client.PruneImagesAsync(dangling, ct);
@@ -1945,6 +2015,7 @@ images.MapPost("/pull", async (HttpContext ctx, CancellationToken ct) =>
 });
 images.MapDelete("/{id}", async (string id, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"remove image '{id}'", ct) is { } stepUp) return stepUp;
     var client = await ClientForAsync(ctx, ct);
     await client.RemoveImageAsync(id, true, ct);
     return Results.Ok(new { removed = true });
@@ -1974,8 +2045,9 @@ registries.MapPost("/", async (HttpContext ctx) =>
     await store.UpsertRegistryAsync(registry, ctx.RequestAborted);
     return Results.Json(new { registry.Id });
 });
-registries.MapDelete("/{id:long}", async (long id, CancellationToken ct) =>
+registries.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"delete registry #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteRegistryAsync(id, ct);
     return Results.Ok(new { deleted = true });
 });
@@ -2013,8 +2085,9 @@ hosts.MapPost("/", async (HttpContext ctx) =>
     dockerFactory.Invalidate(host.Id);
     return Results.Json(new { host.Id });
 });
-hosts.MapDelete("/{id:long}", async (long id, CancellationToken ct) =>
+hosts.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"delete Docker host #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteDockerHostAsync(id, ct);
     dockerFactory.Invalidate(id);
     return Results.Ok(new { deleted = true });
@@ -2087,8 +2160,9 @@ clusters.MapPost("/", async (HttpContext ctx) =>
     await store.UpsertKubeClusterAsync(cluster, ctx.RequestAborted);
     return Results.Json(new { cluster.Id });
 });
-clusters.MapDelete("/{id:long}", async (long id, CancellationToken ct) =>
+clusters.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"delete Kubernetes cluster #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteKubeClusterAsync(id, ct);
     return Results.Ok(new { deleted = true });
 });
@@ -2167,12 +2241,13 @@ portal.MapPut("/apps", async (HttpContext ctx) =>
     await portalConfigurator.RebuildAsync(ctx.RequestAborted);
     return Results.Json(new { app.Id, app.Subdomain });
 }).RequireAuthorization("eh-admin");
-portal.MapDelete("/apps/{subdomain}", async (string subdomain, CancellationToken ct) =>
+portal.MapDelete("/apps/{subdomain}", async (string subdomain, HttpContext ctx, CancellationToken ct) =>
 {
     // DockManager's own entry is the management interface; never let a stray call remove it.
     var existing = await store.GetPortalAppBySubdomainAsync(subdomain, ct);
     if (existing is not null && PortalSelf.IsSelf(existing))
         return Results.Conflict(new { error = "DockManager's own portal app cannot be deleted." });
+    if (await RequireStepUpResultAsync(ctx, $"delete portal app '{subdomain}'", ct) is { } stepUp) return stepUp;
     await store.DeletePortalAppAsync(subdomain, ct);
     await portalConfigurator.RebuildAsync(ct);
     return Results.Ok(new { deleted = true });
@@ -2316,8 +2391,9 @@ webhooks.MapPost("/", async (HttpContext ctx) =>
     await store.UpsertWebhookAsync(hook, ctx.RequestAborted);
     return Results.Json(new { hook.Id });
 });
-webhooks.MapDelete("/{id:long}", async (long id, CancellationToken ct) =>
+webhooks.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
+    if (await RequireStepUpResultAsync(ctx, $"delete webhook #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteWebhookAsync(id, ct);
     return Results.Ok(new { deleted = true });
 });

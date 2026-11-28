@@ -742,10 +742,13 @@ public sealed class ComposeStackService
 
     // ── Stack lifecycle ───────────────────────────────────────────────────
 
-    public async Task StartStackAsync(string name, ActorKind actor, CancellationToken ct = default)
+    private Task<DockerSocketClient> ResolveDockerAsync(long? hostId, CancellationToken ct)
+        => hostId.HasValue ? _docker.GetAsync(hostId.Value, ct) : _docker.GetDefaultAsync(ct);
+
+    public async Task StartStackAsync(string name, ActorKind actor, CancellationToken ct = default, long? hostId = null)
     {
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
-        var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         foreach (var service in doc.Services.Values)
         {
             var containerName = service.ContainerName ?? $"{name}-{service.Name}";
@@ -755,10 +758,10 @@ public sealed class ComposeStackService
         await UpdateStateAsync(name, StackState.Running, ct).ConfigureAwait(false);
     }
 
-    public async Task StopStackAsync(string name, ActorKind actor, CancellationToken ct = default)
+    public async Task StopStackAsync(string name, ActorKind actor, CancellationToken ct = default, long? hostId = null)
     {
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
-        var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         foreach (var service in doc.Services.Values)
         {
             var containerName = service.ContainerName ?? $"{name}-{service.Name}";
@@ -768,10 +771,10 @@ public sealed class ComposeStackService
         await UpdateStateAsync(name, StackState.Stopped, ct).ConfigureAwait(false);
     }
 
-    public async Task RestartStackAsync(string name, ActorKind actor, CancellationToken ct = default)
+    public async Task RestartStackAsync(string name, ActorKind actor, CancellationToken ct = default, long? hostId = null)
     {
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
-        var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         foreach (var service in doc.Services.Values)
         {
             var containerName = service.ContainerName ?? $"{name}-{service.Name}";
@@ -781,10 +784,10 @@ public sealed class ComposeStackService
         await UpdateStateAsync(name, StackState.Running, ct).ConfigureAwait(false);
     }
 
-    public async Task DownStackAsync(string name, ActorKind actor, CancellationToken ct = default)
+    public async Task DownStackAsync(string name, ActorKind actor, CancellationToken ct = default, long? hostId = null)
     {
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
-        var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         foreach (var service in doc.Services.Values)
         {
             var containerName = service.ContainerName ?? $"{name}-{service.Name}";
@@ -802,14 +805,14 @@ public sealed class ComposeStackService
     }
 
     /// <summary>Pulls the latest images, recreates changed containers, verifies health for 25s, and rolls back on failure.</summary>
-    public async Task<StackDeployResult> AutoUpdateAsync(string name, CancellationToken ct = default)
+    public async Task<StackDeployResult> AutoUpdateAsync(string name, CancellationToken ct = default, long? hostId = null)
     {
         var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? new StackMeta { Name = name };
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
         var containerNames = doc.Services.Values
             .Select(s => s.ContainerName ?? $"{name}-{s.Name}").ToList();
 
-        var result = await DeployAsync(name, ActorKind.Updater, "auto-update", forceRecreate: false, ct: ct)
+        var result = await DeployAsync(name, ActorKind.Updater, "auto-update", forceRecreate: false, hostId: hostId, ct: ct)
             .ConfigureAwait(false);
 
         meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? meta;
@@ -827,7 +830,7 @@ public sealed class ComposeStackService
             return result;
         }
 
-        var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         var healthy = await VerifyHealthyAsync(client, result.Recreated, TimeSpan.FromSeconds(25), ct)
             .ConfigureAwait(false);
         if (healthy)
@@ -849,7 +852,7 @@ public sealed class ComposeStackService
         if (meta.RollbackOnFailure)
         {
             _log.LogWarning("Stack {Stack} failed health check after update; rolling back.", name);
-            var rolledBack = await RollbackAsync(name, ct).ConfigureAwait(false);
+            var rolledBack = await RollbackAsync(name, ct, hostId).ConfigureAwait(false);
             meta.RollbackCount++;
             meta.State = rolledBack ? StackState.Running : StackState.Degraded;
             meta.LastError = rolledBack ? "Auto-update rolled back after failed health check." : "Auto-update and rollback both failed.";
@@ -864,12 +867,12 @@ public sealed class ComposeStackService
     }
 
     /// <summary>Recreates containers from the most recent pre-update image snapshots.</summary>
-    public async Task<bool> RollbackAsync(string name, CancellationToken ct = default)
+    public async Task<bool> RollbackAsync(string name, CancellationToken ct = default, long? hostId = null)
     {
         var snapshots = await _store.GetSnapshotsAsync(name, ct).ConfigureAwait(false);
         if (snapshots.Count == 0) return false;
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
-        var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
 
         try
         {
@@ -880,7 +883,7 @@ public sealed class ComposeStackService
                 if (service is null) continue;
 
                 service.Image = snapshot.PreviousImageId;
-                var environment = await ResolveEnvironmentAsync(service, ct).ConfigureAwait(false);
+                var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
                 await client.RemoveContainerAsync(snapshot.ContainerName, true, false, ct).ConfigureAwait(false);
                 var config = BuildCreateConfig(name, service, environment,
                     doc.ComputeHash() + "-rollback", ActorKind.Updater, "rollback");

@@ -10,6 +10,8 @@ export interface SessionUser {
   role?: Role;
   provider?: string;
   amr?: string;
+  totpEnabled?: boolean;
+  stepUpExpiresAt?: string | null;
 }
 
 export interface PortalApp {

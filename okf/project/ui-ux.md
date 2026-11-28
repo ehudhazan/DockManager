@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-14T14:22:22Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -93,7 +93,20 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   search, multi-select and per-item inline editing (name, subdomain, category, target, access,
   scale-to-zero); see [Portal visibility & ordering](/project/portal.md).
 * **Containers at a glance.** The container table and cards show published/exposed ports, relative
-  creation age and writable-layer size (`size=1` on the Docker list) alongside state and actions.
+  creation age and writable-layer size (`size=1` on the Docker list) alongside Inspect, Exec,
+  Restart, Start/Stop and two-step **Remove** actions. Both `ContainersView` and `ContainerInspector`
+  forward the selected `activeHost` (`hostId`) to stats, logs, files, exec and CVE scan calls.
+* **Step-up TOTP confirmation.** When the signed-in user has TOTP enabled and triggers a destructive
+  REST action (deleting stacks/containers/images/registries/hosts/clusters/portal apps/webhooks/users/
+  passkeys/MCP keys, pruning images, rotating keys, tearing down stacks or regenerating TLS certs),
+  `api.ts` intercepts `403 { requiresStepUp: true }`, opens a global `StepUpTotpModal`, and retries
+  with `X-EHDM-Totp`. Once confirmed, a 2-minute server window lets follow-up bulk items complete
+  without re-prompting.
+* **Security & SSO coverage.** Security & SSO includes a **Change password** card (requiring current
+  password + TOTP code when 2FA is active), a current-code confirmation modal before disabling TOTP,
+  provider tabs for Google and Microsoft OIDC (with a Microsoft **Tenant ID** field), an `Enabled`
+  toggle for SAML 2.0 SP, and a **SAML 2.0 Identity Provider** card managing `allowedSps`
+  (`EntityId` + `https://` `AcsUrl`).
 * **Kubernetes namespaces.** The namespace field is a picker populated from
   `GET /api/clusters/{id}/namespaces` (with an **All namespaces** option), falling back to free text
   only when the list cannot be loaded.
@@ -189,7 +202,11 @@ A fixed bottom bar shows four primary destinations plus **More**, which opens an
 sheet containing only the full view grid — it no longer repeats the top-bar command button or the
 user-menu sign-out. The bar respects `env(safe-area-inset-bottom)` and keeps 56px tap targets.
 Tables switch to stacked cards below the `md` breakpoint, and the terminal drawer gains the
-`MobileTouchBar`.
+`MobileTouchBar`. On mobile, container cards (`SwipeableContainerCard`) support touch swipe gestures
+while preserving vertical scroll (`|dx| > |dy| * 1.2` axis lock and `touch-pan-y`): swipe right to
+reveal **Start/Stop** and **Restart**; swipe left to reveal **Exec** and a two-step **Remove**
+confirmation. The card wrapper clips with `overflow-hidden` so revealed action trays never cause
+page-level side scroll, and all standard card buttons remain visible and accessible.
 
 Horizontal drift is prevented with `overflow-x: clip` on `body` (not `hidden`, which would create a
 scroll container and break the sticky header), and `main` carries `overflow-x: hidden` as the

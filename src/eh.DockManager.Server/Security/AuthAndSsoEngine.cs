@@ -1082,6 +1082,12 @@ public sealed class AuthService
     private readonly ILogger<AuthService> _log;
     private readonly ConcurrentDictionary<long, (string Secret, DateTimeOffset Expires)> _pendingTotp = new();
     private readonly ConcurrentDictionary<long, long> _lastTotpStep = new();
+    private readonly ConcurrentDictionary<long, DateTimeOffset> _stepUpUntil = new();
+
+    /// <summary>Validity window for a TOTP step-up confirmation so bulk destructive actions succeed cleanly.</summary>
+    public static readonly TimeSpan StepUpWindow = TimeSpan.FromMinutes(2);
+
+    public enum StepUpOutcome { Allowed, Required, InvalidCode }
 
     public AuthService(SqliteWalStore store, CryptoVault vault, ILogger<AuthService> log)
     {
@@ -1105,6 +1111,55 @@ public sealed class AuthService
             : null;
 
     public void ClearStagedTotp(long userId) => _pendingTotp.TryRemove(userId, out _);
+
+    public void ClearStepUp(long userId) => _stepUpUntil.TryRemove(userId, out _);
+
+    public DateTimeOffset? GetStepUpExpiry(long userId)
+        => _stepUpUntil.TryGetValue(userId, out var until) && until > DateTimeOffset.UtcNow ? until : null;
+
+    /// <summary>
+    /// Verifies a fresh TOTP code for explicit step-up confirmation (<c>POST /api/auth/totp/step-up</c>).
+    /// Users without TOTP enabled are allowed without a code.
+    /// </summary>
+    public async Task<(StepUpOutcome Outcome, DateTimeOffset? ExpiresAt)> VerifyStepUpAsync(
+        long userId, string? totpCode, CancellationToken ct = default)
+    {
+        var user = await _store.GetUserByIdAsync(userId, ct).ConfigureAwait(false);
+        if (user is null) return (StepUpOutcome.InvalidCode, null);
+        if (!user.TotpEnabled) return (StepUpOutcome.Allowed, null);
+        if (string.IsNullOrWhiteSpace(totpCode)) return (StepUpOutcome.Required, null);
+        if (!ValidateTotpWithReplayGuard(user.Id, user.TotpSecret, totpCode.Trim()))
+            return (StepUpOutcome.InvalidCode, null);
+        var expires = DateTimeOffset.UtcNow.Add(StepUpWindow);
+        _stepUpUntil[user.Id] = expires;
+        return (StepUpOutcome.Allowed, expires);
+    }
+
+    /// <summary>
+    /// Enforces TOTP step-up confirmation on destructive WebUI/REST actions. When the user does not have
+    /// TOTP enabled, passes immediately. Otherwise requires either a valid fresh <c>X-EHDM-Totp</c> code
+    /// (which also opens a short <see cref="StepUpWindow"/> for follow-up bulk items) or an active window.
+    /// </summary>
+    public async Task<(StepUpOutcome Outcome, bool VerifiedNow)> RequireStepUpAsync(
+        long userId, string? suppliedTotpCode, CancellationToken ct = default)
+    {
+        var user = await _store.GetUserByIdAsync(userId, ct).ConfigureAwait(false);
+        if (user is null) return (StepUpOutcome.InvalidCode, false);
+        if (!user.TotpEnabled) return (StepUpOutcome.Allowed, false);
+
+        if (!string.IsNullOrWhiteSpace(suppliedTotpCode))
+        {
+            if (!ValidateTotpWithReplayGuard(user.Id, user.TotpSecret, suppliedTotpCode.Trim()))
+                return (StepUpOutcome.InvalidCode, false);
+            _stepUpUntil[user.Id] = DateTimeOffset.UtcNow.Add(StepUpWindow);
+            return (StepUpOutcome.Allowed, true);
+        }
+
+        if (_stepUpUntil.TryGetValue(user.Id, out var until) && until > DateTimeOffset.UtcNow)
+            return (StepUpOutcome.Allowed, false);
+
+        return (StepUpOutcome.Required, false);
+    }
 
     /// <summary>Validates a TOTP code and rejects replay of the same or earlier time step.</summary>
     public bool ValidateTotpWithReplayGuard(long userId, string? storedOrPlainSecret, string? code)

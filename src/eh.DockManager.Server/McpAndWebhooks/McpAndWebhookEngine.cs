@@ -295,6 +295,15 @@ public sealed class McpServer
             : "";
         int ArgInt(string name) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name, out var v)
             && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;
+        long? ArgNullableLong(string name)
+        {
+            if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var v)
+                || v.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                return null;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n)) return n;
+            if (v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), out var parsed)) return parsed;
+            return -1;
+        }
         bool ArgBool(string name) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name, out var v)
             && (v.ValueKind == JsonValueKind.True
                 || (v.ValueKind == JsonValueKind.String && bool.TryParse(v.GetString(), out var b) && b));
@@ -302,6 +311,8 @@ public sealed class McpServer
             && v.ValueKind == JsonValueKind.Array
                 ? v.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.String ? x.GetString() ?? "" : x.ToString()).ToArray()
                 : Array.Empty<string>();
+
+        var requestedHostId = ArgNullableLong("hostId");
 
         var resource = access.Resource;
         var action = access.Action;
@@ -317,16 +328,19 @@ public sealed class McpServer
             // Canonicalise container IDs/names so passing a hex ID cannot bypass a name-based target scope.
             try
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
-                using var inspected = await client.InspectContainerAsync(target, ct).ConfigureAwait(false);
-                if (inspected.RootElement.ValueKind == JsonValueKind.Object)
+                var (client, _) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is not null)
                 {
-                    var canonName = inspected.RootElement.TryGetProperty("Name", out var cn)
-                        ? cn.GetString()?.TrimStart('/') : null;
-                    var canonId = inspected.RootElement.TryGetProperty("Id", out var ci)
-                        ? ci.GetString() : null;
-                    permitted = (canonName is not null && scopes.Allows(resource, action, canonName))
-                             || (canonId is not null && scopes.Allows(resource, action, canonId));
+                    using var inspected = await client.InspectContainerAsync(target, ct).ConfigureAwait(false);
+                    if (inspected.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        var canonName = inspected.RootElement.TryGetProperty("Name", out var cn)
+                            ? cn.GetString()?.TrimStart('/') : null;
+                        var canonId = inspected.RootElement.TryGetProperty("Id", out var ci)
+                            ? ci.GetString() : null;
+                        permitted = (canonName is not null && scopes.Allows(resource, action, canonName))
+                                 || (canonId is not null && scopes.Allows(resource, action, canonId));
+                    }
                 }
             }
             catch { /* fall back to the raw target check above */ }
@@ -418,7 +432,12 @@ public sealed class McpServer
             case "deploy_stack":
             {
                 var name = Arg("name");
-                var result = await _compose.DeployAsync(name, ActorKind.Mcp, key.Name, ct: ct).ConfigureAwait(false);
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
+                var result = await _compose.DeployAsync(name, ActorKind.Mcp, key.Name, hostId: requestedHostId, ct: ct).ConfigureAwait(false);
                 await _notifier.NotifyAsync("stack.deploy", $"Stack '{name}' deployed",
                     result.Success ? "Deploy succeeded." : result.Error!, result, ct).ConfigureAwait(false);
                 return TextResult(idNode, JsonSerializer.Serialize(result), !result.Success);
@@ -450,14 +469,19 @@ public sealed class McpServer
             {
                 var name = Arg("name");
                 var actionName = Arg("action");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
                 switch (actionName)
                 {
-                    case "start": await _compose.StartStackAsync(name, ActorKind.Mcp, ct).ConfigureAwait(false); break;
-                    case "stop": await _compose.StopStackAsync(name, ActorKind.Mcp, ct).ConfigureAwait(false); break;
-                    case "restart": await _compose.RestartStackAsync(name, ActorKind.Mcp, ct).ConfigureAwait(false); break;
-                    case "down": await _compose.DownStackAsync(name, ActorKind.Mcp, ct).ConfigureAwait(false); break;
+                    case "start": await _compose.StartStackAsync(name, ActorKind.Mcp, ct, requestedHostId).ConfigureAwait(false); break;
+                    case "stop": await _compose.StopStackAsync(name, ActorKind.Mcp, ct, requestedHostId).ConfigureAwait(false); break;
+                    case "restart": await _compose.RestartStackAsync(name, ActorKind.Mcp, ct, requestedHostId).ConfigureAwait(false); break;
+                    case "down": await _compose.DownStackAsync(name, ActorKind.Mcp, ct, requestedHostId).ConfigureAwait(false); break;
                     case "update":
-                        var updated = await _compose.AutoUpdateAsync(name, ct).ConfigureAwait(false);
+                        var updated = await _compose.AutoUpdateAsync(name, ct, requestedHostId).ConfigureAwait(false);
                         await Audit("stack.update", name, null, updated.Success);
                         return TextResult(idNode, JsonSerializer.Serialize(updated), !updated.Success);
                     default: return Error(idNode, -32602, $"Unknown stack action '{actionName}'.");
@@ -503,7 +527,8 @@ public sealed class McpServer
             // ── Containers ───────────────────────────────────────────────────
             case "list_containers":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 using var doc = await client.ListContainersAsync(true, ct).ConfigureAwait(false);
                 var array = new JsonArray(doc.RootElement.EnumerateArray()
                     .Select(e => (JsonNode)JsonNode.Parse(e.GetRawText())!).ToArray());
@@ -512,14 +537,16 @@ public sealed class McpServer
 
             case "get_container":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 using var doc = await client.InspectContainerAsync(Arg("id"), ct).ConfigureAwait(false);
                 return TextResult(idNode, doc.RootElement.GetRawText());
             }
 
             case "container_action":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
                 switch (Arg("action"))
                 {
@@ -531,13 +558,14 @@ public sealed class McpServer
                     case "unpause": await client.UnpauseContainerAsync(id, ct).ConfigureAwait(false); break;
                     default: return Error(idNode, -32602, "Unknown container action.");
                 }
-                await Audit("container." + Arg("action"), id, null);
+                await Audit("container." + Arg("action"), id, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, $"Container '{id}' {Arg("action")} completed.");
             }
 
             case "get_container_logs":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
                 var tail = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("tail", out _) ? ArgInt("tail") : 200;
                 await using var stream = await client.GetLogsStreamAsync(id, false, tail, true, ct).ConfigureAwait(false);
@@ -556,7 +584,8 @@ public sealed class McpServer
 
             case "exec_command":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
                 var command = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("command", out var cmd)
                     && cmd.ValueKind == JsonValueKind.Array
@@ -571,7 +600,8 @@ public sealed class McpServer
             // ── Images & registries ──────────────────────────────────────────
             case "list_images":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 using var doc = await client.ListImagesAsync(ct).ConfigureAwait(false);
                 var array = new JsonArray(doc.RootElement.EnumerateArray()
                     .Select(e => (JsonNode)JsonNode.Parse(e.GetRawText())!).ToArray());
@@ -580,7 +610,8 @@ public sealed class McpServer
 
             case "pull_image":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var image = Arg("image");
                 var tag = string.IsNullOrEmpty(Arg("tag")) ? "latest" : Arg("tag");
                 Registry? registry = null;
@@ -589,24 +620,26 @@ public sealed class McpServer
                 await using var stream = await client.PullImageAsync(image, tag, registry, ct).ConfigureAwait(false);
                 using var reader = new StreamReader(stream);
                 var output = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                await Audit("image.pull", image + ":" + tag, null);
+                await Audit("image.pull", image + ":" + tag, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, output);
             }
 
             case "remove_image":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
                 await client.RemoveImageAsync(id, true, ct).ConfigureAwait(false);
-                await Audit("image.remove", id, null);
+                await Audit("image.remove", id, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, $"Image '{id}' removed.");
             }
 
             case "prune_unused_images":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 using var doc = await client.PruneImagesAsync(danglingOnly: false, ct).ConfigureAwait(false);
-                await Audit("image.prune", null, null);
+                await Audit("image.prune", null, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, doc.RootElement.GetRawText());
             }
 
@@ -1129,7 +1162,8 @@ public sealed class McpServer
             // ── Containers (create / files) ─────────────────────────────────
             case "create_container":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var image = Arg("image");
                 if (string.IsNullOrWhiteSpace(image)) return Error(idNode, -32602, "image is required.");
                 var name = Arg("name");
@@ -1197,7 +1231,8 @@ public sealed class McpServer
 
             case "list_container_files":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
                 var path = Arg("path");
                 if (path.Length == 0) path = "/";
@@ -1215,7 +1250,8 @@ public sealed class McpServer
 
             case "read_container_file":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
                 var path = Arg("path");
                 if (string.IsNullOrWhiteSpace(path)) return Error(idNode, -32602, "path is required.");
@@ -1235,7 +1271,8 @@ public sealed class McpServer
 
             case "get_image":
             {
-                var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+                var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                if (client is null) return Error(idNode, -32602, hostErr!);
                 using var doc = await client.InspectImageAsync(Arg("id"), ct).ConfigureAwait(false);
                 return TextResult(idNode, doc.RootElement.GetRawText());
             }
@@ -1341,6 +1378,18 @@ public sealed class McpServer
             default:
                 return Error(idNode, -32602, $"Unknown tool '{toolName}'.");
         }
+    }
+
+    private async Task<(DockerSocketClient? Client, string? Error)> ResolveDockerAsync(long? hostId, CancellationToken ct)
+    {
+        if (!hostId.HasValue)
+            return (await _docker.GetDefaultAsync(ct).ConfigureAwait(false), null);
+        if (hostId.Value <= 0)
+            return (null, "hostId must be a positive integer.");
+        var host = await _store.GetDockerHostByIdAsync(hostId.Value, ct).ConfigureAwait(false);
+        if (host is null)
+            return (null, $"Unknown Docker host {hostId.Value}.");
+        return (await _docker.GetAsync(hostId.Value, ct).ConfigureAwait(false), null);
     }
 
     private async Task<KubeCluster?> ResolveClusterAsync(string? name, CancellationToken ct)
@@ -1485,22 +1534,22 @@ public sealed class McpServer
             ("list_stacks", Tool("list_stacks", "List all compose stacks with their state and auto-update counters.", new JsonObject(), Req())),
             ("get_stack", Tool("get_stack", "Return a stack's compose YAML and metadata.", new JsonObject { ["name"] = Str("Stack name") }, Req("name"))),
             ("validate_stack", Tool("validate_stack", "Validate compose YAML against the schema: parse errors with line/column, unknown keys, invalid enum values and bad port mappings. Pass 'yaml', or a saved stack 'name'.", new JsonObject { ["yaml"] = Str("Compose YAML to validate"), ["name"] = Str("Existing stack name (alternative to yaml)") }, Req())),
-            ("deploy_stack", Tool("deploy_stack", "Deploy (or reconcile) a compose stack by name.", new JsonObject { ["name"] = Str("Stack name") }, Req("name"))),
+            ("deploy_stack", Tool("deploy_stack", "Deploy (or reconcile) a compose stack by name.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional; defaults to local host)") }, Req("name"))),
             ("save_stack", Tool("save_stack", "Save a compose stack's YAML.", new JsonObject { ["name"] = Str("Stack name"), ["yaml"] = Str("Compose YAML") }, Req("name", "yaml"))),
             ("delete_stack", Tool("delete_stack", "Delete a compose stack and its files.", new JsonObject { ["name"] = Str("Stack name") }, Req("name"))),
-            ("stack_action", Tool("stack_action", "Run a lifecycle action on a stack.", new JsonObject { ["name"] = Str("Stack name"), ["action"] = Str("start | stop | restart | down | update") }, Req("name", "action"))),
+            ("stack_action", Tool("stack_action", "Run a lifecycle action on a stack.", new JsonObject { ["name"] = Str("Stack name"), ["action"] = Str("start | stop | restart | down | update"), ["hostId"] = Num("Docker host id (optional; defaults to local host)") }, Req("name", "action"))),
             ("set_stack_autoupdate", Tool("set_stack_autoupdate", "Configure per-stack auto-update.", new JsonObject { ["name"] = Str("Stack name"), ["enabled"] = Bool("Enabled"), ["intervalMinutes"] = Num("Check interval"), ["pruneOldImages"] = Bool("Prune old images"), ["rollbackOnFailure"] = Bool("Roll back on failure") }, Req("name"))),
             ("convert_docker_run", Tool("convert_docker_run", "Convert a 'docker run' command line into a compose document.", new JsonObject { ["command"] = Str("The docker run command") }, Req("command"))),
             ("convert_compose_to_k8s", Tool("convert_compose_to_k8s", "Convert compose YAML (or a saved stack) into Kubernetes manifests.", new JsonObject { ["yaml"] = Str("Compose YAML"), ["stack"] = Str("Existing stack name (alternative to yaml)") }, Req())),
-            ("list_containers", Tool("list_containers", "List containers on the default Docker host.", new JsonObject(), Req())),
-            ("get_container", Tool("get_container", "Inspect one container.", new JsonObject { ["id"] = Str("Container id or name") }, Req("id"))),
-            ("container_action", Tool("container_action", "Start, stop, restart, pause, unpause, or remove a container.", new JsonObject { ["id"] = Str("Container id or name"), ["action"] = Str("start | stop | restart | remove | pause | unpause") }, Req("id", "action"))),
-            ("get_container_logs", Tool("get_container_logs", "Fetch recent logs from a container.", new JsonObject { ["id"] = Str("Container id or name"), ["tail"] = Num("Number of lines") }, Req("id"))),
-            ("exec_command", Tool("exec_command", "Execute a command inside a container and return its output.", new JsonObject { ["id"] = Str("Container id or name"), ["command"] = new JsonObject { ["type"] = "array", ["items"] = Str("Argument") } }, Req("id"))),
-            ("list_images", Tool("list_images", "List local images.", new JsonObject(), Req())),
-            ("pull_image", Tool("pull_image", "Pull an image from a registry.", new JsonObject { ["image"] = Str("Repository"), ["tag"] = Str("Tag"), ["registryId"] = Num("Registry id") }, Req("image"))),
-            ("remove_image", Tool("remove_image", "Remove a local image.", new JsonObject { ["id"] = Str("Image id") }, Req("id"))),
-            ("prune_unused_images", Tool("prune_unused_images", "Remove all unused images from the default Docker host.", new JsonObject(), Req())),
+            ("list_containers", Tool("list_containers", "List containers on a Docker host (defaults to the local host).", new JsonObject { ["hostId"] = Num("Docker host id (optional)") }, Req())),
+            ("get_container", Tool("get_container", "Inspect one container.", new JsonObject { ["id"] = Str("Container id or name"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
+            ("container_action", Tool("container_action", "Start, stop, restart, pause, unpause, or remove a container.", new JsonObject { ["id"] = Str("Container id or name"), ["action"] = Str("start | stop | restart | remove | pause | unpause"), ["hostId"] = Num("Docker host id (optional)") }, Req("id", "action"))),
+            ("get_container_logs", Tool("get_container_logs", "Fetch recent logs from a container.", new JsonObject { ["id"] = Str("Container id or name"), ["tail"] = Num("Number of lines"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
+            ("exec_command", Tool("exec_command", "Execute a command inside a container and return its output.", new JsonObject { ["id"] = Str("Container id or name"), ["command"] = new JsonObject { ["type"] = "array", ["items"] = Str("Argument") }, ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
+            ("list_images", Tool("list_images", "List images on a Docker host (defaults to the local host).", new JsonObject { ["hostId"] = Num("Docker host id (optional)") }, Req())),
+            ("pull_image", Tool("pull_image", "Pull an image from a registry.", new JsonObject { ["image"] = Str("Repository"), ["tag"] = Str("Tag"), ["registryId"] = Num("Registry id"), ["hostId"] = Num("Docker host id (optional)") }, Req("image"))),
+            ("remove_image", Tool("remove_image", "Remove an image from a Docker host.", new JsonObject { ["id"] = Str("Image id"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
+            ("prune_unused_images", Tool("prune_unused_images", "Remove all unused images from a Docker host (defaults to the local host).", new JsonObject { ["hostId"] = Num("Docker host id (optional)") }, Req())),
             ("list_registries", Tool("list_registries", "List configured image registries.", new JsonObject(), Req())),
             ("save_registry", Tool("save_registry", "Create or update a private registry.", new JsonObject { ["id"] = Num("Existing id"), ["name"] = Str("Name"), ["url"] = Str("Registry URL"), ["username"] = Str("Username"), ["password"] = Str("Password / token"), ["ignoreSslErrors"] = Bool("Ignore SSL"), ["isDefault"] = Bool("Default registry") }, Req("name"))),
             ("delete_registry", Tool("delete_registry", "Delete a registry.", new JsonObject { ["id"] = Num("Registry id") }, Req("id"))),
@@ -1531,10 +1580,10 @@ public sealed class McpServer
             ("get_settings", Tool("get_settings", "Read portal domain, LAN IP and certificate details.", new JsonObject(), Req())),
             ("update_settings", Tool("update_settings", "Update portal domain / LAN IP (optionally regenerate the certificate).", new JsonObject { ["portalDomain"] = Str("Portal domain"), ["lanIp"] = Str("LAN IP"), ["regenerateCertificate"] = Bool("Regenerate certificate") }, Req())),
             ("list_audit", Tool("list_audit", "Read the recent audit log (actor, action, target).", new JsonObject { ["limit"] = Num("Max entries (<=200)") }, Req())),
-            ("create_container", Tool("create_container", "Create and start a container from an image.", new JsonObject { ["image"] = Str("Image reference"), ["name"] = Str("Container name (optional)"), ["command"] = Str("Command line (optional)"), ["env"] = Arr("KEY=VALUE entries"), ["ports"] = Arr("host:container[/proto] mappings"), ["restartPolicy"] = Str("no | always | unless-stopped | on-failure"), ["start"] = Bool("Start immediately (default true)") }, Req("image"))),
-            ("list_container_files", Tool("list_container_files", "List a directory inside a container.", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("Directory path") }, Req("id"))),
-            ("read_container_file", Tool("read_container_file", "Read a file from a container (text or base64, capped at 128 KB).", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("File path") }, Req("id", "path"))),
-            ("get_image", Tool("get_image", "Inspect a local image.", new JsonObject { ["id"] = Str("Image id or reference") }, Req("id"))),
+            ("create_container", Tool("create_container", "Create and start a container from an image.", new JsonObject { ["image"] = Str("Image reference"), ["name"] = Str("Container name (optional)"), ["command"] = Str("Command line (optional)"), ["env"] = Arr("KEY=VALUE entries"), ["ports"] = Arr("host:container[/proto] mappings"), ["restartPolicy"] = Str("no | always | unless-stopped | on-failure"), ["start"] = Bool("Start immediately (default true)"), ["hostId"] = Num("Docker host id (optional)") }, Req("image"))),
+            ("list_container_files", Tool("list_container_files", "List a directory inside a container.", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("Directory path"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
+            ("read_container_file", Tool("read_container_file", "Read a file from a container (text or base64, capped at 128 KB).", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("File path"), ["hostId"] = Num("Docker host id (optional)") }, Req("id", "path"))),
+            ("get_image", Tool("get_image", "Inspect an image on a Docker host.", new JsonObject { ["id"] = Str("Image id or reference"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
             ("save_host", Tool("save_host", "Create or update a Docker host.", new JsonObject { ["id"] = Num("Existing id"), ["name"] = Str("Name"), ["endpoint"] = Str("Endpoint"), ["kind"] = Str("UnixSocket | HttpsMutualTls | AgentMtls"), ["enabled"] = Bool("Enabled"), ["wakeOnLanMac"] = Str("Wake-on-LAN MAC"), ["wakeOnLanBroadcast"] = Str("Broadcast address"), ["clientCertPem"] = Str("mTLS client certificate PEM"), ["clientKeyPem"] = Str("mTLS client key PEM"), ["caCertPem"] = Str("CA certificate PEM") }, Req("name", "endpoint"))),
             ("delete_host", Tool("delete_host", "Delete a Docker host.", new JsonObject { ["id"] = Num("Host id") }, Req("id"))),
             ("save_cluster", Tool("save_cluster", "Import or update a Kubernetes cluster.", new JsonObject { ["id"] = Num("Existing id"), ["name"] = Str("Name"), ["enabled"] = Bool("Enabled"), ["kubeConfigYaml"] = Str("kubeconfig YAML"), ["token"] = Str("Bearer token"), ["clientCertPem"] = Str("Client certificate PEM"), ["clientKeyPem"] = Str("Client key PEM"), ["caCertPem"] = Str("CA certificate PEM"), ["serverUrl"] = Str("API server URL"), ["context"] = Str("kubeconfig context") }, Req("name"))),

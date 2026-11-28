@@ -4,13 +4,17 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using System.Xml.Linq;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
+using eh.DockManager.Server.Kubernetes;
 using eh.DockManager.Server.McpAndWebhooks;
 using eh.DockManager.Server.Models;
+using eh.DockManager.Server.Portal;
 using eh.DockManager.Server.Security;
 using eh.DockManager.Server.Stacks;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -308,6 +312,103 @@ try
         Assert(scopes.Allows("container", "read", "web-1"), "Container read denied");
         Assert(!scopes.Allows("container", "write", "web-1"), "Container write allowed on read scope");
         return Task.CompletedTask;
+    });
+
+    // 10. Step-up TOTP confirmation for destructive actions
+    await TestAsync("AuthService enforces step-up TOTP for TOTP-enabled users and supports bulk window + clear", async () =>
+    {
+        var auth = new AuthService(store, vault, loggerFactory.CreateLogger<AuthService>());
+        var noTotpUser = new User
+        {
+            Username = "stepup-off",
+            Email = "off@local.lan",
+            Role = UserRole.Admin,
+            Provider = IdentityProvider.Local,
+            Approved = true,
+            TotpEnabled = false
+        };
+        await store.UpsertUserAsync(noTotpUser);
+        var (noTotpOutcome, _) = await auth.RequireStepUpAsync(noTotpUser.Id, null);
+        Assert(noTotpOutcome == AuthService.StepUpOutcome.Allowed, "User without TOTP should pass step-up immediately");
+
+        var secret = TotpService.GenerateSecret();
+        var totpUser = new User
+        {
+            Username = "stepup-on",
+            Email = "on@local.lan",
+            Role = UserRole.Admin,
+            Provider = IdentityProvider.Local,
+            Approved = true,
+            TotpEnabled = true,
+            TotpSecret = vault.ProtectSecret(secret)
+        };
+        await store.UpsertUserAsync(totpUser);
+
+        var (missingOutcome, _) = await auth.RequireStepUpAsync(totpUser.Id, null);
+        Assert(missingOutcome == AuthService.StepUpOutcome.Required, "Missing step-up code should be required");
+
+        var (badOutcome, _) = await auth.RequireStepUpAsync(totpUser.Id, "000000");
+        Assert(badOutcome == AuthService.StepUpOutcome.InvalidCode, "Invalid TOTP code should be rejected");
+
+        var freshCode = TotpService.ComputeCode(secret, DateTimeOffset.UtcNow);
+        var (okOutcome, verifiedNow) = await auth.RequireStepUpAsync(totpUser.Id, freshCode);
+        Assert(okOutcome == AuthService.StepUpOutcome.Allowed && verifiedNow, "Valid step-up code should be accepted");
+        Assert(auth.GetStepUpExpiry(totpUser.Id) is not null, "Step-up window should be active");
+
+        // Follow-up bulk call without header passes within the active step-up window.
+        var (windowOutcome, verifiedAgain) = await auth.RequireStepUpAsync(totpUser.Id, null);
+        Assert(windowOutcome == AuthService.StepUpOutcome.Allowed && !verifiedAgain, "Active step-up window should allow follow-up action");
+
+        // Replaying the same code explicitly must still fail.
+        var (replayOutcome, _) = await auth.RequireStepUpAsync(totpUser.Id, freshCode);
+        Assert(replayOutcome == AuthService.StepUpOutcome.InvalidCode, "Replayed TOTP code should fail");
+
+        // Clearing step-up (e.g. logout / TOTP disable) revokes the window.
+        auth.ClearStepUp(totpUser.Id);
+        var (afterClear, _) = await auth.RequireStepUpAsync(totpUser.Id, null);
+        Assert(afterClear == AuthService.StepUpOutcome.Required, "Cleared step-up should require fresh code");
+    });
+
+    // 11. MCP multi-host hostId schema & validation
+    await TestAsync("McpServer advertises hostId on Docker/stack tools and rejects unknown/invalid hostId", async () =>
+    {
+        var validator = new ComposeSchemaValidator();
+        var kube = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var portalCfg = new PortalProxyConfigurator(store, new DynamicProxyConfigProvider(),
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        var wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp = new McpServer(compose, parser, validator, dockerFactory, kube, store, portalCfg, null!,
+            certs, vault, null!, wol, loggerFactory.CreateLogger<McpServer>());
+        var key = new McpApiKey { Id = 1, Name = "test-key", Scopes = "*:*", Enabled = true };
+
+        using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+        var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
+        var tools = listResp!["result"]!["tools"]!.AsArray();
+        var expectedHostIdTools = new[]
+        {
+            "list_containers", "get_container", "container_action", "get_container_logs", "exec_command",
+            "create_container", "list_container_files", "read_container_file",
+            "list_images", "get_image", "pull_image", "remove_image", "prune_unused_images",
+            "deploy_stack", "stack_action"
+        };
+        foreach (var toolName in expectedHostIdTools)
+        {
+            var tool = tools.FirstOrDefault(t => t?["name"]?.GetValue<string>() == toolName);
+            Assert(tool is not null, $"Missing tool {toolName}");
+            Assert(tool!["inputSchema"]!["properties"]!["hostId"] is not null, $"Tool {toolName} missing hostId schema property");
+        }
+
+        using var unknownHostReq = JsonDocument.Parse(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_containers\",\"arguments\":{\"hostId\":9999}}}");
+        var unknownResp = await mcp.HandleAsync(unknownHostReq.RootElement, key, CancellationToken.None);
+        Assert(unknownResp!["error"]!["code"]!.GetValue<int>() == -32602, "Unknown hostId should return -32602");
+        Assert(unknownResp["error"]!["message"]!.GetValue<string>().Contains("9999", StringComparison.Ordinal),
+            "Unknown hostId message should mention host id");
+
+        using var negHostReq = JsonDocument.Parse(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_images\",\"arguments\":{\"hostId\":-5}}}");
+        var negResp = await mcp.HandleAsync(negHostReq.RootElement, key, CancellationToken.None);
+        Assert(negResp!["error"]!["code"]!.GetValue<int>() == -32602, "Negative hostId should return -32602");
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

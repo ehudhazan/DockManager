@@ -738,9 +738,11 @@ public sealed class DockerCveScanner
         _log = log;
     }
 
-    public async Task<List<CveFinding>> ScanAsync(string containerId, CancellationToken ct = default)
+    public async Task<List<CveFinding>> ScanAsync(string containerId, CancellationToken ct = default, long? hostId = null)
     {
-        var client = await _factory.GetDefaultAsync(ct).ConfigureAwait(false);
+        var client = hostId.HasValue
+            ? await _factory.GetAsync(hostId.Value, ct).ConfigureAwait(false)
+            : await _factory.GetDefaultAsync(ct).ConfigureAwait(false);
         var packages = new List<(string Name, string Version, string Ecosystem)>();
 
         try

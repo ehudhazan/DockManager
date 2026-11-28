@@ -35,17 +35,39 @@ import type { YamlIssue } from './yaml';
 
 const jsonHeaders = { 'Content-Type': 'application/json', 'X-Requested-With': 'eh-dockmanager' };
 
+export type StepUpPromptHandler = (context: { action?: string; error?: string }) => Promise<string | null>;
+
+let stepUpHandler: StepUpPromptHandler | null = null;
+
+/** Registers the UI handler invoked when a destructive API call requires TOTP step-up confirmation. */
+export function setStepUpHandler(handler: StepUpPromptHandler | null): void {
+  stepUpHandler = handler;
+}
+
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (!headers.has('X-Requested-With')) headers.set('X-Requested-With', 'eh-dockmanager');
-  const response = await fetch(path, { credentials: 'same-origin', ...init, headers });
-  const text = await response.text();
-  const body = text.length > 0 ? safeParse(text) : undefined;
-  if (!response.ok) {
-    const message = (body && (body.error || body.title)) || `${response.status} ${response.statusText}`;
-    throw new Error(typeof message === 'string' ? message : JSON.stringify(message));
+  let stepUpCode: string | null = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const headers = new Headers(init.headers);
+    if (!headers.has('X-Requested-With')) headers.set('X-Requested-With', 'eh-dockmanager');
+    if (stepUpCode) headers.set('X-EHDM-Totp', stepUpCode);
+    const response = await fetch(path, { credentials: 'same-origin', ...init, headers });
+    const text = await response.text();
+    const body = text.length > 0 ? safeParse(text) : undefined;
+    if (!response.ok) {
+      if (response.status === 403 && body?.requiresStepUp === true && stepUpHandler) {
+        const action = typeof body.action === 'string' ? body.action : undefined;
+        const error = attempt > 0 && typeof body.error === 'string' ? body.error : undefined;
+        const code = await stepUpHandler({ action, error });
+        if (code === null) throw new Error('Action cancelled.');
+        stepUpCode = code;
+        continue;
+      }
+      const message = (body && (body.error || body.title)) || `${response.status} ${response.statusText}`;
+      throw new Error(typeof message === 'string' ? message : JSON.stringify(message));
+    }
+    return body as T;
   }
-  return body as T;
+  throw new Error('TOTP step-up verification failed after multiple attempts.');
 }
 
 /** Raw-text request for endpoints that return YAML/plain text rather than JSON. */
@@ -88,6 +110,7 @@ export const api = {
   totpSetup: () => post<{ secret: string; otpauthUri: string; qrSvg: string }>('/api/auth/totp/setup'),
   totpEnable: (code: string) => post<{ enabled: boolean }>('/api/auth/totp/enable', { code }),
   totpDisable: (code?: string) => post<{ enabled: boolean }>('/api/auth/totp/disable', { code }),
+  totpStepUp: (code: string) => post<{ verified: boolean; expiresAt?: string | null }>('/api/auth/totp/step-up', { code }),
   passkeys: () => get<PasskeyInfo[]>('/api/auth/passkey/list'),
   passkeyRegisterBegin: () => post<{ flowId: string; options: unknown }>('/api/auth/passkey/register/begin'),
   passkeyRegisterComplete: (flowId: string, credential: string, name: string) =>
@@ -176,34 +199,38 @@ export const api = {
     post<{ ok: boolean }>(`/api/containers/${encodeURIComponent(id)}/action${hostId ? `?hostId=${hostId}` : ''}`, {
       action
     }),
-  logsUrl: (id: string, tail = 300, timestamps = false) =>
-    `/api/containers/${encodeURIComponent(id)}/logs?tail=${tail}&timestamps=${timestamps ? 1 : 0}`,
+  logsUrl: (id: string, tail = 300, timestamps = false, hostId?: number) =>
+    `/api/containers/${encodeURIComponent(id)}/logs?tail=${tail}&timestamps=${timestamps ? 1 : 0}${hostId ? `&hostId=${hostId}` : ''}`,
   statsUrl: (id: string, hostId?: number) =>
     `/api/containers/${encodeURIComponent(id)}/stats${hostId ? `?hostId=${hostId}` : ''}`,
   containerMetrics: (id: string, hostId?: number) =>
     get<ContainerMetricsResponse>(`/api/containers/${encodeURIComponent(id)}/metrics${hostId ? `?hostId=${hostId}` : ''}`),
   containerNetwork: (id: string, hostId?: number) =>
     get<ContainerNetworkHistory>(`/api/containers/${encodeURIComponent(id)}/network${hostId ? `?hostId=${hostId}` : ''}`),
-  execUrl: (id: string, cmd: string) =>
-    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/exec/${encodeURIComponent(id)}?cmd=${encodeURIComponent(cmd)}`,
-  archiveList: (id: string, path: string) =>
-    get<TarEntryInfo[]>(`/api/containers/${encodeURIComponent(id)}/archive?path=${encodeURIComponent(path)}`),
-  archiveFileUrl: (id: string, path: string) =>
-    `/api/containers/${encodeURIComponent(id)}/archive/file?path=${encodeURIComponent(path)}`,
-  exportCompose: (id: string) => post<ConvertResult>(`/api/containers/${encodeURIComponent(id)}/export-compose`),
-  cveScan: (id: string) => post<CveFinding[]>(`/api/containers/${encodeURIComponent(id)}/cve-scan`),
+  execUrl: (id: string, cmd: string, hostId?: number) =>
+    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/exec/${encodeURIComponent(id)}?cmd=${encodeURIComponent(cmd)}${hostId ? `&hostId=${hostId}` : ''}`,
+  archiveList: (id: string, path: string, hostId?: number) =>
+    get<TarEntryInfo[]>(`/api/containers/${encodeURIComponent(id)}/archive?path=${encodeURIComponent(path)}${hostId ? `&hostId=${hostId}` : ''}`),
+  archiveFileUrl: (id: string, path: string, hostId?: number) =>
+    `/api/containers/${encodeURIComponent(id)}/archive/file?path=${encodeURIComponent(path)}${hostId ? `&hostId=${hostId}` : ''}`,
+  exportCompose: (id: string, hostId?: number) =>
+    post<ConvertResult>(`/api/containers/${encodeURIComponent(id)}/export-compose${hostId ? `?hostId=${hostId}` : ''}`),
+  cveScan: (id: string, hostId?: number) =>
+    post<CveFinding[]>(`/api/containers/${encodeURIComponent(id)}/cve-scan${hostId ? `?hostId=${hostId}` : ''}`),
 
   // ── Images & registries ─────────────────────────────────────────────────
   images: (hostId?: number) =>
     get<DockerImageSummary[]>(`/api/images${hostId ? `?hostId=${hostId}` : ''}`),
-  pruneImages: (dangling: boolean) =>
-    post<{ ImagesDeleted?: unknown[]; SpaceReclaimed?: number }>(`/api/images/prune?dangling=${dangling}`),
-  pullUrl: (image: string, tag = 'latest', registryId?: number) =>
+  pruneImages: (dangling: boolean, hostId?: number) =>
+    post<{ ImagesDeleted?: unknown[]; SpaceReclaimed?: number }>(`/api/images/prune?dangling=${dangling}${hostId ? `&hostId=${hostId}` : ''}`),
+  pullUrl: (image: string, tag = 'latest', registryId?: number, hostId?: number) =>
     `/api/images/pull?image=${encodeURIComponent(image)}&tag=${encodeURIComponent(tag)}` +
-    (registryId ? `&registryId=${registryId}` : ''),
-  pullImage: (image: string, tag: string, registryId?: number) =>
-    post<unknown>('/api/images/pull', { image, tag, registryId }),
-  removeImage: (id: string) => del<{ removed: boolean }>(`/api/images/${encodeURIComponent(id)}`),
+    (registryId ? `&registryId=${registryId}` : '') +
+    (hostId ? `&hostId=${hostId}` : ''),
+  pullImage: (image: string, tag: string, registryId?: number, hostId?: number) =>
+    post<unknown>(`/api/images/pull${hostId ? `?hostId=${hostId}` : ''}`, { image, tag, registryId }),
+  removeImage: (id: string, hostId?: number) =>
+    del<{ removed: boolean }>(`/api/images/${encodeURIComponent(id)}${hostId ? `?hostId=${hostId}` : ''}`),
   runImage: (payload: {
     image: string;
     name?: string;
@@ -212,7 +239,7 @@ export const api = {
     ports?: string[];
     restartPolicy?: string;
     start?: boolean;
-  }) => post<{ id: string; name: string }>('/api/containers', payload),
+  }, hostId?: number) => post<{ id: string; name: string }>(`/api/containers${hostId ? `?hostId=${hostId}` : ''}`, payload),
   registries: () => get<RegistryInfo[]>('/api/registries'),
   saveRegistry: (payload: Record<string, unknown>) => post<{ id: number }>('/api/registries', payload),
   deleteRegistry: (id: number) => del<{ deleted: boolean }>(`/api/registries/${id}`),

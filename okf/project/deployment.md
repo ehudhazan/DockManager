@@ -1,10 +1,10 @@
 ---
 type: Runbook
 title: Host preparation
-description: Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback.
+description: "Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback."
 tags: [deployment, compose, permissions, bootstrap]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-27T22:30:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
 sources:
   - id: compose-file
     resource: ../../docker-compose.yml

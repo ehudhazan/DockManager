@@ -4,7 +4,7 @@ title: Delivered implementation
 description: What was actually built and verified for eh.DockManager, the generated file set, runtime behaviours exercised, and the deviations from PROMPT.md discovered during the build.
 tags: [status, implementation, build, deviations]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-27T22:16:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -538,6 +538,39 @@ No `verified` entry was added (self-run checks are not independent verification)
 Verified: `dotnet build` (0 errors), `dotnet run --project tests/eh.DockManager.Server.Tests` (13/13
 passed), `npm run typecheck`, `npm run build`, and `npm test` (38/38 passed). No `verified` entry
 was added (self-run checks are not independent verification).
+
+# Seventeenth pass — step-up TOTP, MCP multi-host parity, mobile swipeable container cards, and OKF housekeeping
+
+* **Step-up TOTP confirmation for destructive actions** — `AuthService` (`Security/AuthAndSsoEngine.cs`)
+  gained `RequireStepUpAsync`, `VerifyStepUpAsync`, `ClearStepUp`, and `GetStepUpExpiry` with a
+  2-minute bulk-friendly window; `Program.cs` added `POST /api/auth/totp/step-up`, exposed
+  `totpEnabled`/`stepUpExpiresAt` on `/api/auth/me`, cleared step-up on logout and TOTP disable, and
+  guarded all destructive REST endpoints (`DELETE` on users, passkeys, MCP keys, stacks, images,
+  registries, hosts, clusters, portal apps, webhooks; `POST` on MCP key rotate, SSL regenerate, image
+  prune, stack `down`, and container `remove`/`kill`) with `X-EHDM-Totp` / `403 { requiresStepUp: true }`.
+  Client `api.ts` intercepts `requiresStepUp` and opens a global `StepUpTotpModal` in `App.tsx`,
+  retrying the original call automatically. See [Operation guards across UI, MCP and server](/project/operation-guards.md).
+* **Multi-host (`hostId`) parity across MCP, stacks, and inspector** — `McpServer` (`McpAndWebhooks/McpAndWebhookEngine.cs`)
+  added `ResolveDockerAsync` and optional `hostId` support across all 15 container, image, and stack
+  tools (including target-scope canonicalization on the requested host and `-32602` on unknown/invalid
+  IDs). `ComposeStackService` (`StartStackAsync`, `StopStackAsync`, `RestartStackAsync`,
+  `DownStackAsync`, `AutoUpdateAsync`, `RollbackAsync`) and `DockerCveScanner.ScanAsync` now accept
+  optional `hostId`, wired through `Program.cs`, `api.ts`, and `ContainerInspector`. See
+  [MCP server permissions & audit](/project/mcp.md).
+* **Mobile swipeable container cards & Remove action** — `ContainersView` (`App.tsx`) added a two-step
+  `ConfirmButton` **Remove** action and wrapped mobile cards in `SwipeableContainerCard` (swipe right
+  for Start/Stop & Restart, swipe left for Exec & two-step Remove, axis-locked so vertical scroll is
+  uninterrupted, `overflow-hidden` clipped so mobile never side-scrolls). See
+  [UI & UX conventions](/project/ui-ux.md).
+* **OKF bundle housekeeping** — quoted the colon-bearing `description:` in
+  [Host preparation](/project/deployment.md) so the OKF scanner parses all concepts with zero skips,
+  and synced [Project overview](/project/overview.md) and [UI & UX conventions](/project/ui-ux.md)
+  with 15th–17th pass files and UI additions.
+
+Verified: `dotnet build` (0 errors), `dotnet run --project tests/eh.DockManager.Server.Tests` (15/15
+passed, adding step-up TOTP and MCP `hostId` checks), `npm run typecheck`, `npm run build`, and
+`npm test` (38/38 passed). No `verified` entry was added (self-run checks are not independent
+verification).
 
 # Notes
 

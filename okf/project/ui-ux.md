@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:57:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T11:25:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -65,9 +65,10 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   (Containers, Images, Proxy routes, Docker hosts, K8s clusters, Uptime/Settings); the Portal renders each
   app as its own full-width horizontal panel (not a multi-column card grid) using fixed desktop grid tracks
   so the icon/name, left-aligned status/access tags, centered inline live sparklines (CPU, RAM, and dual
-  In/Out Network rate via `InteractiveChart`), and right-aligned action buttons (Open / Terminal / Edit /
+  In/Out Network rate via `ContainerLiveMiniCharts`), and right-aligned action buttons (Open / Terminal / Edit /
   reorder / hide / Delete, plus **Info** expand) stay vertically aligned across all app panels even when
-  Delete is omitted on DockManager's own entry.
+  Delete is omitted on DockManager's own entry; on narrow/mobile viewports (`< lg`), `ContainerLiveMiniCharts`
+  wraps cleanly to a full-width row on the card and the **Info** button label stays visible.
 * **Role clarity.** `RoleBadge` + `roleBlurb` describe Admin/Viewer/Pending; the top-bar user
   menu shows the role label and the desktop sidebar footer shows it as an icon-only badge inline
   with the username (its tooltip carries the `roleBlurb`). Non-admins see only Portal + Dashboard
@@ -103,7 +104,8 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   published/exposed port badges. Above the list sit status filter pills (`All`/`Running`/`Stopped`/`Paused`),
   multi-select bulk actions (`Start`/`Stop`/`Restart`/`Remove`), and a **Run image** shortcut. Both
   `ContainersView` and `ContainerInspector` forward the selected `activeHost` (`hostId`) to stats, logs,
-  files, exec and CVE scan calls.
+  files, exec and CVE scan calls. On narrow/mobile viewports (`md:hidden`), running `SwipeableContainerCard`
+  entries render `ContainerLiveMiniCharts` (CPU, RAM, NET) inline above the **More info** disclosure.
 * **Step-up TOTP confirmation.** When the signed-in user has TOTP enabled and triggers a destructive
   REST action (deleting stacks/stack Vault secrets/containers/images/registries/hosts/clusters/portal
   apps/webhooks/users/passkeys/MCP keys, pruning images, rotating keys, tearing down stacks or

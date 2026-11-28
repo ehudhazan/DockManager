@@ -1671,6 +1671,70 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   );
 }
 
+function ContainerLiveMiniCharts({ id, hostId }: { id: string; hostId?: number }) {
+  const [cpu, setCpu] = useState<number[]>([]);
+  const [ram, setRam] = useState<number[]>([]);
+  const [netIn, setNetIn] = useState<number[]>([]);
+  const [netOut, setNetOut] = useState<number[]>([]);
+  const [timestamps, setTimestamps] = useState<string[]>([]);
+  const prevSampleRef = useRef<MetricSample | null>(null);
+
+  useEffect(() => {
+    prevSampleRef.current = null;
+    const source = new EventSource(api.statsUrl(id, hostId), { withCredentials: true });
+    source.onmessage = (event) => {
+      try {
+        const sample = JSON.parse(event.data) as MetricSample & { error?: string };
+        if (sample.error) return;
+        const prev = prevSampleRef.current;
+        prevSampleRef.current = sample;
+        const seconds = prev
+          ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
+          : 0;
+        setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-30));
+        setRam((p) => [...p, sample.memoryMb ?? 0].slice(-30));
+        setNetIn((p) => [...p, counterRate(prev?.networkRxBytes, sample.networkRxBytes ?? 0, seconds)].slice(-30));
+        setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-30));
+        setTimestamps((p) => [...p, sample.timestamp].slice(-30));
+      } catch {
+        /* ignore malformed frames */
+      }
+    };
+    return () => source.close();
+  }, [id, hostId]);
+
+  const lastNetRate = (netIn[netIn.length - 1] ?? 0) + (netOut[netOut.length - 1] ?? 0);
+
+  return (
+    <div className="grid grid-cols-3 gap-2.5 text-[10px] text-slate-400">
+      <div>
+        <div className="flex items-center justify-between"><span>CPU</span><span className="tabular-nums">{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
+        <Sparkline data={cpu} stroke="#38bdf8" height={22} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
+      </div>
+      <div>
+        <div className="flex items-center justify-between"><span>RAM</span><span className="tabular-nums">{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
+        <Sparkline data={ram} stroke="#34d399" height={22} label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
+      </div>
+      <div>
+        <div className="flex items-center justify-between gap-1"><span>NET</span><span className="truncate tabular-nums">{netIn.length ? formatRate(lastNetRate) : '—'}</span></div>
+        {netIn.length >= 2 ? (
+          <InteractiveChart
+            series={[
+              { label: 'In', data: netIn, stroke: '#38bdf8', formatValue: formatRate },
+              { label: 'Out', data: netOut, stroke: '#34d399', formatValue: formatRate }
+            ]}
+            height={22}
+            timestamps={timestamps}
+            strokeWidth={1.6}
+          />
+        ) : (
+          <div style={{ height: 22 }} className="text-[10px] text-slate-400">awaiting samples…</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function PortalCard({
   app,
   live,
@@ -1708,45 +1772,13 @@ function PortalCard({
   onMoveUp: () => void;
   onMoveDown: () => void;
 }) {
-  const [cpu, setCpu] = useState<number[]>([]);
-  const [ram, setRam] = useState<number[]>([]);
-  const [netIn, setNetIn] = useState<number[]>([]);
-  const [netOut, setNetOut] = useState<number[]>([]);
-  const [timestamps, setTimestamps] = useState<string[]>([]);
-  const prevSampleRef = useRef<MetricSample | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-
-  useEffect(() => {
-    if (!live || !app.containerName) return undefined;
-    prevSampleRef.current = null;
-    const source = new EventSource(api.statsUrl(app.containerName), { withCredentials: true });
-    source.onmessage = (event) => {
-      try {
-        const sample = JSON.parse(event.data) as MetricSample & { error?: string };
-        if (sample.error) return;
-        const prev = prevSampleRef.current;
-        prevSampleRef.current = sample;
-        const seconds = prev
-          ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
-          : 0;
-        setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-30));
-        setRam((p) => [...p, sample.memoryMb ?? 0].slice(-30));
-        setNetIn((p) => [...p, counterRate(prev?.networkRxBytes, sample.networkRxBytes ?? 0, seconds)].slice(-30));
-        setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-30));
-        setTimestamps((p) => [...p, sample.timestamp].slice(-30));
-      } catch {
-        /* ignore malformed frames */
-      }
-    };
-    return () => source.close();
-  }, [live, app.containerName]);
 
   const accessLabel = app.auth === 'Public' ? 'anyone' : app.auth === 'Sso' ? 'signed-in users' : 'admins only';
   const stateBadge = app.containerState
     ? (app.containerState.toLowerCase() === 'exited' && app.autoscale !== 'None' ? 'sleeping' : app.containerState)
     : null;
-  const lastNetRate = (netIn[netIn.length - 1] ?? 0) + (netOut[netOut.length - 1] ?? 0);
 
   return (
     <div
@@ -1794,35 +1826,8 @@ function PortalCard({
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
         </div>
 
-        <div className="hidden w-[17.5rem] shrink-0 justify-self-center lg:block">
-          {live && app.containerName && (
-            <div className="grid grid-cols-3 gap-2.5 text-[10px] text-slate-400">
-              <div>
-                <div className="flex items-center justify-between"><span>CPU</span><span className="tabular-nums">{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
-                <Sparkline data={cpu} stroke="#38bdf8" height={22} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
-              </div>
-              <div>
-                <div className="flex items-center justify-between"><span>RAM</span><span className="tabular-nums">{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
-                <Sparkline data={ram} stroke="#34d399" height={22} label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
-              </div>
-              <div>
-                <div className="flex items-center justify-between gap-1"><span>NET</span><span className="truncate tabular-nums">{netIn.length ? formatRate(lastNetRate) : '—'}</span></div>
-                {netIn.length >= 2 ? (
-                  <InteractiveChart
-                    series={[
-                      { label: 'In', data: netIn, stroke: '#38bdf8', formatValue: formatRate },
-                      { label: 'Out', data: netOut, stroke: '#34d399', formatValue: formatRate }
-                    ]}
-                    height={22}
-                    timestamps={timestamps}
-                    strokeWidth={1.6}
-                  />
-                ) : (
-                  <div style={{ height: 22 }} className="text-[10px] text-slate-400">awaiting samples…</div>
-                )}
-              </div>
-            </div>
-          )}
+        <div className="order-last w-full lg:order-none lg:w-[17.5rem] lg:shrink-0 lg:justify-self-center">
+          {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} />}
         </div>
 
         <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 lg:ml-0 lg:w-full">
@@ -1890,41 +1895,13 @@ function PortalCard({
             title="Show additional info"
           >
             <Icon name="chevronDown" className={classNames('h-3.5 w-3.5 transition-transform', moreOpen && 'rotate-180')} />
-            <span className="hidden sm:inline">Info</span>
+            <span>Info</span>
           </button>
         </div>
       </div>
 
       {moreOpen && (
         <div className="space-y-2 border-t border-ink-800/80 pt-3">
-          {live && app.containerName && (
-            <div className="grid grid-cols-3 gap-2 text-[10px] text-slate-400 lg:hidden">
-              <div>
-                <div className="flex items-center justify-between"><span>CPU</span><span>{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
-                <Sparkline data={cpu} stroke="#38bdf8" label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
-              </div>
-              <div>
-                <div className="flex items-center justify-between"><span>RAM</span><span>{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
-                <Sparkline data={ram} stroke="#34d399" label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
-              </div>
-              <div>
-                <div className="flex items-center justify-between gap-1"><span>NET</span><span className="truncate">{netIn.length ? formatRate(lastNetRate) : '—'}</span></div>
-                {netIn.length >= 2 ? (
-                  <InteractiveChart
-                    series={[
-                      { label: 'In', data: netIn, stroke: '#38bdf8', formatValue: formatRate },
-                      { label: 'Out', data: netOut, stroke: '#34d399', formatValue: formatRate }
-                    ]}
-                    height={30}
-                    timestamps={timestamps}
-                    strokeWidth={1.6}
-                  />
-                ) : (
-                  <div style={{ height: 30 }} className="text-[10px] text-slate-400">awaiting samples…</div>
-                )}
-              </div>
-            </div>
-          )}
           <div className="grid gap-x-6 gap-y-0.5 sm:grid-cols-2 lg:grid-cols-3">
             <MetricRow label="Name" value={app.name} />
             <MetricRow
@@ -3815,7 +3792,7 @@ function StackStatsPanel({
         </span>
       </div>
 
-      <div className="grid gap-2 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <div className="rounded-lg border border-ink-800 bg-ink-900/60 p-2">
           <div className="text-[10px] uppercase tracking-wide text-slate-400">CPU</div>
           <div className="text-lg font-semibold tabular-nums">{formatPercent(t.cpuPercent)}</div>
@@ -3838,14 +3815,14 @@ function StackStatsPanel({
         {stats.services.map((svc) => (
           <Expand
             key={svc.name}
-            title={<span className="flex items-center gap-2">{svc.name} <StatusPill status={svc.state} /></span>}
-            hint={svc.image ?? undefined}
+            title={<span className="flex min-w-0 items-center gap-2"><span className="truncate">{svc.name}</span> <StatusPill status={svc.state} /></span>}
+            hint={svc.image ? <span className="hidden sm:inline">{svc.image}</span> : undefined}
             actions={
               svc.state !== 'missing' ? (
-                <>
+                <div className="flex flex-wrap items-center justify-end gap-1">
                   <button
                     type="button"
-                    className="btn-ghost px-2 py-1 text-xs"
+                    className="btn-ghost min-h-0 px-2 py-1 text-xs"
                     onClick={() => inspect(svc.container, svc.container, 'logs')}
                     title="Inspect & logs"
                   >
@@ -3854,7 +3831,7 @@ function StackStatsPanel({
                   {svc.state === 'running' && (
                     <button
                       type="button"
-                      className="btn-ghost px-2 py-1 text-xs"
+                      className="btn-ghost min-h-0 px-2 py-1 text-xs"
                       onClick={() => openTerminal(svc.container, api.execUrl(svc.container, '/bin/sh', activeHost))}
                       title="Exec shell"
                     >
@@ -3864,7 +3841,7 @@ function StackStatsPanel({
                   {svc.state === 'running' ? (
                     <button
                       type="button"
-                      className="btn-ghost px-2 py-1 text-xs"
+                      className="btn-ghost min-h-0 px-2 py-1 text-xs"
                       disabled={busyKey !== null}
                       onClick={() => void runContainerAction(svc.container, 'stop')}
                       title="Stop container"
@@ -3874,7 +3851,7 @@ function StackStatsPanel({
                   ) : (
                     <button
                       type="button"
-                      className="btn-ghost px-2 py-1 text-xs"
+                      className="btn-ghost min-h-0 px-2 py-1 text-xs"
                       disabled={busyKey !== null}
                       onClick={() => void runContainerAction(svc.container, 'start')}
                       title="Start container"
@@ -3884,21 +3861,21 @@ function StackStatsPanel({
                   )}
                   <button
                     type="button"
-                    className="btn-ghost px-2 py-1 text-xs"
+                    className="btn-ghost min-h-0 px-2 py-1 text-xs"
                     disabled={busyKey !== null}
                     onClick={() => void runContainerAction(svc.container, 'restart')}
                     title="Restart container"
                   >
                     <Icon name="refreshCw" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{busyKey === `${svc.container}:restart` ? 'Restarting…' : 'Restart'}</span>
                   </button>
-                </>
+                </div>
               ) : undefined
             }
           >
             <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <MetricRow label="Container" value={<span className="font-mono text-[11px]">{svc.container}</span>} />
-                <MetricRow label="Image" value={<span className="font-mono text-[11px]">{svc.image ?? '—'}</span>} />
+              <div className="min-w-0">
+                <MetricRow label="Container" value={<span className="break-all font-mono text-[11px]">{svc.container}</span>} />
+                <MetricRow label="Image" value={<span className="break-all font-mono text-[11px]">{svc.image ?? '—'}</span>} />
                 <MetricRow label="Status" value={svc.status} />
                 <MetricRow label="Health" value={svc.health} />
                 <MetricRow label="Started" value={svc.startedAt ? formatRelative(svc.startedAt) : '—'} />
@@ -3994,14 +3971,14 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
           watches the new container and rolls back to the previous image on crash or unhealthy state.
         </InfoTip>
       </div>
-      <div className="flex flex-wrap items-center gap-4 text-sm">
+      <div className="flex flex-col gap-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
         <label className="flex items-center gap-2">
           <Toggle checked={enabled} onChange={setEnabled} label="Auto-update enabled" /> Enabled
         </label>
-        <label className="flex items-center gap-2">
-          Interval
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-slate-300">Interval</span>
           <select
-            className="input w-36 py-1"
+            className="input min-w-[8.5rem] flex-1 py-1 sm:w-36 sm:flex-none"
             value={INTERVAL_PRESETS.some((p) => p.minutes === interval) ? String(interval) : 'custom'}
             aria-label="Auto-update interval"
             onChange={(e) => { if (e.target.value !== 'custom') setInterval(Number(e.target.value)); }}
@@ -4011,16 +3988,18 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
             ))}
             <option value="custom">Custom…</option>
           </select>
-          <input
-            className="input w-20 py-1"
-            type="number"
-            min={1}
-            value={interval}
-            aria-label="Auto-update interval in minutes"
-            onChange={(e) => setInterval(Number(e.target.value))}
-          />
-          <span className="text-slate-400">min</span>
-        </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              className="input w-20 py-1"
+              type="number"
+              min={1}
+              value={interval}
+              aria-label="Auto-update interval in minutes"
+              onChange={(e) => setInterval(Number(e.target.value))}
+            />
+            <span className="text-slate-400">min</span>
+          </div>
+        </div>
         <label className="flex items-center gap-2">
           <Toggle checked={prune} onChange={setPrune} label="Prune old images" /> Prune old images
         </label>
@@ -4028,7 +4007,7 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
           <Toggle checked={rollback} onChange={setRollback} label="Rollback on failure" /> Rollback on failure
         </label>
         <button
-          className="btn-primary px-3 py-1.5 text-xs"
+          className="btn-primary w-full justify-center px-3 py-1.5 text-xs sm:w-auto"
           onClick={() => onSave({
             enabled,
             intervalMinutes: interval,
@@ -4069,7 +4048,7 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
             {schedule.map((slot) => {
               const info = WEEK_DAYS.find((d) => d.day === slot.day);
               return (
-                <label key={slot.day} className="flex items-center gap-2 rounded-lg border border-ink-800 bg-ink-950/60 px-2.5 py-1 text-xs">
+                <label key={slot.day} className="flex w-full items-center justify-between gap-2 rounded-lg border border-ink-800 bg-ink-950/60 px-2.5 py-1 text-xs sm:w-auto sm:justify-start">
                   <span className="text-slate-300">{info?.name ?? slot.day}</span>
                   <input
                     type="time"
@@ -4439,6 +4418,11 @@ function ContainersView({
                 {containerPorts(container).map((port) => (
                   <span key={port} className="badge border border-ink-700 bg-ink-800/60 font-mono text-[10px] normal-case text-slate-300">{port}</span>
                 ))}
+              </div>
+            )}
+            {container.State === 'running' && (
+              <div className="rounded-lg border border-ink-800/80 bg-ink-950/50 p-2">
+                <ContainerLiveMiniCharts id={container.Id} hostId={activeHost} />
               </div>
             )}
             <Expand title="More info" hint="counters &amp; charts">
@@ -8126,14 +8110,14 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
       description="Check for newer DockManager container images and update automatically or on demand."
       info="Pulls the configured DockManager image via the local Docker socket and recreates this container using a short-lived helper container from the new image. The UI reloads automatically once the new container is healthy."
     >
-      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-300">
         {status && (
           <StatusPill
             status={!status.supported ? 'unavailable' : status.updateAvailable ? 'update available' : 'up to date'}
           />
         )}
-        <span>Version <code className="font-mono text-slate-200">{status ? `v${status.currentVersion}` : '—'}</code></span>
-        {status?.imageName && <span>Image <code className="font-mono text-slate-200">{status.imageName}</code></span>}
+        <span>Version <code className="break-all font-mono text-slate-200">{status ? `v${status.currentVersion}` : '—'}</code></span>
+        {status?.imageName && <span className="min-w-0">Image <code className="break-all font-mono text-slate-200">{status.imageName}</code></span>}
         {status?.lastCheckedAt && <span className="text-slate-400">Checked {formatRelative(status.lastCheckedAt)}</span>}
         {status?.lastUpdatedAt && <span className="text-slate-400">Updated {formatRelative(status.lastUpdatedAt)}</span>}
       </div>
@@ -8165,14 +8149,14 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
       </div>
 
       <div className="mt-4 space-y-3 border-t border-ink-800/80 pt-3">
-        <div className="flex flex-wrap items-center gap-4 text-sm">
+        <div className="flex flex-col gap-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
           <label className="flex items-center gap-2">
             <Toggle checked={enabled} onChange={setEnabled} label="Automatic self-update enabled" /> Automatic updates
           </label>
-          <label className="flex items-center gap-2">
-            Schedule
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-slate-300">Schedule</span>
             <select
-              className="input w-36 py-1"
+              className="input min-w-[8.5rem] flex-1 py-1 sm:w-36 sm:flex-none"
               value={INTERVAL_PRESETS.some((p) => p.minutes === interval) ? String(interval) : 'custom'}
               aria-label="Self-update schedule interval"
               onChange={(e) => { if (e.target.value !== 'custom') setInterval(Number(e.target.value)); }}
@@ -8182,16 +8166,18 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
               ))}
               <option value="custom">Custom…</option>
             </select>
-            <input
-              className="input w-20 py-1"
-              type="number"
-              min={1}
-              value={interval}
-              aria-label="Self-update interval in minutes"
-              onChange={(e) => setInterval(Number(e.target.value))}
-            />
-            <span className="text-slate-400">min</span>
-          </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                className="input w-20 py-1"
+                type="number"
+                min={1}
+                value={interval}
+                aria-label="Self-update interval in minutes"
+                onChange={(e) => setInterval(Number(e.target.value))}
+              />
+              <span className="text-slate-400">min</span>
+            </div>
+          </div>
           {interval === 1440 && (
             <label className="flex items-center gap-2 text-xs text-slate-300">
               Time
@@ -8207,7 +8193,7 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
           <label className="flex items-center gap-2">
             <Toggle checked={prune} onChange={setPrune} label="Prune old DockManager images" /> Prune old images
           </label>
-          <button type="button" className="btn-primary px-3 py-1.5 text-xs" disabled={busy !== null} onClick={saveSchedule}>
+          <button type="button" className="btn-primary w-full justify-center px-3 py-1.5 text-xs sm:w-auto" disabled={busy !== null} onClick={saveSchedule}>
             {busy === 'save' ? 'Saving…' : 'Save schedule'}
           </button>
         </div>
@@ -8240,7 +8226,7 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
               {schedule.map((slot) => {
                 const info = WEEK_DAYS.find((d) => d.day === slot.day);
                 return (
-                  <label key={slot.day} className="flex items-center gap-2 rounded-lg border border-ink-800 bg-ink-950/60 px-2.5 py-1 text-xs">
+                  <label key={slot.day} className="flex w-full items-center justify-between gap-2 rounded-lg border border-ink-800 bg-ink-950/60 px-2.5 py-1 text-xs sm:w-auto sm:justify-start">
                     <span className="text-slate-300">{info?.name ?? slot.day}</span>
                     <input
                       type="time"

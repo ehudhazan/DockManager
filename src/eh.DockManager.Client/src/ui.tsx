@@ -913,7 +913,7 @@ export function Expand({
         >
           <Icon name={open ? 'chevronDown' : icon} className="h-4 w-4 shrink-0 text-slate-400" />
           <span className="min-w-0 flex-1 truncate">{title}</span>
-          {hint && <span className="shrink-0 text-[11px] text-slate-400">{hint}</span>}
+          {hint && <span className="min-w-0 max-w-[45%] truncate text-[11px] text-slate-400">{hint}</span>}
         </button>
         {actions && <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1">{actions}</div>}
       </div>

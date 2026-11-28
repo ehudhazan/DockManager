@@ -15,6 +15,7 @@ using eh.DockManager.Server.Portal;
 using eh.DockManager.Server.Security;
 using eh.DockManager.Server.Stacks;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -565,6 +566,42 @@ try
         Assert(!cloned.RootElement.GetProperty("NetworkingConfig").GetProperty("EndpointsConfig").TryGetProperty("bridge", out _),
             "Default bridge network should not be duplicated in EndpointsConfig");
         await Task.CompletedTask;
+    });
+
+    await TestAsync("23. PortalProxyConfigurator generates valid YARP routes and transforms", async () =>
+    {
+        await store.UpsertPortalAppAsync(new PortalApp
+        {
+            Name = "Nextcloud",
+            Subdomain = "nextcloud",
+            ContainerName = "nextcloud",
+            TargetPort = 80,
+            Auth = PortalAuthMode.Public
+        });
+        var provider = new DynamicProxyConfigProvider();
+        var cfg = new PortalProxyConfigurator(store, provider,
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        await cfg.RebuildAsync();
+
+        var config = provider.GetConfig();
+        Assert(config.Routes.Any(r => r.RouteId == "portal-path-nextcloud"), "Missing path-based portal route");
+
+        var sc = new ServiceCollection();
+        sc.AddLogging();
+        sc.AddReverseProxy();
+        await using var sp = sc.BuildServiceProvider();
+        var yarpValidator = sp.GetRequiredService<Yarp.ReverseProxy.Configuration.IConfigValidator>();
+
+        foreach (var route in config.Routes)
+        {
+            var errs = await yarpValidator.ValidateRouteAsync(route);
+            Assert(errs.Count == 0, $"Route {route.RouteId} invalid: {string.Join("; ", errs.Select(e => e.Message))}");
+        }
+        foreach (var cluster in config.Clusters)
+        {
+            var errs = await yarpValidator.ValidateClusterAsync(cluster);
+            Assert(errs.Count == 0, $"Cluster {cluster.ClusterId} invalid: {string.Join("; ", errs.Select(e => e.Message))}");
+        }
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

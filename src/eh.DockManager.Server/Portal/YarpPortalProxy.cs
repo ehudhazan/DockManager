@@ -130,7 +130,11 @@ public sealed class PortalProxyConfigurator
                     Transforms = new[]
                     {
                         new Dictionary<string, string> { ["PathRemovePrefix"] = "/" + app.Subdomain },
-                        new Dictionary<string, string> { ["X-Forwarded-Prefix"] = "/" + app.Subdomain }
+                        new Dictionary<string, string>
+                        {
+                            ["RequestHeader"] = "X-Forwarded-Prefix",
+                            ["Set"] = "/" + app.Subdomain
+                        }
                     },
                     AuthorizationPolicy = app.Auth switch
                     {

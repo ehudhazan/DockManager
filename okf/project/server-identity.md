@@ -4,7 +4,7 @@ title: Server identity & hostname settings
 description: How the portal hostname is configured and how it drives the TLS certificate and portal app URLs, including the settings and user-update API endpoints.
 tags: [settings, hostname, portal-domain, tls, certificate, users, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:20:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:33:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -25,7 +25,7 @@ sources:
 
 The portal domain is the base hostname for every published app. Every proxied app is addressed
 by a path-based route on the portal domain (`https://<domain>/<app>/`, e.g.
-`https://ehapdm.duckdns.org/nextcloud/`) with `PathRemovePrefix` and `X-Forwarded-Prefix`
+`https://ehapdm.duckdns.org/nextcloud/`) with `PathRemovePrefix` and `RequestHeader` (`X-Forwarded-Prefix` `Set`)
 transforms in YARP, so no per-app DNS records or wildcard certificates are required. Legacy
 host-based routes (`<app>.<domain>` / `<app>-<domain>`) remain active as fallbacks. Resolution
 order:[^yarp]

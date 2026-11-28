@@ -1652,6 +1652,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
                 key={app.id}
                 app={app}
                 live={liveMetrics}
+                refreshSeconds={refresh}
                 canEdit={isAdmin}
                 dragging={dragSubdomain === app.subdomain}
                 onDragStart={() => setDragSubdomain(app.subdomain)}
@@ -1711,7 +1712,79 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   );
 }
 
-function ContainerLiveMiniCharts({ id, hostId }: { id: string; hostId?: number }) {
+function useStatsStream(
+  id: string,
+  hostId: number | undefined,
+  refreshSeconds: number,
+  onSample: (sample: MetricSample) => void
+) {
+  const onSampleRef = useRef(onSample);
+  onSampleRef.current = onSample;
+
+  useEffect(() => {
+    let disposed = false;
+    let activeSource: EventSource | null = null;
+    let timer: number | undefined;
+    let lastEmitAt = 0;
+
+    const closeActive = () => {
+      if (activeSource) {
+        activeSource.close();
+        activeSource = null;
+      }
+    };
+
+    const openOnce = () => {
+      if (disposed) return;
+      closeActive();
+      const source = new EventSource(api.statsUrl(id, hostId), { withCredentials: true });
+      activeSource = source;
+      source.onmessage = (event) => {
+        if (disposed) return;
+        try {
+          const sample = JSON.parse(event.data) as MetricSample & { error?: string };
+          if (sample.error) return;
+          onSampleRef.current(sample);
+          closeActive();
+        } catch {
+          /* ignore malformed frames */
+        }
+      };
+    };
+
+    if (refreshSeconds <= 0) {
+      openOnce();
+    } else if (refreshSeconds <= 3) {
+      const source = new EventSource(api.statsUrl(id, hostId), { withCredentials: true });
+      activeSource = source;
+      source.onmessage = (event) => {
+        if (disposed) return;
+        try {
+          const sample = JSON.parse(event.data) as MetricSample & { error?: string };
+          if (sample.error) return;
+          const now = Date.now();
+          if (lastEmitAt === 0 || now - lastEmitAt >= refreshSeconds * 1000) {
+            lastEmitAt = now;
+            onSampleRef.current(sample);
+          }
+        } catch {
+          /* ignore malformed frames */
+        }
+      };
+    } else {
+      openOnce();
+      timer = window.setInterval(openOnce, refreshSeconds * 1000);
+    }
+
+    return () => {
+      disposed = true;
+      closeActive();
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [id, hostId, refreshSeconds]);
+}
+
+function ContainerLiveMiniCharts({ id, hostId, refreshSeconds = 5 }: { id: string; hostId?: number; refreshSeconds?: number }) {
   const [cpu, setCpu] = useState<number[]>([]);
   const [ram, setRam] = useState<number[]>([]);
   const [netIn, setNetIn] = useState<number[]>([]);
@@ -1721,27 +1794,20 @@ function ContainerLiveMiniCharts({ id, hostId }: { id: string; hostId?: number }
 
   useEffect(() => {
     prevSampleRef.current = null;
-    const source = new EventSource(api.statsUrl(id, hostId), { withCredentials: true });
-    source.onmessage = (event) => {
-      try {
-        const sample = JSON.parse(event.data) as MetricSample & { error?: string };
-        if (sample.error) return;
-        const prev = prevSampleRef.current;
-        prevSampleRef.current = sample;
-        const seconds = prev
-          ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
-          : 0;
-        setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-30));
-        setRam((p) => [...p, sample.memoryMb ?? 0].slice(-30));
-        setNetIn((p) => [...p, counterRate(prev?.networkRxBytes, sample.networkRxBytes ?? 0, seconds)].slice(-30));
-        setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-30));
-        setTimestamps((p) => [...p, sample.timestamp].slice(-30));
-      } catch {
-        /* ignore malformed frames */
-      }
-    };
-    return () => source.close();
   }, [id, hostId]);
+
+  useStatsStream(id, hostId, refreshSeconds, (sample) => {
+    const prev = prevSampleRef.current;
+    prevSampleRef.current = sample;
+    const seconds = prev
+      ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
+      : 0;
+    setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-30));
+    setRam((p) => [...p, sample.memoryMb ?? 0].slice(-30));
+    setNetIn((p) => [...p, counterRate(prev?.networkRxBytes, sample.networkRxBytes ?? 0, seconds)].slice(-30));
+    setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-30));
+    setTimestamps((p) => [...p, sample.timestamp].slice(-30));
+  });
 
   const lastNetRate = (netIn[netIn.length - 1] ?? 0) + (netOut[netOut.length - 1] ?? 0);
 
@@ -1778,6 +1844,7 @@ function ContainerLiveMiniCharts({ id, hostId }: { id: string; hostId?: number }
 function PortalCard({
   app,
   live,
+  refreshSeconds = 30,
   canEdit,
   dragging,
   onDragStart,
@@ -1795,6 +1862,7 @@ function PortalCard({
 }: {
   app: PortalApp;
   live: boolean;
+  refreshSeconds?: number;
   canEdit: boolean;
   dragging?: boolean;
   onDragStart?: () => void;
@@ -1873,7 +1941,7 @@ function PortalCard({
         </div>
 
         <div className="order-last w-full lg:order-none lg:w-[17.5rem] lg:shrink-0 lg:justify-self-center">
-          {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} />}
+          {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} refreshSeconds={refreshSeconds} />}
         </div>
 
         <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 lg:ml-0 lg:w-full">
@@ -1985,7 +2053,7 @@ function PortalCard({
           </div>
           {live && app.containerName && (
             <div className="mt-2">
-              <ContainerStatsPanel id={app.containerName} />
+              <ContainerStatsPanel id={app.containerName} refreshSeconds={refreshSeconds} />
             </div>
           )}
         </div>
@@ -2831,7 +2899,7 @@ function DashboardView({
                   {expandedContainer === container.id && (
                     <tr className="bg-ink-900/40">
                       <td colSpan={7} className="px-3 py-3">
-                        <ContainerStatsPanel id={container.id} hostId={activeHost} ports={container.ports} created={container.created} sizeRwBytes={container.sizeRwBytes} />
+                        <ContainerStatsPanel id={container.id} hostId={activeHost} ports={container.ports} created={container.created} sizeRwBytes={container.sizeRwBytes} refreshSeconds={refresh} />
                       </td>
                     </tr>
                   )}
@@ -2863,7 +2931,7 @@ function DashboardView({
               </div>
               <div className="mt-2">
                 <Expand title="More info" hint="CPU, memory, IO, network">
-                  <ContainerStatsPanel id={container.id} hostId={activeHost} ports={container.ports} created={container.created} sizeRwBytes={container.sizeRwBytes} />
+                  <ContainerStatsPanel id={container.id} hostId={activeHost} ports={container.ports} created={container.created} sizeRwBytes={container.sizeRwBytes} refreshSeconds={refresh} />
                 </Expand>
               </div>
               {container.ports.length > 0 && (
@@ -4507,7 +4575,7 @@ function ContainersView({
 
                 {expanded === container.Id && (
                   <div className="mt-3 border-t border-ink-800/80 pt-3">
-                    <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={ports} created={container.Created} sizeRwBytes={container.SizeRw} />
+                    <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={ports} created={container.Created} sizeRwBytes={container.SizeRw} refreshSeconds={refresh} />
                   </div>
                 )}
               </div>
@@ -4558,11 +4626,11 @@ function ContainersView({
             )}
             {container.State === 'running' && (
               <div className="rounded-lg border border-ink-800/80 bg-ink-950/50 p-2">
-                <ContainerLiveMiniCharts id={container.Id} hostId={activeHost} />
+                <ContainerLiveMiniCharts id={container.Id} hostId={activeHost} refreshSeconds={refresh} />
               </div>
             )}
             <Expand title="More info" hint="counters &amp; charts">
-              <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={containerPorts(container)} created={container.Created} sizeRwBytes={container.SizeRw} />
+              <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={containerPorts(container)} created={container.Created} sizeRwBytes={container.SizeRw} refreshSeconds={refresh} />
             </Expand>
             {actions(container, true)}
           </SwipeableContainerCard>
@@ -4840,7 +4908,8 @@ function ContainerExtendedCounters({
   ports,
   created,
   sizeRwBytes,
-  compact
+  compact,
+  refreshSeconds = 5
 }: {
   id: string;
   hostId?: number;
@@ -4848,6 +4917,7 @@ function ContainerExtendedCounters({
   created?: string | number;
   sizeRwBytes?: number;
   compact?: boolean;
+  refreshSeconds?: number;
 }) {
   const [metric, setMetric] = useState<ExtendedContainerMetric | null>(null);
   useEffect(() => {
@@ -4858,12 +4928,15 @@ function ContainerExtendedCounters({
         .catch(() => undefined);
     };
     fetchMetrics();
-    const timer = window.setInterval(fetchMetrics, 5000);
+    if (refreshSeconds <= 0) {
+      return () => { cancelled = true; };
+    }
+    const timer = window.setInterval(fetchMetrics, Math.max(1, refreshSeconds) * 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [id, hostId]);
+  }, [id, hostId, refreshSeconds]);
   if (!metric) return <div className="text-xs text-slate-400">Loading counters…</div>;
   return <ContainerCounterCards metric={metric} ports={ports} created={created} sizeRwBytes={sizeRwBytes} compact={compact} />;
 }
@@ -4878,13 +4951,15 @@ function ContainerStatsPanel({
   hostId,
   ports,
   created,
-  sizeRwBytes
+  sizeRwBytes,
+  refreshSeconds = 5
 }: {
   id: string;
   hostId?: number;
   ports?: string[];
   created?: string | number;
   sizeRwBytes?: number;
+  refreshSeconds?: number;
 }) {
   const [cpu, setCpu] = useState<number[]>([]);
   const [ram, setRam] = useState<number[]>([]);
@@ -4897,6 +4972,10 @@ function ContainerStatsPanel({
   const previous = useRef<MetricSample | null>(null);
 
   useEffect(() => {
+    previous.current = null;
+  }, [id, hostId]);
+
+  useEffect(() => {
     let cancelled = false;
     const fetchHistory = () => {
       api.containerNetwork(id, hostId)
@@ -4904,37 +4983,30 @@ function ContainerStatsPanel({
         .catch(() => undefined);
     };
     fetchHistory();
-    const timer = window.setInterval(fetchHistory, 5000);
+    if (refreshSeconds <= 0) {
+      return () => { cancelled = true; };
+    }
+    const timer = window.setInterval(fetchHistory, Math.max(1, refreshSeconds) * 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [id, hostId]);
+  }, [id, hostId, refreshSeconds]);
 
-  useEffect(() => {
-    const source = new EventSource(api.statsUrl(id, hostId), { withCredentials: true });
-    source.onmessage = (event) => {
-      try {
-        const sample = JSON.parse(event.data) as MetricSample & { error?: string };
-        if (sample.error) return;
-        const prev = previous.current;
-        previous.current = sample;
-        const seconds = prev
-          ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
-          : 0;
-        setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-60));
-        setRam((p) => [...p, sample.memoryMb ?? 0].slice(-60));
-        setNetIn((p) => [...p, counterRate(prev?.networkRxBytes, sample.networkRxBytes ?? 0, seconds)].slice(-60));
-        setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-60));
-        setIoRead((p) => [...p, counterRate(prev?.blockReadBytes, sample.blockReadBytes ?? 0, seconds)].slice(-60));
-        setIoWrite((p) => [...p, counterRate(prev?.blockWriteBytes, sample.blockWriteBytes ?? 0, seconds)].slice(-60));
-        setTimestamps((p) => [...p, sample.timestamp].slice(-60));
-      } catch {
-        /* ignore malformed frames */
-      }
-    };
-    return () => source.close();
-  }, [id, hostId]);
+  useStatsStream(id, hostId, refreshSeconds, (sample) => {
+    const prev = previous.current;
+    previous.current = sample;
+    const seconds = prev
+      ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
+      : 0;
+    setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-60));
+    setRam((p) => [...p, sample.memoryMb ?? 0].slice(-60));
+    setNetIn((p) => [...p, counterRate(prev?.networkRxBytes, sample.networkRxBytes ?? 0, seconds)].slice(-60));
+    setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-60));
+    setIoRead((p) => [...p, counterRate(prev?.blockReadBytes, sample.blockReadBytes ?? 0, seconds)].slice(-60));
+    setIoWrite((p) => [...p, counterRate(prev?.blockWriteBytes, sample.blockWriteBytes ?? 0, seconds)].slice(-60));
+    setTimestamps((p) => [...p, sample.timestamp].slice(-60));
+  });
 
   const last = (series: number[]) => series[series.length - 1] ?? 0;
 
@@ -4975,7 +5047,7 @@ function ContainerStatsPanel({
         <TrafficChart inData={ioRead} outData={ioWrite} inLabel="Read" outLabel="Write" timestamps={timestamps} />
       </div>
 
-      <ContainerExtendedCounters id={id} hostId={hostId} ports={ports} created={created} sizeRwBytes={sizeRwBytes} />
+      <ContainerExtendedCounters id={id} hostId={hostId} ports={ports} created={created} sizeRwBytes={sizeRwBytes} refreshSeconds={refreshSeconds} />
     </div>
   );
 }

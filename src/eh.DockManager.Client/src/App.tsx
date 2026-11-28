@@ -12,6 +12,7 @@ import {
   EmptyState,
   Field,
   InfoTip,
+  InteractiveChart,
   Modal,
   PageHeader,
   RoleBadge,
@@ -129,6 +130,7 @@ interface TerminalTab {
 interface InspectorTarget {
   id: string;
   name?: string;
+  tab?: 'overview' | 'stats' | 'logs' | 'files';
 }
 
 interface ToastState {
@@ -358,8 +360,8 @@ export default function App() {
     setTerminals((tabs) => tabs.map((tab) => (tab.id === id ? { ...tab, nonce: (tab.nonce ?? 0) + 1 } : tab)));
   }, []);
 
-  const openInspector = useCallback((id: string, name?: string) => {
-    setInspector({ id, name });
+  const openInspector = useCallback((id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => {
+    setInspector({ id, name, tab });
   }, []);
 
   const openStackByName = useCallback((name: string) => {
@@ -484,6 +486,7 @@ export default function App() {
         <ContainerInspector
           id={inspector.id}
           name={inspector.name}
+          initialTab={inspector.tab}
           hostId={activeHost}
           onClose={() => setInspector(null)}
           notify={notify}
@@ -1704,19 +1707,30 @@ function PortalCard({
 }) {
   const [cpu, setCpu] = useState<number[]>([]);
   const [ram, setRam] = useState<number[]>([]);
+  const [netIn, setNetIn] = useState<number[]>([]);
+  const [netOut, setNetOut] = useState<number[]>([]);
   const [timestamps, setTimestamps] = useState<string[]>([]);
+  const prevSampleRef = useRef<MetricSample | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
 
   useEffect(() => {
     if (!live || !app.containerName) return undefined;
+    prevSampleRef.current = null;
     const source = new EventSource(api.statsUrl(app.containerName), { withCredentials: true });
     source.onmessage = (event) => {
       try {
         const sample = JSON.parse(event.data) as MetricSample & { error?: string };
         if (sample.error) return;
+        const prev = prevSampleRef.current;
+        prevSampleRef.current = sample;
+        const seconds = prev
+          ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
+          : 0;
         setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-30));
         setRam((p) => [...p, sample.memoryMb ?? 0].slice(-30));
+        setNetIn((p) => [...p, counterRate(prev?.networkRxBytes, sample.networkRxBytes ?? 0, seconds)].slice(-30));
+        setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-30));
         setTimestamps((p) => [...p, sample.timestamp].slice(-30));
       } catch {
         /* ignore malformed frames */
@@ -1729,6 +1743,7 @@ function PortalCard({
   const stateBadge = app.containerState
     ? (app.containerState.toLowerCase() === 'exited' && app.autoscale !== 'None' ? 'sleeping' : app.containerState)
     : null;
+  const lastNetRate = (netIn[netIn.length - 1] ?? 0) + (netOut[netOut.length - 1] ?? 0);
 
   return (
     <div
@@ -1745,16 +1760,23 @@ function PortalCard({
         dragging && 'opacity-40'
       )}
     >
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
-          {app.icon ? <img src={app.icon} alt="" className="h-5 w-5 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
+      <div className={classNames(
+        'flex flex-wrap items-center gap-3 lg:grid lg:items-center lg:gap-3',
+        canEdit
+          ? 'lg:grid-cols-[minmax(10rem,1fr)_9.5rem_17.5rem_23.5rem]'
+          : 'lg:grid-cols-[minmax(10rem,1fr)_9.5rem_17.5rem_11rem]'
+      )}>
+        <div className="flex min-w-[10rem] flex-1 items-center gap-3 lg:min-w-0">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
+            {app.icon ? <img src={app.icon} alt="" className="h-5 w-5 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
+          </div>
+          <button type="button" className="min-w-0 flex-1 text-left" onClick={onOpen}>
+            <div className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</div>
+            <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
+          </button>
         </div>
-        <button type="button" className="min-w-[10rem] flex-1 text-left" onClick={onOpen}>
-          <div className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</div>
-          <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
-        </button>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-start gap-1.5">
           {stateBadge && <StatusPill status={stateBadge} />}
           {app.autoscale !== 'None' && (
             <span className="badge border border-cyan-800/60 bg-cyan-950/60 text-cyan-300" title="Stops when idle and wakes on first request">
@@ -1769,20 +1791,38 @@ function PortalCard({
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
         </div>
 
-        {live && app.containerName && (
-          <div className="hidden w-52 shrink-0 grid-cols-2 gap-2 text-[10px] text-slate-400 lg:grid">
-            <div>
-              <div className="flex items-center justify-between"><span>CPU</span><span>{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
-              <Sparkline data={cpu} stroke="#38bdf8" height={22} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
+        <div className="hidden w-[17.5rem] shrink-0 justify-self-center lg:block">
+          {live && app.containerName && (
+            <div className="grid grid-cols-3 gap-2.5 text-[10px] text-slate-400">
+              <div>
+                <div className="flex items-center justify-between"><span>CPU</span><span className="tabular-nums">{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
+                <Sparkline data={cpu} stroke="#38bdf8" height={22} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
+              </div>
+              <div>
+                <div className="flex items-center justify-between"><span>RAM</span><span className="tabular-nums">{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
+                <Sparkline data={ram} stroke="#34d399" height={22} label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-1"><span>NET</span><span className="truncate tabular-nums">{netIn.length ? formatRate(lastNetRate) : '—'}</span></div>
+                {netIn.length >= 2 ? (
+                  <InteractiveChart
+                    series={[
+                      { label: 'In', data: netIn, stroke: '#38bdf8', formatValue: formatRate },
+                      { label: 'Out', data: netOut, stroke: '#34d399', formatValue: formatRate }
+                    ]}
+                    height={22}
+                    timestamps={timestamps}
+                    strokeWidth={1.6}
+                  />
+                ) : (
+                  <div style={{ height: 22 }} className="text-[10px] text-slate-400">awaiting samples…</div>
+                )}
+              </div>
             </div>
-            <div>
-              <div className="flex items-center justify-between"><span>RAM</span><span>{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
-              <Sparkline data={ram} stroke="#34d399" height={22} label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
-            </div>
-          </div>
-        )}
+          )}
+        </div>
 
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 lg:ml-0 lg:w-full">
           <button type="button" className="btn-primary px-3 py-1.5 text-xs" onClick={onOpen}>
             <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
           </button>
@@ -1855,7 +1895,7 @@ function PortalCard({
       {moreOpen && (
         <div className="space-y-2 border-t border-ink-800/80 pt-3">
           {live && app.containerName && (
-            <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400 lg:hidden">
+            <div className="grid grid-cols-3 gap-2 text-[10px] text-slate-400 lg:hidden">
               <div>
                 <div className="flex items-center justify-between"><span>CPU</span><span>{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
                 <Sparkline data={cpu} stroke="#38bdf8" label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
@@ -1863,6 +1903,22 @@ function PortalCard({
               <div>
                 <div className="flex items-center justify-between"><span>RAM</span><span>{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
                 <Sparkline data={ram} stroke="#34d399" label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
+              </div>
+              <div>
+                <div className="flex items-center justify-between gap-1"><span>NET</span><span className="truncate">{netIn.length ? formatRate(lastNetRate) : '—'}</span></div>
+                {netIn.length >= 2 ? (
+                  <InteractiveChart
+                    series={[
+                      { label: 'In', data: netIn, stroke: '#38bdf8', formatValue: formatRate },
+                      { label: 'Out', data: netOut, stroke: '#34d399', formatValue: formatRate }
+                    ]}
+                    height={30}
+                    timestamps={timestamps}
+                    strokeWidth={1.6}
+                  />
+                ) : (
+                  <div style={{ height: 30 }} className="text-[10px] text-slate-400">awaiting samples…</div>
+                )}
               </div>
             </div>
           )}
@@ -3715,7 +3771,7 @@ function StackStatsPanel({
 }: {
   stats: StackStats | null;
   activeHost?: number;
-  inspect: (id: string, name?: string) => void;
+  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
   openTerminal: OpenTerminal;
   notify: Notify;
   refresh: () => void;
@@ -3787,7 +3843,7 @@ function StackStatsPanel({
                   <button
                     type="button"
                     className="btn-ghost px-2 py-1 text-xs"
-                    onClick={() => inspect(svc.container, svc.container)}
+                    onClick={() => inspect(svc.container, svc.container, 'logs')}
                     title="Inspect & logs"
                   >
                     <Icon name="panels" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Logs</span>
@@ -4175,15 +4231,16 @@ function ContainersView({
   };
 
   const actions = (container: DockerContainerSummary, compact: boolean) => (
-    <div className={classNames('flex flex-wrap gap-1', compact ? '' : 'justify-end')}>
-      <button className="btn-ghost px-2 py-1 text-xs" onClick={() => inspect(container.Id, containerName(container))}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
-      <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
-      <button className="btn-ghost px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, 'restart')}><Icon name="rotateCw" className="h-3.5 w-3.5" /> Restart</button>
-      <button className="btn-ghost px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, container.State === 'running' ? 'stop' : 'start')}>
+    <div className={classNames('flex flex-wrap items-center gap-1', compact ? '' : 'shrink-0 justify-end')}>
+      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => inspect(container.Id, containerName(container))}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
+      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
+      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, 'restart')}><Icon name="rotateCw" className="h-3.5 w-3.5" /> Restart</button>
+      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, container.State === 'running' ? 'stop' : 'start')}>
         <Icon name={container.State === 'running' ? 'stopCircle' : 'play'} className="h-3.5 w-3.5" />
         {container.State === 'running' ? 'Stop' : 'Start'}
       </button>
       <ConfirmButton
+        className="min-h-0 px-2 py-1 text-xs"
         label="Remove"
         confirmLabel="Confirm remove"
         busy={busyId === container.Id}
@@ -4257,86 +4314,91 @@ function ContainersView({
         </div>
       )}
 
-      <div className="card hidden overflow-x-auto p-0 md:block">
-        <table className="w-full text-sm">
-          <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
-            <tr className="border-b border-ink-800">
-              <th className="w-8 px-3 py-2">
-                <input
-                  type="checkbox"
-                  className="h-4 w-4 rounded border-ink-600 bg-ink-900 accent-sky-500"
-                  checked={allFilteredSelected}
-                  onChange={(e) => toggleAllFiltered(e.target.checked)}
-                  aria-label="Select all containers"
-                />
-              </th>
-              <th className="px-3 py-2">Name</th>
-              <th className="px-3 py-2">Image</th>
-              <th className="px-3 py-2">State</th>
-              <th className="px-3 py-2">Status</th>
-              <th className="px-3 py-2">Ports</th>
-              <th className="px-3 py-2">Created</th>
-              <th className="px-3 py-2 text-right">Size</th>
-              <th className="px-3 py-2 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filtered.map((container) => (
-              <Fragment key={container.Id}>
-                <tr className="table-row">
-                  <td className="px-3 py-2">
+      <div className="card hidden overflow-hidden p-0 md:block">
+        <div className="flex items-center gap-3 border-b border-ink-800 px-3.5 py-2 text-xs uppercase tracking-wide text-slate-400">
+          <input
+            type="checkbox"
+            className="h-4 w-4 rounded border-ink-600 bg-ink-900 accent-sky-500"
+            checked={allFilteredSelected}
+            onChange={(e) => toggleAllFiltered(e.target.checked)}
+            aria-label="Select all containers"
+          />
+          <span>Containers</span>
+          <span className="ml-auto normal-case tracking-normal text-slate-400">
+            {filtered.length} container{filtered.length === 1 ? '' : 's'}
+          </span>
+        </div>
+        <div className="divide-y divide-ink-800/80">
+          {filtered.map((container) => {
+            const ports = containerPorts(container);
+            return (
+              <div key={container.Id} className="px-3.5 py-2.5 transition-colors hover:bg-ink-800/40">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2">
                     <input
                       type="checkbox"
-                      className="h-4 w-4 rounded border-ink-600 bg-ink-900 accent-sky-500"
+                      className="h-4 w-4 shrink-0 rounded border-ink-600 bg-ink-900 accent-sky-500"
                       checked={selected.has(container.Id)}
                       onChange={() => toggleOne(container.Id)}
                       aria-label={`Select ${containerName(container)}`}
                     />
-                  </td>
-                  <td className="px-3 py-2 font-medium">
-                    <div className="flex items-start gap-1.5">
-                      <button
-                        type="button"
-                        className="mt-0.5 shrink-0 text-slate-400 hover:text-accent"
-                        aria-label={expanded === container.Id ? 'Hide container details' : 'Show container details'}
-                        onClick={() => setExpanded(expanded === container.Id ? null : container.Id)}
-                      >
-                        <Icon name={expanded === container.Id ? 'chevronDown' : 'chevronRight'} className="h-3.5 w-3.5" />
-                      </button>
-                      <button type="button" className="min-w-0 truncate text-left hover:text-accent" onClick={() => inspect(container.Id, containerName(container))}>
-                        {containerName(container)}
-                      </button>
-                    </div>
-                  </td>
-                  <td className="px-3 py-2 text-slate-400">{container.Image}</td>
-                  <td className="px-3 py-2"><StatusPill status={container.State} /></td>
-                  <td className="px-3 py-2 text-xs text-slate-400">{container.Status}</td>
-                  <td className="px-3 py-2">
-                    <div className="flex flex-wrap gap-1">
-                      {containerPorts(container).length === 0 && <span className="text-xs text-slate-400">—</span>}
-                      {containerPorts(container).map((port) => (
-                        <span key={port} className="badge border border-ink-700 bg-ink-800/60 font-mono text-[10px] normal-case text-slate-300">{port}</span>
+                    <button
+                      type="button"
+                      className="shrink-0 text-slate-400 hover:text-accent"
+                      aria-label={expanded === container.Id ? 'Hide container details' : 'Show container details'}
+                      onClick={() => setExpanded(expanded === container.Id ? null : container.Id)}
+                    >
+                      <Icon name={expanded === container.Id ? 'chevronDown' : 'chevronRight'} className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      className="min-w-0 truncate text-left text-sm font-semibold hover:text-accent"
+                      onClick={() => inspect(container.Id, containerName(container))}
+                    >
+                      {containerName(container)}
+                    </button>
+                    <StatusPill status={container.State} />
+                  </div>
+                  {actions(container, false)}
+                </div>
+
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-7 text-xs text-slate-400">
+                  <span className="truncate font-mono text-slate-300">{container.Image}</span>
+                  <span>·</span>
+                  <span>{container.Status}</span>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-1">
+                    <Icon name="clock" className="h-3 w-3" />
+                    {container.Created ? formatRelative(container.Created) : '—'}
+                  </span>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-1 tabular-nums">
+                    <Icon name="hardDrive" className="h-3 w-3" />
+                    {container.SizeRw != null ? formatBytes(container.SizeRw) : '—'}
+                  </span>
+                  {ports.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {ports.map((port) => (
+                        <span key={port} className="badge border border-ink-700 bg-ink-800/60 font-mono text-[10px] normal-case text-slate-300">
+                          {port}
+                        </span>
                       ))}
                     </div>
-                  </td>
-                  <td className="px-3 py-2 text-xs text-slate-400">{container.Created ? formatRelative(container.Created) : '—'}</td>
-                  <td className="px-3 py-2 text-right text-xs tabular-nums text-slate-400">{container.SizeRw != null ? formatBytes(container.SizeRw) : '—'}</td>
-                  <td className="px-3 py-2">{actions(container, false)}</td>
-                </tr>
+                  )}
+                </div>
+
                 {expanded === container.Id && (
-                  <tr className="bg-ink-900/40">
-                    <td colSpan={9} className="px-3 py-3">
-                      <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={containerPorts(container)} created={container.Created} sizeRwBytes={container.SizeRw} />
-                    </td>
-                  </tr>
+                  <div className="mt-3 border-t border-ink-800/80 pt-3">
+                    <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={ports} created={container.Created} sizeRwBytes={container.SizeRw} />
+                  </div>
                 )}
-              </Fragment>
-            ))}
-            {filtered.length === 0 && (
-              <tr><td colSpan={9} className="px-3 py-8 text-center text-slate-400">No containers match.</td></tr>
-            )}
-          </tbody>
-        </table>
+              </div>
+            );
+          })}
+          {filtered.length === 0 && (
+            <div className="px-3 py-8 text-center text-sm text-slate-400">No containers match.</div>
+          )}
+        </div>
       </div>
 
       <div className="space-y-3 md:hidden">
@@ -4798,6 +4860,7 @@ function ContainerStatsPanel({
 function ContainerInspector({
   id,
   name,
+  initialTab,
   hostId,
   onClose,
   notify,
@@ -4806,13 +4869,14 @@ function ContainerInspector({
 }: {
   id: string;
   name?: string;
+  initialTab?: 'overview' | 'stats' | 'logs' | 'files';
   hostId?: number;
   onClose: () => void;
   notify: Notify;
   openTerminal: OpenTerminal;
   onOpenStack?: (stackName: string) => void;
 }) {
-  const [tab, setTab] = useState<'overview' | 'stats' | 'logs' | 'files'>('overview');
+  const [tab, setTab] = useState<'overview' | 'stats' | 'logs' | 'files'>(initialTab ?? 'overview');
   const [inspectData, setInspectData] = useState<Record<string, unknown> | null>(null);
   const [revealedEnv, setRevealedEnv] = useState<Set<string>>(new Set());
   const [shell, setShell] = useState('/bin/sh');
@@ -4824,6 +4888,7 @@ function ContainerInspector({
   const [logTail, setLogTail] = useState(300);
   const [filter, setFilter] = useState('');
   const logBoxRef = useRef<HTMLPreElement | null>(null);
+  const programmaticScrollRef = useRef(false);
   const [path, setPath] = useState('/');
   const [entries, setEntries] = useState<TarEntryInfo[]>([]);
   const [filesLoaded, setFilesLoaded] = useState(false);
@@ -4846,6 +4911,15 @@ function ContainerInspector({
   const [logTimestamps, setLogTimestamps] = usePersistentState<boolean>('ehdm.logs.timestamps', true);
 
   logsPausedRef.current = logsPaused;
+
+  useEffect(() => {
+    setTab(initialTab ?? 'overview');
+    setAutoScroll(true);
+  }, [id, initialTab]);
+
+  useEffect(() => {
+    if (tab === 'logs') setAutoScroll(true);
+  }, [tab]);
 
   useEffect(() => {
     setInspectData(null);
@@ -4887,7 +4961,11 @@ function ContainerInspector({
 
   useEffect(() => {
     if (tab === 'logs' && autoScroll && !logsPaused && logBoxRef.current) {
+      programmaticScrollRef.current = true;
       logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
     }
   }, [logs, tab, autoScroll, logsPaused]);
 
@@ -5222,7 +5300,9 @@ function ContainerInspector({
               <pre
                 ref={logBoxRef}
                 onScroll={(e) => {
+                  if (programmaticScrollRef.current) return;
                   const el = e.currentTarget;
+                  if (el.scrollHeight <= el.clientHeight) return;
                   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
                   if (!nearBottom && autoScroll) setAutoScroll(false);
                 }}
@@ -5905,6 +5985,31 @@ function imageTag(image: DockerImageSummary): string | null {
   return tag ?? null;
 }
 
+function imageHintName(image: DockerImageSummary, containers: DockerContainerSummary[]): string | null {
+  const digest = (image.RepoDigests ?? []).find((value) => value && !value.startsWith('<none>'));
+  if (digest) {
+    const repo = digest.split('@')[0]?.trim();
+    if (repo) return repo;
+  }
+  const labels = image.Labels ?? {};
+  const service = labels['com.docker.compose.service'];
+  const project = labels['com.docker.compose.project'];
+  const title =
+    labels['org.opencontainers.image.title'] ||
+    labels['org.label-schema.name'] ||
+    (service ? (project ? `${project}/${service}` : service) : '') ||
+    labels['org.opencontainers.image.source']?.replace(/^https?:\/\/(?:github\.com\/)?/i, '') ||
+    labels['name'] ||
+    '';
+  if (title.trim()) return title.trim();
+  const used = containers.find((c) => c.ImageID === image.Id);
+  if (used) {
+    if (used.Image && !used.Image.startsWith('sha256:')) return used.Image;
+    return containerName(used);
+  }
+  return null;
+}
+
 function imageShortId(image: DockerImageSummary): string {
   return image.Id.replace(/^sha256:/, '').slice(0, 12);
 }
@@ -5995,7 +6100,8 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
 
   const filtered = images.filter((image) => {
     const labels = image.Labels ? Object.keys(image.Labels).join(' ') : '';
-    return `${imageTag(image) ?? ''} ${imageShortId(image)} ${image.RepoTags?.join(' ') ?? ''} ${labels}`
+    const hint = imageHintName(image, containers) ?? '';
+    return `${imageTag(image) ?? ''} ${hint} ${imageShortId(image)} ${image.RepoTags?.join(' ') ?? ''} ${labels}`
       .toLowerCase()
       .includes(query.toLowerCase());
   });
@@ -6167,6 +6273,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
           <tbody>
             {filtered.map((image) => {
               const tag = imageTag(image);
+              const hint = tag ? null : imageHintName(image, containers);
               const labels = image.Labels ? Object.entries(image.Labels) : [];
               return (
                 <tr key={image.Id} className="table-row">
@@ -6176,7 +6283,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
                       className="h-4 w-4 rounded border-ink-600 bg-ink-900 accent-sky-500"
                       checked={selected.has(image.Id)}
                       onChange={() => toggleOne(image.Id)}
-                      aria-label={`Select ${tag ?? imageShortId(image)}`}
+                      aria-label={`Select ${tag ?? hint ?? imageShortId(image)}`}
                     />
                   </td>
                   <td className="px-3 py-2">
@@ -6186,9 +6293,11 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
                         {tag ? (
                           <div className="truncate font-mono text-xs text-slate-200">{tag}</div>
                         ) : (
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="badge border border-amber-800/60 bg-amber-950/60 text-amber-300">untagged</span>
-                            <span className="font-mono text-[11px] text-slate-400">no repository</span>
+                            <span className={classNames('truncate font-mono text-[11px]', hint ? 'text-slate-300' : 'text-slate-400')}>
+                              {hint ?? 'no repository'}
+                            </span>
                           </div>
                         )}
                         {labels.length > 0 && (
@@ -6229,6 +6338,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
       <div className="space-y-3 md:hidden">
         {filtered.map((image) => {
           const tag = imageTag(image);
+          const hint = tag ? null : imageHintName(image, containers);
           const labels = image.Labels ? Object.entries(image.Labels) : [];
           return (
             <div key={image.Id} className="card space-y-2 p-3">
@@ -6238,13 +6348,20 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
                   className="mt-0.5 h-4 w-4 shrink-0 rounded border-ink-600 bg-ink-900 accent-sky-500"
                   checked={selected.has(image.Id)}
                   onChange={() => toggleOne(image.Id)}
-                  aria-label={`Select ${tag ?? imageShortId(image)}`}
+                  aria-label={`Select ${tag ?? hint ?? imageShortId(image)}`}
                 />
                 <Icon name="disc" className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
                 <div className="min-w-0 flex-1">
                   {tag
                     ? <div className="truncate font-mono text-xs text-slate-200">{tag}</div>
-                    : <div className="flex items-center gap-1.5"><span className="badge border border-amber-800/60 bg-amber-950/60 text-amber-300">untagged</span><span className="font-mono text-[11px] text-slate-400">{imageShortId(image)}</span></div>}
+                    : (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="badge border border-amber-800/60 bg-amber-950/60 text-amber-300">untagged</span>
+                        <span className={classNames('truncate font-mono text-[11px]', hint ? 'text-slate-300' : 'text-slate-400')}>
+                          {hint ?? imageShortId(image)}
+                        </span>
+                      </div>
+                    )}
                   <div className="text-[11px] text-slate-400">
                     {formatBytes(image.Size)} · {image.Created ? formatRelative(image.Created) : 'unknown'} · {usedBy(image) === 0 ? 'unused' : `${usedBy(image)} container${usedBy(image) === 1 ? '' : 's'}`}
                   </div>

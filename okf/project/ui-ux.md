@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:35:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:55:27Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -27,7 +27,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
 | `src/App.tsx` | App shell (sidebar, top bar, bottom nav, command palette) plus every view and the terminal drawer |
 | `src/yaml.ts` | Compose schema tree, completion engine, smart Enter/Tab indentation and the local enum lint behind `YamlEditor` |
 | `src/utils.ts` | Pure client helpers: incremental SSE parser (`parseSseLines`) for `POST /api/images/pull`, pull-progress formatter (`formatPullEvent`), ANSI SGR log tokenizer (`parseAnsiSegments`), sensitive env key matcher (`isSensitiveEnvKey`), text download helper (`downloadTextFile`), and chart hover/summary helpers (`chartHoverIndex`, `summarizeSeries`, `formatChartTimestamp`) |
-| `src/ui.tsx` | Shared atoms: `InfoTip`, `StatusPill`, `RoleBadge`, `PageHeader`, `Section`, `StatTile`, `EmptyState`, `InteractiveChart`, `Sparkline`, `TrafficChart`, `MiniMetric`, `Tabs`, `Toggle`, `Field`, `ConfirmButton`, `Modal`, `Callout`, `Skeleton`, `Expand`, `MetricRow`, `RefreshControl`, `counterRate`, `usePersistentState`, `classNames`, `formatBytes`, `formatNumber`, `formatPercent`, `formatRate`, `formatDuration`, `intervalLabel`, `roleBlurb`, and the `Notify`/`OpenTerminal`/`ChartSeries` prop types |
+| `src/ui.tsx` | Shared atoms: `InfoTip`, `StatusPill`, `RoleBadge`, `PageHeader`, `Section`, `StatTile`, `EmptyState`, `InteractiveChart`, `Sparkline`, `TrafficChart`, `MiniMetric`, `Tabs`, `Toggle`, `Field`, `ConfirmButton`, `Modal`, `Callout`, `Skeleton`, `Expand`, `MetricRow`, `NetworkPair`, `RefreshControl`, `counterRate`, `usePersistentState`, `classNames`, `formatBytes`, `formatNumber`, `formatPercent`, `formatRate`, `formatDuration`, `intervalLabel`, `roleBlurb`, and the `Notify`/`OpenTerminal`/`ChartSeries` prop types |
 | `src/icons.tsx` | Dependency-free 24x24 line-icon set (`Icon` + `IconName`), replacing the original emoji |
 | `src/index.css` | Tailwind layers plus focus rings, background gradient, thin mobile scrollbars, and min touch heights |
 | `src/api.ts`, `src/types.ts` | Typed REST client; `ViewKey` includes the new `users` and `settings` views |
@@ -132,7 +132,9 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   managing names-only stack/global Vault secrets with `+ .env` / copy-ref / step-up-guarded delete),
   adds **Logs** (opening `ContainerInspector` directly on the `logs` tab with auto-scroll enabled by default),
   Exec, Start/Stop, and Restart quick buttons right-aligned on each service container header line in
-  `StackStatsPanel` (so they stay visible without expanding), and adds Copy / Save-as-stack actions to
+  `StackStatsPanel` (so they stay visible without expanding), uses `NetworkPair` (`whitespace-nowrap` on
+  each `↓`/`↑` reading) across `StackStatsPanel`, Dashboard traffic/table cells, `NetworkSection`, and
+  container stats/interfaces so arrows, values, and units stay together when narrow tiles wrap, and adds Copy / Save-as-stack actions to
   the 3-way converter.
 * **Kubernetes depth.** `KubernetesView` adds `RefreshControl`, workload search, **Workloads**
   (Pods with ready/restart counts and a **Logs** modal using `GET /api/clusters/{id}/pods/{ns}/{name}/logs`,

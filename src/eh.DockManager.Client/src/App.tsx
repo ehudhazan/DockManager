@@ -27,6 +27,7 @@ import {
   classNames,
   Expand,
   MetricRow,
+  NetworkPair,
   RefreshControl,
   TrafficChart,
   counterRate,
@@ -2753,7 +2754,7 @@ function DashboardView({
           label="Traffic"
           value={overall ? formatBytes(overall.networkRxBytes + overall.networkTxBytes) : '—'}
           icon="network"
-          hint={overall ? `↓ ${formatBytes(overall.networkRxBytes)} · ↑ ${formatBytes(overall.networkTxBytes)}` : 'loading…'}
+          hint={overall ? <NetworkPair rx={formatBytes(overall.networkRxBytes)} tx={formatBytes(overall.networkTxBytes)} /> : 'loading…'}
           info="Cumulative network received and sent by the running containers since they started."
         />
         <StatTile
@@ -2883,7 +2884,7 @@ function DashboardView({
                     <td className="px-3 py-2 text-right tabular-nums">{formatPercent(container.cpuPercent)}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{formatBytes(container.memoryMb * 1024 * 1024)}</td>
                     <td className="px-3 py-2 text-right tabular-nums text-xs text-slate-400">
-                      ↓ {formatBytes(container.networkRxBytes)} ↑ {formatBytes(container.networkTxBytes)}
+                      <NetworkPair rx={formatBytes(container.networkRxBytes)} tx={formatBytes(container.networkTxBytes)} separator=" " />
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex flex-wrap gap-1">
@@ -3145,7 +3146,7 @@ function NetworkSection({ network, onConfigure }: { network?: NetworkSummary; on
         <div className="mb-1 flex items-center justify-between text-xs text-slate-400">
           <span>Throughput (per second)</span>
           <span>
-            ↓ {last ? formatRate(last.rxBytesPerSec) : '—'} · ↑ {last ? formatRate(last.txBytesPerSec) : '—'}
+            <NetworkPair rx={last ? formatRate(last.rxBytesPerSec) : '—'} tx={last ? formatRate(last.txBytesPerSec) : '—'} />
           </span>
         </div>
         <TrafficChart inData={inRates} outData={outRates} timestamps={netTimestamps} />
@@ -3217,13 +3218,13 @@ function NetworkSection({ network, onConfigure }: { network?: NetworkSummary; on
               <div className="flex items-center justify-between text-xs">
                 <span className="font-mono text-slate-300">{iface.name}</span>
                 <span className="tabular-nums text-slate-400">
-                  ↓ {formatBytes(iface.rxBytes)} · ↑ {formatBytes(iface.txBytes)}
+                  <NetworkPair rx={formatBytes(iface.rxBytes)} tx={formatBytes(iface.txBytes)} />
                 </span>
               </div>
-              <div className="flex gap-3 text-[10px] text-slate-400">
-                <span>pkts ↓{formatNumber(iface.rxPackets)} ↑{formatNumber(iface.txPackets)}</span>
-                <span>err ↓{formatNumber(iface.rxErrors)} ↑{formatNumber(iface.txErrors)}</span>
-                <span>drop ↓{formatNumber(iface.rxDropped)} ↑{formatNumber(iface.txDropped)}</span>
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-slate-400">
+                <span className="whitespace-nowrap">pkts ↓{formatNumber(iface.rxPackets)} ↑{formatNumber(iface.txPackets)}</span>
+                <span className="whitespace-nowrap">err ↓{formatNumber(iface.rxErrors)} ↑{formatNumber(iface.txErrors)}</span>
+                <span className="whitespace-nowrap">drop ↓{formatNumber(iface.rxDropped)} ↑{formatNumber(iface.txDropped)}</span>
               </div>
             </div>
           ))}
@@ -3234,8 +3235,8 @@ function NetworkSection({ network, onConfigure }: { network?: NetworkSummary; on
             {[...network.history].reverse().slice(0, 30).map((point, index) => (
               <div key={`${point.timestamp}-${index}`} className="flex justify-between border-b border-ink-800/40 py-0.5">
                 <span>{new Date(point.timestamp).toLocaleTimeString()}</span>
-                <span className="text-sky-300">↓ {formatRate(point.rxBytesPerSec)}</span>
-                <span className="text-emerald-300">↑ {formatRate(point.txBytesPerSec)}</span>
+                <span className="whitespace-nowrap text-sky-300">↓ {formatRate(point.rxBytesPerSec)}</span>
+                <span className="whitespace-nowrap text-emerald-300">↑ {formatRate(point.txBytesPerSec)}</span>
               </div>
             ))}
           </div>
@@ -4007,7 +4008,9 @@ function StackStatsPanel({
         </div>
         <div className="rounded-lg border border-ink-800 bg-ink-900/60 p-2">
           <div className="text-[10px] uppercase tracking-wide text-slate-400">Network in / out</div>
-          <div className="text-sm font-semibold tabular-nums">↓ {formatBytes(t.networkRxBytes)} · ↑ {formatBytes(t.networkTxBytes)}</div>
+          <div className="text-sm font-semibold tabular-nums">
+            <NetworkPair rx={formatBytes(t.networkRxBytes)} tx={formatBytes(t.networkTxBytes)} />
+          </div>
         </div>
         <div className="rounded-lg border border-ink-800 bg-ink-900/60 p-2">
           <div className="text-[10px] uppercase tracking-wide text-slate-400">Restarts · issues</div>
@@ -4890,7 +4893,7 @@ function ContainerCounterCards({
               <div key={iface.name} className="border-b border-ink-800/50 py-1 text-xs last:border-b-0">
                 <div className="flex items-center justify-between">
                   <span className="font-mono text-slate-300">{iface.name}</span>
-                  <span className="tabular-nums text-slate-400">↓ {formatBytes(iface.rxBytes)} · ↑ {formatBytes(iface.txBytes)}</span>
+                  <span className="tabular-nums text-slate-400"><NetworkPair rx={formatBytes(iface.rxBytes)} tx={formatBytes(iface.txBytes)} /></span>
                 </div>
               </div>
             ))}
@@ -5026,7 +5029,7 @@ function ContainerStatsPanel({
       <div className="card p-3">
         <div className="mb-1 flex items-center justify-between text-xs text-slate-400">
           <span>Network throughput</span>
-          <span>↓ {formatRate(last(netIn))} · ↑ {formatRate(last(netOut))}</span>
+          <span><NetworkPair rx={formatRate(last(netIn))} tx={formatRate(last(netOut))} /></span>
         </div>
         <TrafficChart inData={netIn} outData={netOut} timestamps={timestamps} />
         {netHistory && netHistory.history.length > 0 && (

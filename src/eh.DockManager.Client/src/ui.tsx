@@ -1291,3 +1291,14 @@ export function YamlEditor({
     </div>
   );
 }
+
+/** Renders a ↓/↑ network pair where each arrow, value, and unit stay together on wrap. */
+export function NetworkPair({ rx, tx, separator = ' · ' }: { rx: string; tx: string; separator?: string }) {
+  return (
+    <>
+      <span className="whitespace-nowrap">↓ {rx}</span>
+      {separator}
+      <span className="whitespace-nowrap">↑ {tx}</span>
+    </>
+  );
+}

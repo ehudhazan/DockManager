@@ -70,6 +70,10 @@ public sealed class SqliteWalStore
         await ddl.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
         await EnsureColumnAsync(conn, "StacksMeta", "AutoUpdateSchedule", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "TargetScheme", "TEXT NOT NULL DEFAULT 'http'", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "IgnoreSslErrors", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "ExpectedHost", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "DisableOpen", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
     }
 
     private static async Task EnsureColumnAsync(SqliteConnection conn, string table, string column, string type, CancellationToken ct)
@@ -212,10 +216,14 @@ public sealed class SqliteWalStore
             Auth           INTEGER NOT NULL DEFAULT 1,
             Autoscale      INTEGER NOT NULL DEFAULT 0,
             Hidden         INTEGER NOT NULL DEFAULT 0,
+            DisableOpen    INTEGER NOT NULL DEFAULT 0,
             Manual         INTEGER NOT NULL DEFAULT 0,
             AutoDiscovered INTEGER NOT NULL DEFAULT 0,
-            TargetPort     INTEGER,
-            ContainerId    TEXT,
+            TargetPort      INTEGER,
+            TargetScheme    TEXT NOT NULL DEFAULT 'http',
+            IgnoreSslErrors INTEGER NOT NULL DEFAULT 0,
+            ExpectedHost    TEXT,
+            ContainerId     TEXT,
             ContainerName  TEXT,
             StackName      TEXT,
             HostId         INTEGER,
@@ -830,9 +838,13 @@ public sealed class SqliteWalStore
         Auth = (PortalAuthMode)I32(r, "Auth"),
         Autoscale = (AutoscaleMode)I32(r, "Autoscale"),
         Hidden = B(r, "Hidden"),
+        DisableOpen = B(r, "DisableOpen"),
         Manual = B(r, "Manual"),
         AutoDiscovered = B(r, "AutoDiscovered"),
         TargetPort = (int?)I64Null(r, "TargetPort"),
+        TargetScheme = string.Equals(S(r, "TargetScheme"), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http",
+        IgnoreSslErrors = B(r, "IgnoreSslErrors"),
+        ExpectedHost = S(r, "ExpectedHost"),
         ContainerId = S(r, "ContainerId"),
         ContainerName = S(r, "ContainerName"),
         StackName = S(r, "StackName"),
@@ -866,16 +878,19 @@ public sealed class SqliteWalStore
             }
         }
         await ExecAsync(
-            "INSERT INTO PortalApps(Subdomain, Name, Icon, Category, Auth, Autoscale, Hidden, Manual, " +
-            "AutoDiscovered, TargetPort, ContainerId, ContainerName, StackName, HostId, ExternalUrl, SortOrder, " +
+            "INSERT INTO PortalApps(Subdomain, Name, Icon, Category, Auth, Autoscale, Hidden, DisableOpen, Manual, " +
+            "AutoDiscovered, TargetPort, TargetScheme, IgnoreSslErrors, ExpectedHost, ContainerId, ContainerName, StackName, HostId, ExternalUrl, SortOrder, " +
             "Notes, CreatedAt, UpdatedAt) " +
-            "VALUES($sd,$nm,$ic,$cat,$au,$as,$hi,$ma,$ad,$tp,$ci,$cn,$sn,$ho,$eu,$so,$no,$cr,$up) " +
+            "VALUES($sd,$nm,$ic,$cat,$au,$as,$hi,$do,$ma,$ad,$tp,$ts,$is,$eh,$ci,$cn,$sn,$ho,$eu,$so,$no,$cr,$up) " +
             "ON CONFLICT(Subdomain) DO UPDATE SET Name=$nm, Icon=$ic, Category=$cat, Auth=$au, Autoscale=$as, " +
-            "Hidden=$hi, Manual=$ma, AutoDiscovered=$ad, TargetPort=$tp, ContainerId=$ci, ContainerName=$cn, " +
+            "Hidden=$hi, DisableOpen=$do, Manual=$ma, AutoDiscovered=$ad, TargetPort=$tp, TargetScheme=$ts, IgnoreSslErrors=$is, ExpectedHost=$eh, ContainerId=$ci, ContainerName=$cn, " +
             "StackName=$sn, HostId=$ho, ExternalUrl=$eu, SortOrder=$so, Notes=$no, UpdatedAt=$up", ct,
             ("$sd", a.Subdomain), ("$nm", a.Name), ("$ic", a.Icon), ("$cat", a.Category), ("$au", (int)a.Auth),
-            ("$as", (int)a.Autoscale), ("$hi", a.Hidden ? 1 : 0), ("$ma", a.Manual ? 1 : 0),
+            ("$as", (int)a.Autoscale), ("$hi", a.Hidden ? 1 : 0), ("$do", a.DisableOpen ? 1 : 0), ("$ma", a.Manual ? 1 : 0),
             ("$ad", a.AutoDiscovered ? 1 : 0), ("$tp", a.TargetPort.HasValue ? a.TargetPort.Value : null),
+            ("$ts", string.Equals(a.TargetScheme, "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http"),
+            ("$is", a.IgnoreSslErrors ? 1 : 0),
+            ("$eh", string.IsNullOrWhiteSpace(a.ExpectedHost) ? null : a.ExpectedHost.Trim()),
             ("$ci", a.ContainerId), ("$cn", a.ContainerName), ("$sn", a.StackName), ("$ho", a.HostId),
             ("$eu", a.ExternalUrl), ("$so", a.SortOrder), ("$no", a.Notes), ("$cr", Iso(a.CreatedAt)),
             ("$up", Iso(a.UpdatedAt.Value))).ConfigureAwait(false);

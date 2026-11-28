@@ -1064,6 +1064,17 @@ public sealed class McpServer
                 if (Enum.TryParse<AutoscaleMode>(Arg("autoscale"), true, out var autoscale)) app.Autoscale = autoscale;
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("targetPort", out _))
                     app.TargetPort = ArgInt("targetPort");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("targetScheme", out _))
+                    app.TargetScheme = string.Equals(Arg("targetScheme").Trim(), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http";
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ignoreSslErrors", out _))
+                    app.IgnoreSslErrors = ArgBool("ignoreSslErrors");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("expectedHost", out _))
+                {
+                    var eh = Arg("expectedHost").Trim();
+                    if (eh.Length > 0 && (eh.Any(char.IsWhiteSpace) || eh.Contains('/') || eh.Contains("://", StringComparison.Ordinal)))
+                        return Error(idNode, -32602, "expectedHost must be a hostname (optionally with :port), without scheme or path.");
+                    app.ExpectedHost = eh.Length == 0 ? null : eh;
+                }
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("externalUrl", out _))
                 {
                     var extUrl = Arg("externalUrl").Trim();
@@ -1072,6 +1083,7 @@ public sealed class McpServer
                     app.ExternalUrl = extUrl.Length == 0 ? null : extUrl;
                 }
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("hidden", out _)) app.Hidden = ArgBool("hidden");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("disableOpen", out _)) app.DisableOpen = ArgBool("disableOpen");
                 app.Manual = true;
                 await _store.UpsertPortalAppAsync(app, ct).ConfigureAwait(false);
                 await _portal.RebuildAsync(ct).ConfigureAwait(false);
@@ -1574,7 +1586,7 @@ public sealed class McpServer
             ("update_user", Tool("update_user", "Update or approve a non-admin user (Admin accounts and promotion to Admin are forbidden).", new JsonObject { ["username"] = Str("Target username"), ["id"] = Num("Target user id (alternative)"), ["role"] = Str("Viewer | Pending"), ["disabled"] = Bool("Disable account"), ["approved"] = Bool("Approve account"), ["email"] = Str("Email"), ["password"] = Str("New password (>= 8 chars)") }, Req())),
             ("delete_user", Tool("delete_user", "Delete a non-admin user account (Admin accounts cannot be deleted).", new JsonObject { ["username"] = Str("Target username"), ["id"] = Num("Target user id (alternative)") }, Req())),
             ("list_portal_apps", Tool("list_portal_apps", "List portal applications.", new JsonObject(), Req())),
-            ("save_portal_app", Tool("save_portal_app", "Create or update a portal app.", new JsonObject { ["subdomain"] = Str("Subdomain"), ["name"] = Str("Display name"), ["category"] = Str("Category"), ["icon"] = Str("Icon URL"), ["auth"] = Str("Public | Sso | Admin"), ["autoscale"] = Str("None | Idle15m | Idle1h"), ["targetPort"] = Num("Container port"), ["externalUrl"] = Str("External URL"), ["hidden"] = Bool("Hide from the portal") }, Req("subdomain"))),
+            ("save_portal_app", Tool("save_portal_app", "Create or update a portal app.", new JsonObject { ["subdomain"] = Str("Subdomain"), ["name"] = Str("Display name"), ["category"] = Str("Category"), ["icon"] = Str("Icon URL"), ["auth"] = Str("Public | Sso | Admin"), ["autoscale"] = Str("None | Idle15m | Idle1h"), ["targetPort"] = Num("Container port"), ["targetScheme"] = Str("http | https"), ["ignoreSslErrors"] = Bool("Ignore upstream SSL certificate errors"), ["expectedHost"] = Str("Optional Host header sent to upstream"), ["externalUrl"] = Str("External URL"), ["hidden"] = Bool("Hide from the portal"), ["disableOpen"] = Bool("Disable the Open button on the portal card") }, Req("subdomain"))),
             ("delete_portal_app", Tool("delete_portal_app", "Delete a portal app (DockManager's own entry is protected).", new JsonObject { ["subdomain"] = Str("Subdomain") }, Req("subdomain"))),
             ("refresh_portal", Tool("refresh_portal", "Re-run portal auto-discovery.", new JsonObject(), Req())),
             ("get_settings", Tool("get_settings", "Read portal domain, LAN IP and certificate details.", new JsonObject(), Req())),

@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T12:07:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:06:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -91,13 +91,16 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   tiles plus a sortable per-container table (CPU / memory / network / ports / size) and one panel
   per Docker host, all from a single `GET /api/system/dashboard` call; see
   [Dashboard metrics & aggregation](/project/dashboard.md).
-* **Portal visibility, order, delete & bulk add.** Hidden apps show dimmed with a `hidden` badge, a
+* **Portal visibility, order, delete & bulk add.** `PortalLandingView` collapses its action buttons,
+  subtitle, search/toggles bar, and category filter chips by default behind a single compact **App
+  Portal** title line so app panels sit higher on initial load; clicking the **App Portal** title
+  expands or collapses those controls. Hidden apps show dimmed with a `hidden` badge, a
   **Show hidden** toggle reveals them, and each card has hide/unhide, move-earlier/move-later and a
   two-step **Delete** control (omitted on DockManager's own entry). Both `PortalAppEditor` and the
   **Add available** bulk-add dialog label the path slug as **Route** with a `/` prefix and show the
   live full URL `https://<portalDomain>/<route>` using the configured `landing.domain`. `PortalCard`
   renders the app title and **Open** action as `<a href target="_blank" rel="noopener noreferrer">`
-  links, and `manifest.webmanifest` scopes the installed PWA to `/_dm/` so `/<route>/` URLs sit
+  links (disabled on DockManager's own `self` entry or when `disableOpen` is enabled), and `manifest.webmanifest` scopes the installed PWA to `/_dm/` so `/<route>/` URLs sit
   outside the PWA scope and open in the default browser rather than the PWA window. The **Add available** button opens a dialog that loads one connected
   Docker host's containers or a Kubernetes cluster's public Services/Ingresses/HTTPRoutes with
   search, multi-select and per-item inline editing (name, route, category, target, access,

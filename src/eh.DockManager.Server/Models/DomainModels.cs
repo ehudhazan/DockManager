@@ -274,9 +274,13 @@ public sealed class PortalApp
     public PortalAuthMode Auth { get; set; } = PortalAuthMode.Sso;
     public AutoscaleMode Autoscale { get; set; } = AutoscaleMode.None;
     public bool Hidden { get; set; }
+    public bool DisableOpen { get; set; }
     public bool Manual { get; set; }
     public bool AutoDiscovered { get; set; }
     public int? TargetPort { get; set; }
+    public string TargetScheme { get; set; } = "http";
+    public bool IgnoreSslErrors { get; set; }
+    public string? ExpectedHost { get; set; }
     public string? ContainerId { get; set; }
     public string? ContainerName { get; set; }
     public string? StackName { get; set; }

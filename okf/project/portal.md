@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T12:14:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:06:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -53,8 +53,16 @@ portal" and is the opposite of the first implementation, which also dropped the 
   the SPA `index.html` fallback and reach `ServerlessWakeMiddleware` and `MapReverseProxy()`.
 * `PortalProxyConfigurator` serializes YARP rebuilds, resolves container upstreams via shared
   Docker network DNS, published host `PublicPort` (remote host IP or local Docker gateway), or
-  container IP, accepts self-signed HTTPS upstreams, and rewrites root-relative `Location`
-  redirects on `portal-path-*` routes to preserve `/<app>`.
+  container IP using `TargetScheme` (`http` or `https`, defaulting to `http` / port `80` or `443`
+  for `https`), honors per-app `IgnoreSslErrors` (`DangerousAcceptAnyServerCertificate`, default
+  `false`), applies an optional `ExpectedHost` `Host` header transform on both path and host
+  routes, and rewrites root-relative `Location` redirects on `portal-path-*` routes to preserve
+  `/<app>`.
+* `GET /api/portal/landing` returns `TargetScheme`, `IgnoreSslErrors`, and `ExpectedHost` only to
+  admin callers (matching `TargetPort` and `ContainerName`), returns `DisableOpen` for all visible
+  apps, and `PortalAppEditor` groups the proxy fields under **Proxy settings** (`Target protocol`,
+  `Target port`, `External URL`, `Expected host`, and `Ignore SSL validation errors`) alongside a
+  **Disable Open button** toggle.
 * The editor toggle reads "Hide from the portal" with an explanatory hint.
 * Hiding is not a pure visibility toggle at the data layer: `PUT /api/portal/apps` forces
   `Manual = true`, so using the card's hide button on an auto-discovered app converts it to a

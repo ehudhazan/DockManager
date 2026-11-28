@@ -627,7 +627,7 @@ try
             "Non-portal paths should not bypass static middleware");
     });
 
-    await TestAsync("25. DynamicProxyConfigProvider hot-updates on route rename and accepts self-signed upstream TLS", async () =>
+    await TestAsync("25. DynamicProxyConfigProvider hot-updates on route rename and honors per-app proxy settings", async () =>
     {
         var provider = new DynamicProxyConfigProvider();
         var initialToken = provider.GetConfig().ChangeToken;
@@ -639,6 +639,8 @@ try
             Name = "RenameMe",
             Subdomain = "oldapp",
             ExternalUrl = "https://10.10.1.50:9443",
+            IgnoreSslErrors = true,
+            ExpectedHost = "internal.example.lan",
             Auth = PortalAuthMode.Public,
             Manual = true
         };
@@ -646,16 +648,37 @@ try
         await cfg.RebuildAsync();
         Assert(initialToken.HasChanged, "Initial ChangeToken should fire when RebuildAsync updates YARP");
         Assert(provider.GetConfig().Clusters.Any(c => c.ClusterId == "portal-oldapp" && c.HttpClient?.DangerousAcceptAnyServerCertificate == true),
-            "Cluster should accept self-signed upstream HTTPS certificates");
+            "Cluster should accept self-signed upstream HTTPS certificates when IgnoreSslErrors is true");
+        var oldPathRoute = provider.GetConfig().Routes.FirstOrDefault(r => r.RouteId == "portal-path-oldapp");
+        Assert(oldPathRoute?.Transforms?.Any(t => t.TryGetValue("RequestHeader", out var h) && h == "Host" && t.TryGetValue("Set", out var v) && v == "internal.example.lan") == true,
+            "Path route should set Host header to ExpectedHost");
 
         var secondToken = provider.GetConfig().ChangeToken;
         app.Subdomain = "newapp";
+        app.IgnoreSslErrors = false;
         await store.UpsertPortalAppAsync(app);
         await cfg.RebuildAsync();
         Assert(secondToken.HasChanged, "ChangeToken should fire on hot update");
         var routes = provider.GetConfig().Routes;
         Assert(routes.Any(r => r.RouteId == "portal-path-newapp"), "Renamed path route should be present");
         Assert(!routes.Any(r => r.RouteId == "portal-path-oldapp"), "Old path route should be removed on rename");
+        Assert(provider.GetConfig().Clusters.Any(c => c.ClusterId == "portal-newapp" && c.HttpClient?.DangerousAcceptAnyServerCertificate != true),
+            "Cluster should validate upstream HTTPS certificates when IgnoreSslErrors is false");
+
+        var httpsContainer = new PortalApp
+        {
+            Name = "HttpsContainer",
+            Subdomain = "httpssvc",
+            ContainerName = "httpssvc",
+            TargetScheme = "https",
+            Auth = PortalAuthMode.Public,
+            Manual = true
+        };
+        await store.UpsertPortalAppAsync(httpsContainer);
+        await cfg.RebuildAsync();
+        var httpsCluster = provider.GetConfig().Clusters.FirstOrDefault(c => c.ClusterId == "portal-httpssvc");
+        Assert(httpsCluster?.Destinations?["primary"].Address == "https://httpssvc:443",
+            "HTTPS container target without explicit port should default to https://...:443");
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

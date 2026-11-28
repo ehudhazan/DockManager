@@ -116,13 +116,14 @@ public sealed class PortalProxyConfigurator
                 }
 
                 var clusterId = "portal-" + app.Subdomain;
+                var expectedHost = string.IsNullOrWhiteSpace(app.ExpectedHost) ? null : app.ExpectedHost.Trim();
                 clusters.Add(new ClusterConfig
                 {
                     ClusterId = clusterId,
                     LoadBalancingPolicy = "RoundRobin",
                     HttpClient = new HttpClientConfig
                     {
-                        DangerousAcceptAnyServerCertificate = true
+                        DangerousAcceptAnyServerCertificate = app.IgnoreSslErrors
                     },
                     Destinations = new Dictionary<string, DestinationConfig>
                     {
@@ -138,6 +139,23 @@ public sealed class PortalProxyConfigurator
 
                 if (!PortalSelf.IsSelf(app))
                 {
+                    var pathTransforms = new List<Dictionary<string, string>>
+                    {
+                        new() { ["PathRemovePrefix"] = "/" + app.Subdomain },
+                        new()
+                        {
+                            ["RequestHeader"] = "X-Forwarded-Prefix",
+                            ["Set"] = "/" + app.Subdomain
+                        }
+                    };
+                    if (expectedHost is not null)
+                    {
+                        pathTransforms.Add(new()
+                        {
+                            ["RequestHeader"] = "Host",
+                            ["Set"] = expectedHost
+                        });
+                    }
                     routes.Add(new RouteConfig
                     {
                         RouteId = "portal-path-" + app.Subdomain,
@@ -147,15 +165,7 @@ public sealed class PortalProxyConfigurator
                         {
                             Path = $"/{app.Subdomain}/{{**catch-all}}"
                         },
-                        Transforms = new[]
-                        {
-                            new Dictionary<string, string> { ["PathRemovePrefix"] = "/" + app.Subdomain },
-                            new Dictionary<string, string>
-                            {
-                                ["RequestHeader"] = "X-Forwarded-Prefix",
-                                ["Set"] = "/" + app.Subdomain
-                            }
-                        },
+                        Transforms = pathTransforms,
                         AuthorizationPolicy = app.Auth switch
                         {
                             PortalAuthMode.Admin => "eh-admin",
@@ -170,6 +180,9 @@ public sealed class PortalProxyConfigurator
                     });
                 }
 
+                var hostTransforms = expectedHost is not null
+                    ? new[] { new Dictionary<string, string> { ["RequestHeader"] = "Host", ["Set"] = expectedHost } }
+                    : null;
                 routes.Add(new RouteConfig
                 {
                     RouteId = "portal-route-" + app.Subdomain,
@@ -180,6 +193,7 @@ public sealed class PortalProxyConfigurator
                         Hosts = PortalHostHelper.MatchHosts(app.Subdomain, _portalDomain),
                         Path = "/{**catch-all}"
                     },
+                    Transforms = hostTransforms,
                     AuthorizationPolicy = app.Auth switch
                     {
                         PortalAuthMode.Admin => "eh-admin",
@@ -307,10 +321,14 @@ public sealed class PortalProxyConfigurator
         return result;
     }
 
+    private static string NormalizeScheme(string? scheme)
+        => string.Equals(scheme?.Trim(), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http";
+
     private static string? ResolveAddress(PortalApp app, Dictionary<long, HostSnapshot> snapshots)
     {
         if (!string.IsNullOrWhiteSpace(app.ExternalUrl)) return app.ExternalUrl.TrimEnd('/');
-        var port = app.TargetPort ?? 80;
+        var scheme = NormalizeScheme(app.TargetScheme);
+        var port = app.TargetPort ?? (scheme == "https" ? 443 : 80);
         if (string.IsNullOrWhiteSpace(app.ContainerName) && string.IsNullOrWhiteSpace(app.ContainerId))
             return null;
 
@@ -328,7 +346,7 @@ public sealed class PortalProxyConfigurator
             {
                 // 1. If DockManager shares a Docker network with the container, container DNS works directly.
                 if (snap.SelfNetworks.Count > 0 && c.Networks.Any(n => snap.SelfNetworks.Contains(n)))
-                    return $"http://{c.Name}:{port}";
+                    return $"{scheme}://{c.Name}:{port}";
 
                 // 2. If the container publishes a host port, route via the remote host IP or local Docker gateway.
                 var mapped = c.Ports.FirstOrDefault(p => p.PrivatePort == port);
@@ -341,27 +359,27 @@ public sealed class PortalProxyConfigurator
                         && Uri.TryCreate(snap.Host.Endpoint, UriKind.Absolute, out var ep)
                         && !string.IsNullOrWhiteSpace(ep.Host))
                     {
-                        return $"http://{ep.Host}:{mapped.PublicPort}";
+                        return $"{scheme}://{ep.Host}:{mapped.PublicPort}";
                     }
                     var isLoopbackOnly = string.Equals(mapped.HostIp, "127.0.0.1", StringComparison.Ordinal)
                                          || string.Equals(mapped.HostIp, "::1", StringComparison.Ordinal);
                     if (!isLoopbackOnly)
                     {
                         var gateway = !string.IsNullOrWhiteSpace(snap.SelfGateway) ? snap.SelfGateway : "127.0.0.1";
-                        return $"http://{gateway}:{mapped.PublicPort}";
+                        return $"{scheme}://{gateway}:{mapped.PublicPort}";
                     }
                     if (string.IsNullOrWhiteSpace(snap.SelfGateway))
-                        return $"http://127.0.0.1:{mapped.PublicPort}";
+                        return $"{scheme}://127.0.0.1:{mapped.PublicPort}";
                 }
 
                 // 3. Direct container IP fallback for internal-only containers.
                 if (!string.IsNullOrWhiteSpace(c.FirstIp))
-                    return $"http://{c.FirstIp}:{port}";
+                    return $"{scheme}://{c.FirstIp}:{port}";
             }
         }
 
         return !string.IsNullOrWhiteSpace(app.ContainerName)
-            ? $"http://{app.ContainerName.TrimStart('/')}:{port}"
+            ? $"{scheme}://{app.ContainerName.TrimStart('/')}:{port}"
             : null;
     }
 }
@@ -520,7 +538,8 @@ public sealed class ServerlessWakeMiddleware
     private static async Task WaitForTcpAsync(DockerSocketClient client, PortalApp app, CancellationToken ct)
     {
         string? host = null;
-        int port = app.TargetPort ?? 80;
+        var scheme = string.Equals(app.TargetScheme?.Trim(), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http";
+        int port = app.TargetPort ?? (scheme == "https" ? 443 : 80);
 
         using var inspect = await client.InspectContainerAsync(app.ContainerName!, ct).ConfigureAwait(false);
         if (inspect.RootElement.ValueKind == JsonValueKind.Object
@@ -660,6 +679,12 @@ public sealed class PortalDiscoveryService : BackgroundService
                     app.Icon = labels.GetValueOrDefault("eh.portal.icon", app.Icon);
                     app.Category = labels.GetValueOrDefault("eh.portal.category", app.Category ?? "Apps");
                     app.TargetPort = port;
+                    if (labels.TryGetValue("eh.portal.scheme", out var schemeLabel))
+                        app.TargetScheme = string.Equals(schemeLabel.Trim(), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http";
+                    if (labels.TryGetValue("eh.portal.ignore_ssl", out var ignoreSslLabel))
+                        app.IgnoreSslErrors = ignoreSslLabel.Trim() is "1" or "true" or "yes";
+                    if (labels.TryGetValue("eh.portal.expected_host", out var expectedHostLabel) && !string.IsNullOrWhiteSpace(expectedHostLabel))
+                        app.ExpectedHost = expectedHostLabel.Trim();
                     app.ContainerId = containerId;
                     app.ContainerName = name;
                     app.HostId = host.Id;

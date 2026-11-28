@@ -1414,10 +1414,14 @@ function emptyPortalApp(): PortalApp {
     auth: 'Sso',
     autoscale: 'None',
     targetPort: null,
+    targetScheme: 'http',
+    ignoreSslErrors: false,
+    expectedHost: '',
     containerName: null,
     externalUrl: '',
     sortOrder: 0,
     hidden: false,
+    disableOpen: false,
     manual: true,
     autoDiscovered: false
   };
@@ -1432,6 +1436,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   const [showHidden, setShowHidden] = useState(false);
   const [editing, setEditing] = useState<PortalApp | null>(null);
   const [addingAvailable, setAddingAvailable] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.portal', 30);
 
   const load = useCallback(() => {
@@ -1524,82 +1529,119 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   };
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title="App Portal"
-        icon="layoutGrid"
-        subtitle={landing ? `Published at https://${landing.domain} · ${landing.apps.length} application${landing.apps.length === 1 ? '' : 's'}` : 'Loading applications…'}
-        info={
-          <>
-            This is the public landing page. Each row is a container or external link that DockManager
-            reverse-proxies under <code>https://{landing?.domain ?? 'dock.lan'}/&lt;app&gt;/</code>. Edit an entry
-            to change its name, icon, category or access mode; drag rows or use the arrows to reorder within a category; press <code>/</code> to search.
-          </>
-        }
-        actions={
-          <>
-            <RefreshControl value={refresh} onChange={setRefresh} />
-            <button className="btn-ghost" onClick={async () => { await api.refreshPortal(); load(); notify('Discovery refreshed', 'success'); }}>
-              <Icon name="refreshCw" className="h-4 w-4" /> Refresh
-            </button>
-            {isAdmin && (
-              <button className="btn-ghost" onClick={() => setAddingAvailable(true)}>
-                <Icon name="layoutGrid" className="h-4 w-4" /> Add available
+    <div className="space-y-4">
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-expanded={controlsOpen}
+                onClick={() => setControlsOpen((open) => !open)}
+                className="group flex min-w-0 items-center gap-2 text-left focus:outline-none"
+                title={controlsOpen ? 'Collapse portal filters and actions' : 'Expand portal filters and actions'}
+              >
+                <span className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-ink-700 bg-ink-850/70 text-accent sm:inline-flex">
+                  <Icon name="layoutGrid" className="h-4 w-4" />
+                </span>
+                <h1 className="truncate text-lg font-semibold text-slate-100 group-hover:text-white sm:text-xl">App Portal</h1>
+                <Icon
+                  name="chevronRight"
+                  className={classNames(
+                    'h-4 w-4 shrink-0 text-slate-400 transition-transform group-hover:text-slate-200',
+                    controlsOpen && 'rotate-90'
+                  )}
+                />
               </button>
+              <InfoTip label="App Portal">
+                <>
+                  This is the public landing page. Each row is a container or external link that DockManager
+                  reverse-proxies under <code>https://{landing?.domain ?? 'dock.lan'}/&lt;app&gt;/</code>. Click the
+                  <strong> App Portal</strong> title to expand or collapse filters and actions; edit an entry
+                  to change its name, icon, category, proxy settings or access mode; drag rows or use the arrows to reorder within a category.
+                </>
+              </InfoTip>
+              {!controlsOpen && (query || activeCategory !== 'All' || showHidden) && (
+                <span className="rounded-full border border-accent-soft/40 bg-accent-muted/30 px-2 py-0.5 text-[11px] text-slate-200">
+                  Filtered
+                </span>
+              )}
+            </div>
+            {controlsOpen && (
+              <p className="mt-1 text-xs text-slate-400 sm:text-sm">
+                {landing ? `Published at https://${landing.domain} · ${landing.apps.length} application${landing.apps.length === 1 ? '' : 's'}` : 'Loading applications…'}
+              </p>
             )}
-            {isAdmin && (
-              <button className="btn-primary" onClick={() => setEditing(emptyPortalApp())}>
-                <Icon name="plus" className="h-4 w-4" /> Add app
+          </div>
+          {controlsOpen && (
+            <div className="flex flex-wrap items-center gap-2">
+              <RefreshControl value={refresh} onChange={setRefresh} />
+              <button className="btn-ghost" onClick={async () => { await api.refreshPortal(); load(); notify('Discovery refreshed', 'success'); }}>
+                <Icon name="refreshCw" className="h-4 w-4" /> Refresh
               </button>
-            )}
-          </>
-        }
-      />
-
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="relative min-w-[14rem] flex-1">
-          <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input data-search-input className="input pl-9" placeholder="Search apps…" value={query} onChange={(e) => setQuery(e.target.value)} />
+              {isAdmin && (
+                <button className="btn-ghost" onClick={() => setAddingAvailable(true)}>
+                  <Icon name="layoutGrid" className="h-4 w-4" /> Add available
+                </button>
+              )}
+              {isAdmin && (
+                <button className="btn-primary" onClick={() => setEditing(emptyPortalApp())}>
+                  <Icon name="plus" className="h-4 w-4" /> Add app
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        <label className="flex items-center gap-2 text-xs text-slate-400">
-          <input type="checkbox" checked={liveMetrics} onChange={(e) => setLiveMetrics(e.target.checked)} />
-          Live metrics
-          <InfoTip label="Live metrics">
-            Opens a streaming connection per app to chart CPU and memory. Turn it off on low-power devices
-            or when you only need the links.
-          </InfoTip>
-        </label>
-        {isAdmin && (
-          <label className="flex items-center gap-2 text-xs text-slate-400">
-            <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} />
-            Show hidden
-            <InfoTip label="Show hidden">
-              Hidden apps are removed from the portal list but stay reachable at their URL. Enable this to
-              reveal them and unhide one.
-            </InfoTip>
-          </label>
+
+        {controlsOpen && (
+          <>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="relative min-w-[14rem] flex-1">
+                <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input data-search-input className="input pl-9" placeholder="Search apps…" value={query} onChange={(e) => setQuery(e.target.value)} />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-400">
+                <input type="checkbox" checked={liveMetrics} onChange={(e) => setLiveMetrics(e.target.checked)} />
+                Live metrics
+                <InfoTip label="Live metrics">
+                  Opens a streaming connection per app to chart CPU and memory. Turn it off on low-power devices
+                  or when you only need the links.
+                </InfoTip>
+              </label>
+              {isAdmin && (
+                <label className="flex items-center gap-2 text-xs text-slate-400">
+                  <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} />
+                  Show hidden
+                  <InfoTip label="Show hidden">
+                    Hidden apps are removed from the portal list but stay reachable at their URL. Enable this to
+                    reveal them and unhide one.
+                  </InfoTip>
+                </label>
+              )}
+            </div>
+
+            {allCategoryNames.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {['All', ...allCategoryNames].map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setActiveCategory(cat)}
+                    className={classNames(
+                      'rounded-full border px-3 py-1 text-xs transition-colors',
+                      activeCategory === cat
+                        ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
+                        : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
         )}
       </div>
-
-      {allCategoryNames.length > 1 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {['All', ...allCategoryNames].map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              onClick={() => setActiveCategory(cat)}
-              className={classNames(
-                'rounded-full border px-3 py-1 text-xs transition-colors',
-                activeCategory === cat
-                  ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
-                  : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
-              )}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
-      )}
 
       {categories.map(([category, apps]) => (
         <section key={category} className="space-y-2">
@@ -1775,7 +1817,7 @@ function PortalCard({
   const stateBadge = app.containerState
     ? (app.containerState.toLowerCase() === 'exited' && app.autoscale !== 'None' ? 'sleeping' : app.containerState)
     : null;
-  const openHref = app.url && /^https?:\/\//i.test(app.url) ? app.url : undefined;
+  const openHref = !app.self && !app.disableOpen && app.url && /^https?:\/\//i.test(app.url) ? app.url : undefined;
 
   return (
     <div
@@ -1840,7 +1882,12 @@ function PortalCard({
               <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
             </a>
           ) : (
-            <button type="button" className="btn-primary px-3 py-1.5 text-xs" disabled>
+            <button
+              type="button"
+              className="btn-primary px-3 py-1.5 text-xs"
+              disabled
+              title={app.self ? 'Current app' : app.disableOpen ? 'Open is disabled for this app' : undefined}
+            >
               <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
             </button>
           )}
@@ -2029,13 +2076,58 @@ function PortalAppEditor({
             </select>
           </Field>
         </div>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Target port" hint="Container port to proxy to (default 80).">
-            <input className="input" type="number" value={draft.targetPort ?? ''} onChange={(e) => setDraft({ ...draft, targetPort: e.target.value ? Number(e.target.value) : null })} />
-          </Field>
-          <Field label="External URL" hint="Set to link to an external service instead of a container.">
-            <input className="input" value={draft.externalUrl ?? ''} onChange={(e) => setDraft({ ...draft, externalUrl: e.target.value })} placeholder="https://10.10.1.1" />
-          </Field>
+        <div className="rounded-lg border border-ink-800 bg-ink-900/40 p-3 space-y-3">
+          <div className="text-xs font-medium uppercase tracking-wider text-slate-400">Proxy settings</div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Target protocol" hint={draft.externalUrl?.trim() ? 'Ignored when External URL is set.' : 'Protocol used to reach the container.'}>
+              <select
+                className="input"
+                value={draft.targetScheme === 'https' ? 'https' : 'http'}
+                disabled={Boolean(draft.externalUrl?.trim())}
+                onChange={(e) => setDraft({ ...draft, targetScheme: e.target.value as 'http' | 'https' })}
+              >
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+              </select>
+            </Field>
+            <Field label="Target port" hint={`Container port to proxy to (default ${draft.targetScheme === 'https' ? '443' : '80'}).`}>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={65535}
+                placeholder={draft.targetScheme === 'https' ? '443' : '80'}
+                value={draft.targetPort ?? ''}
+                onChange={(e) => setDraft({ ...draft, targetPort: e.target.value ? Number(e.target.value) : null })}
+              />
+            </Field>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="External URL" hint="Set to link to an external service instead of a container.">
+              <input className="input" value={draft.externalUrl ?? ''} onChange={(e) => setDraft({ ...draft, externalUrl: e.target.value })} placeholder="https://10.10.1.1" />
+            </Field>
+            <Field label="Expected host" hint="Optional Host header sent to the upstream target.">
+              <input
+                className="input font-mono"
+                value={draft.expectedHost ?? ''}
+                onChange={(e) => setDraft({ ...draft, expectedHost: e.target.value })}
+                placeholder="app.internal"
+              />
+            </Field>
+          </div>
+          <div className="flex items-start gap-2">
+            <Toggle
+              checked={Boolean(draft.ignoreSslErrors)}
+              onChange={(value) => setDraft({ ...draft, ignoreSslErrors: value })}
+              label="Ignore SSL validation errors"
+            />
+            <div className="min-w-0">
+              <div className="text-sm">Ignore SSL validation errors</div>
+              <p className="text-[11px] text-slate-400">
+                Accept self-signed or mismatched TLS certificates when proxying to an HTTPS target.
+              </p>
+            </div>
+          </div>
         </div>
         <div className="flex items-start gap-2">
           <Toggle checked={draft.hidden} onChange={(value) => setDraft({ ...draft, hidden: value })} label="Hide from the portal" />
@@ -2044,6 +2136,15 @@ function PortalAppEditor({
             <p className="text-[11px] text-slate-400">
               The app is removed from the portal list but stays reachable at its URL. Turn on “Show hidden” on
               the Portal to reveal it and unhide it again.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-start gap-2">
+          <Toggle checked={Boolean(draft.disableOpen)} onChange={(value) => setDraft({ ...draft, disableOpen: value })} label="Disable Open button" />
+          <div className="min-w-0">
+            <div className="text-sm">Disable Open button</div>
+            <p className="text-[11px] text-slate-400">
+              Keep the app visible on the portal with live metrics, but disable its Open button and title link.
             </p>
           </div>
         </div>

@@ -2400,6 +2400,12 @@ portal.MapPut("/apps", async (HttpContext ctx) =>
         return Results.BadRequest(new { error = "External URL must use http:// or https://." });
     if (!string.IsNullOrWhiteSpace(app.Icon) && !UrlSecurity.IsSafeHttpUrl(app.Icon) && !app.Icon.Trim().StartsWith('/'))
         return Results.BadRequest(new { error = "Icon must be an http(s) URL or relative path." });
+    if (app.TargetPort is < 1 or > 65535)
+        return Results.BadRequest(new { error = "Target port must be between 1 and 65535." });
+    app.TargetScheme = string.Equals(app.TargetScheme?.Trim(), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http";
+    app.ExpectedHost = string.IsNullOrWhiteSpace(app.ExpectedHost) ? null : app.ExpectedHost.Trim();
+    if (app.ExpectedHost is not null && (app.ExpectedHost.Any(char.IsWhiteSpace) || app.ExpectedHost.Contains('/') || app.ExpectedHost.Contains("://", StringComparison.Ordinal)))
+        return Results.BadRequest(new { error = "Expected host must be a hostname (optionally with :port), without scheme or path." });
     app.Manual = true;
     await store.UpsertPortalAppAsync(app, ctx.RequestAborted);
     await portalConfigurator.RebuildAsync(ctx.RequestAborted);
@@ -2572,10 +2578,13 @@ portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
             a.Id, a.Subdomain, a.Name, a.Icon, a.Category, Auth = a.Auth.ToString(),
             Autoscale = a.Autoscale.ToString(),
             TargetPort = isAdmin ? a.TargetPort : null,
+            TargetScheme = isAdmin ? a.TargetScheme : null,
+            IgnoreSslErrors = isAdmin && a.IgnoreSslErrors,
+            ExpectedHost = isAdmin ? a.ExpectedHost : null,
             ContainerName = isAdmin ? a.ContainerName : null,
             containerState = StateFor(a),
             a.ExternalUrl,
-            a.SortOrder, a.Hidden, a.Manual, a.AutoDiscovered, self = PortalSelf.IsSelf(a), url = UrlFor(a)
+            a.SortOrder, a.Hidden, a.DisableOpen, a.Manual, a.AutoDiscovered, self = PortalSelf.IsSelf(a), url = UrlFor(a)
         })
     });
 }).AllowAnonymous();

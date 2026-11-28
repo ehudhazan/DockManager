@@ -23,11 +23,15 @@ export interface PortalApp {
   auth: 'Public' | 'Sso' | 'Admin';
   autoscale: 'None' | 'Idle15m' | 'Idle1h';
   targetPort?: number | null;
+  targetScheme?: 'http' | 'https' | null;
+  ignoreSslErrors?: boolean;
+  expectedHost?: string | null;
   containerName?: string | null;
   containerState?: string | null;
   externalUrl?: string | null;
   sortOrder: number;
   hidden: boolean;
+  disableOpen?: boolean;
   manual: boolean;
   autoDiscovered: boolean;
   /** True when this is DockManager's own catalogue entry (its own container). */

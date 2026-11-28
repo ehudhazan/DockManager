@@ -158,6 +158,35 @@ docker logs eh-dockmanager | grep "Initial admin credentials"
 
 ---
 
+### Kubernetes quick start
+
+Production-ready Kubernetes manifests are provided under [`deploy/k8s/`](deploy/k8s/):
+
+| Manifest | Kind | Purpose |
+|----------|------|---------|
+| [`01-configmap.yaml`](deploy/k8s/01-configmap.yaml) | `ConfigMap`, `Secret` | Core environment variables (`EHDM_*`) and optional admin password bootstrap |
+| [`02-pvc.yaml`](deploy/k8s/02-pvc.yaml) | `PersistentVolumeClaim` | 10Gi persistent volume for `/data` (SQLite WAL, keys, certs, stack YAML files) |
+| [`03-deployment.yaml`](deploy/k8s/03-deployment.yaml) | `Deployment` | Hardened distroless container (`uid 64198`, read-only rootfs, tmpfs `/tmp`, health probe) |
+| [`04-service.yaml`](deploy/k8s/04-service.yaml) | `Service` | ClusterIP service exposing ports 80 (HTTP), 443 (Portal/HTTPS), and 8443 (Admin API) |
+| [`05-ingress.yaml`](deploy/k8s/05-ingress.yaml) | `Ingress` | Ingress rule routing `dock.lan` to port 443 |
+
+**Deploy all at once:**
+```bash
+# Apply with single quickstart manifest:
+kubectl apply -f deploy/k8s/quickstart.yaml
+
+# Or apply via Kustomize:
+kubectl apply -k deploy/k8s/
+```
+
+Check rollout status and initial admin password:
+```bash
+kubectl rollout status deployment/dockmanager
+kubectl logs -l app.kubernetes.io/name=dockmanager | grep "Initial admin credentials"
+```
+
+---
+
 ## Configuration
 
 All values are optional except `DOCKER_GID`. They are read from `.env` (gitignored;

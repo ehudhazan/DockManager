@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-27T21:52:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T07:50:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -37,7 +37,10 @@ portal" and is the opposite of the first implementation, which also dropped the 
 
 * `GET /api/portal/landing` omits hidden apps and enforces `PortalAuthMode`: `Sso` apps are
   returned only when authenticated (and `Admin` apps only to admins), and internal `ContainerName`/
-  `TargetPort` fields are omitted for non-admin callers. An administrator can add
+  `TargetPort` fields are omitted for non-admin callers. A fault-tolerant 3-second cached lookup
+  against the local Docker socket attaches `containerState` (`"running"`, `"exited"`, `"paused"`,
+  etc.) so cards show a live status badge (displaying `sleeping` for exited `scale-0` apps) without
+  requiring N concurrent SSE streams or leaking container names to Viewers. An administrator can add
   `?includeHidden=true` to reveal hidden apps; every returned app carries its `hidden` flag.
 * `PUT /api/portal/apps`, `POST /api/portal/apps/bulk`, and MCP `save_portal_app` reject any
   `ExternalUrl` that is not an `http://` or `https://` URL (blocking `javascript:` and other
@@ -47,8 +50,9 @@ portal" and is the opposite of the first implementation, which also dropped the 
   `hidden` badge, and each card has a hide/unhide (eye) button plus the editor toggle.
 * The editor toggle reads "Hide from the portal" with an explanatory hint.
 * Hiding is not a pure visibility toggle at the data layer: `PUT /api/portal/apps` forces
-  `Manual = true`, so using the card's hide button on an auto-discovered app silently converts
-  it to a manual row (after which discovery no longer overwrites it).
+  `Manual = true`, so using the card's hide button on an auto-discovered app converts it to a
+  manual row (after which discovery no longer overwrites it). The Portal toast now explicitly notes
+  this when hiding an auto-discovered app.
 
 # Deleting an app
 
@@ -83,8 +87,11 @@ Order is data-driven by `PortalApp.SortOrder`; `GetPortalAppsAsync` returns
 * `POST /api/portal/apps/reorder` takes `{ "order": ["sub1", "sub2", …] }` and assigns
   `SortOrder = index` to each, then rebuilds the proxy routes. It never flips an auto-discovered
   app to `manual` (unlike `PUT /api/portal/apps`, which does).
-* Portal cards have **move earlier / move later** buttons (admins) that reorder within the card's
-  category and persist through that endpoint.
+* Portal cards support HTML5 drag-and-drop reordering within the same category on desktop in
+  addition to the accessible **move earlier / move later** buttons (admins), both persisting via
+  `POST /api/portal/apps/reorder`. When more than one category exists, category filter chips (`All`
+  plus each category) let users narrow the grid, `/` focuses the search input, and **More info**
+  includes a one-click **Copy URL** button.
 * The client groups tiles by `category` and lists categories **alphabetically**; the order
   inside a category is the stored `SortOrder`.
 * Because every app is created with `SortOrder = 0`, the pre-existing behaviour was alphabetical

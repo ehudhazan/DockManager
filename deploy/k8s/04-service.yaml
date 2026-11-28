@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: dockmanager
+  labels:
+    app.kubernetes.io/name: dockmanager
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dockmanager
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+    - name: portal
+      port: 443
+      targetPort: 443
+      protocol: TCP
+    - name: admin
+      port: 8443
+      targetPort: 8443
+      protocol: TCP

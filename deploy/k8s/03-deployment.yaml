@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dockmanager
+  labels:
+    app.kubernetes.io/name: dockmanager
+    app.kubernetes.io/component: control-plane
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dockmanager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dockmanager
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 64198
+        runAsGroup: 64198
+        fsGroup: 64198
+      containers:
+        - name: dockmanager
+          image: ehudhazan/dockmanager:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: dockmanager-config
+            - secretRef:
+                name: dockmanager-secret
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+            - name: portal
+              containerPort: 443
+              protocol: TCP
+            - name: admin
+              containerPort: 8443
+              protocol: TCP
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            # Optional: Uncomment if DockManager manages local Docker containers on this node:
+            # - name: docker-sock
+            #   mountPath: /var/run/docker.sock
+            #   readOnly: true
+          startupProbe:
+            exec:
+              command: ["/app/eh-dockmanager", "--health-probe"]
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            exec:
+              command: ["/app/eh-dockmanager", "--health-probe"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["/app/eh-dockmanager", "--health-probe"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dockmanager-data
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
+        # - name: docker-sock
+        #   hostPath:
+        #     path: /var/run/docker.sock
+        #     type: Socket

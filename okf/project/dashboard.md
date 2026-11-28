@@ -4,7 +4,7 @@ title: Dashboard metrics & aggregation
 description: What the Dashboard shows, where each metric comes from, and how the server keeps the per-container stats fan-out cheap for the host and the browser.
 tags: [dashboard, metrics, docker, stats, api, performance]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-13T21:05:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T07:50:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -47,6 +47,7 @@ needs:[^program-cs]
   **container port** so the column never reshuffles between refreshes.
 * The client polls on the interval chosen in the **Refresh** dropdown (Off / 1s / 5s / 10s / 30s / 1m / 5m / 10m / 30m; the default is persisted per view), and renders the charts
   with the inline-SVG `Sparkline` and `TrafficChart` components (no charting library, no canvas).
+* Container rows link straight into `ContainerInspector` (and an inline Exec button for running containers); the **Vulnerability summary** lets admins pick a specific running container or run **Scan all** against `activeHost`; and the **Provenance event feed** supports actor filter pills (`All`/`WebUI`/`MCP`/`Updater`/`CLI`) plus free-text search.
 
 # Related
 

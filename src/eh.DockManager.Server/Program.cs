@@ -1492,12 +1492,55 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     return Results.Json(new { imported = true, name = body.Name });
 });
 
+stacks.MapGet("/secrets", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var stack = ctx.Request.Query["stack"].FirstOrDefault();
+    try { return Results.Json(await compose.ListSecretMetadataAsync(stack, ct)); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
 stacks.MapPost("/secrets", async (HttpContext ctx) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<SecretRequest>(cancellationToken: ctx.RequestAborted);
-    if (string.IsNullOrWhiteSpace(body?.Name)) return Results.BadRequest();
-    await compose.SetSecretAsync(body.Name, body.Value ?? "", ctx.RequestAborted);
-    return Results.Ok(new { saved = true });
+    if (string.IsNullOrWhiteSpace(body?.Name)) return Results.BadRequest(new { error = "Secret name is required." });
+    try
+    {
+        if (!string.IsNullOrWhiteSpace(body.Stack))
+            await compose.SetStackSecretAsync(body.Stack, body.Name, body.Value ?? "", ctx.RequestAborted);
+        else
+            await compose.SetSecretAsync(body.Name, body.Value ?? "", ctx.RequestAborted);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "stack.secret.save",
+            Target = string.IsNullOrWhiteSpace(body.Stack) ? body.Name.Trim() : $"{body.Stack}:{body.Name.Trim()}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ctx.RequestAborted);
+        return Results.Ok(new { saved = true });
+    }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+stacks.MapDelete("/secrets/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var stack = ctx.Request.Query["stack"].FirstOrDefault();
+    var target = string.IsNullOrWhiteSpace(stack) ? name : $"{stack}:{name}";
+    if (await RequireStepUpResultAsync(ctx, $"delete secret '{target}'", ct) is { } stepUp) return stepUp;
+    try
+    {
+        var deleted = await compose.DeleteSecretAsync(name, stack, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "stack.secret.delete",
+            Target = target,
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Ok(new { deleted });
+    }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
 });
 
 stacks.MapGet("/", async (CancellationToken ct) =>
@@ -1530,20 +1573,23 @@ stacks.MapGet("/{name}", async (string name, CancellationToken ct) =>
     {
         var path = compose.ComposePath(name);
         var yaml = File.Exists(path) ? await File.ReadAllTextAsync(path, ct) : "";
+        var env = await compose.ReadEnvAsync(name, ct);
         var meta = await store.GetStackAsync(name, ct);
-        return Results.Json(new { name, yaml, meta });
+        return Results.Json(new { name, yaml, env, meta });
     }
     catch (FileNotFoundException) { return Results.NotFound(); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
 });
 
 // Per-stack operational stats: state, auto-update counters and a per-service container breakdown.
-stacks.MapGet("/{name}/stats", async (string name, CancellationToken ct) =>
+stacks.MapGet("/{name}/stats", async (string name, HttpContext ctx, CancellationToken ct) =>
 {
     ComposeDocument doc;
     try { doc = await compose.LoadAsync(name, ct); }
     catch (FileNotFoundException) { return Results.NotFound(); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
 
-    var client = await dockerFactory.GetDefaultAsync(ct);
+    var client = await ClientForAsync(ctx, ct);
     var meta = await store.GetStackAsync(name, ct);
     var services = new List<object>();
     int running = 0, total = 0;
@@ -1700,6 +1746,8 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
     var body = await ctx.Request.ReadFromJsonAsync<SaveStackRequest>(cancellationToken: ctx.RequestAborted);
     if (body is null) return Results.BadRequest();
     var doc = await compose.SaveAsync(name, body.Yaml, ctx.RequestAborted);
+    if (body.Env is not null)
+        await compose.SaveEnvAsync(doc.Name, body.Env, ctx.RequestAborted);
     if (body.AutoUpdateEnabled is not null)
     {
         var meta = await store.GetStackAsync(name, ctx.RequestAborted) ?? new StackMeta { Name = name };
@@ -2321,6 +2369,51 @@ portal.MapPost("/apps/bulk", async (HttpContext ctx, CancellationToken ct) =>
     return Results.Json(new { added = result.Added });
 }).RequireAuthorization("eh-admin");
 
+var portalStateCacheLock = new SemaphoreSlim(1, 1);
+DateTimeOffset portalStateCacheAt = DateTimeOffset.MinValue;
+Dictionary<string, string> portalStateCache = new(StringComparer.OrdinalIgnoreCase);
+
+async Task<Dictionary<string, string>> GetPortalContainerStatesAsync(CancellationToken ct)
+{
+    if ((DateTimeOffset.UtcNow - portalStateCacheAt).TotalSeconds < 3) return portalStateCache;
+    if (!await portalStateCacheLock.WaitAsync(TimeSpan.FromMilliseconds(250), ct)) return portalStateCache;
+    try
+    {
+        if ((DateTimeOffset.UtcNow - portalStateCacheAt).TotalSeconds < 3) return portalStateCache;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(1500));
+        var client = await dockerFactory.GetDefaultAsync(timeout.Token);
+        using var doc = await client.ListContainersAsync(true, timeout.Token);
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var state = item.TryGetProperty("State", out var st) ? st.GetString() : null;
+                if (string.IsNullOrWhiteSpace(state)) continue;
+                if (item.TryGetProperty("Id", out var idEl) && idEl.GetString() is { Length: > 0 } cid)
+                    map[cid] = state;
+                if (item.TryGetProperty("Names", out var namesEl) && namesEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var n in namesEl.EnumerateArray())
+                    {
+                        var clean = n.GetString()?.TrimStart('/');
+                        if (!string.IsNullOrEmpty(clean)) map[clean] = state;
+                    }
+                }
+            }
+        }
+        portalStateCache = map;
+        portalStateCacheAt = DateTimeOffset.UtcNow;
+    }
+    catch
+    {
+        /* best effort — never stall /api/portal/landing if Docker is slow or unavailable */
+    }
+    finally { portalStateCacheLock.Release(); }
+    return portalStateCache;
+}
+
 portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
 {
     var isAdmin = ctx.User.IsInRole(nameof(UserRole.Admin));
@@ -2338,6 +2431,15 @@ portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
         PortalAuthMode.Sso => isAuthed,
         _ => true
     });
+    var states = await GetPortalContainerStatesAsync(ct);
+    string? StateFor(PortalApp app)
+    {
+        if (!string.IsNullOrWhiteSpace(app.ContainerName) && states.TryGetValue(app.ContainerName.TrimStart('/'), out var s1))
+            return s1;
+        if (!string.IsNullOrWhiteSpace(app.ContainerId) && states.TryGetValue(app.ContainerId, out var s2))
+            return s2;
+        return null;
+    }
     // DockManager's own catalogue entry is flagged and protected — see PortalSelf.
     string UrlFor(PortalApp app) =>
         !string.IsNullOrWhiteSpace(app.ExternalUrl)
@@ -2355,6 +2457,7 @@ portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
             Autoscale = a.Autoscale.ToString(),
             TargetPort = isAdmin ? a.TargetPort : null,
             ContainerName = isAdmin ? a.ContainerName : null,
+            containerState = StateFor(a),
             a.ExternalUrl,
             a.SortOrder, a.Hidden, a.Manual, a.AutoDiscovered, self = PortalSelf.IsSelf(a), url = UrlFor(a)
         })
@@ -2588,10 +2691,11 @@ internal sealed record RegenerateCertRequest
 internal sealed record ConvertRequest(string? Source, string? Name);
 internal sealed record ImportRequest(string Name, string Url);
 internal sealed record ValidateRequest(string? Yaml);
-internal sealed record SecretRequest(string Name, string? Value);
+internal sealed record SecretRequest(string Name, string? Value, string? Stack = null);
 internal sealed record SaveStackRequest
 {
     public string Yaml { get; init; } = "";
+    public string? Env { get; init; }
     public bool? AutoUpdateEnabled { get; init; }
     public int? AutoUpdateIntervalMinutes { get; init; }
     public bool? PruneOldImages { get; init; }

@@ -400,17 +400,77 @@ public sealed class ComposeStackService
         return cleaned;
     }
 
+    public async Task<string> ReadEnvAsync(string name, CancellationToken ct = default)
+    {
+        var path = EnvPath(name);
+        return File.Exists(path) ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false) : "";
+    }
+
+    public async Task SaveEnvAsync(string name, string envContent, CancellationToken ct = default)
+    {
+        var dir = StackDirectory(name);
+        Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(EnvPath(name), envContent ?? "", ct).ConfigureAwait(false);
+    }
+
     // ── Secret vault substitution ─────────────────────────────────────────
 
+    private static string ValidateSecretName(string secretName)
+    {
+        var trimmed = (secretName ?? "").Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 128 || trimmed.Contains(':') || trimmed.Any(char.IsWhiteSpace))
+            throw new ArgumentException("Secret name must be 1–128 non-whitespace characters without ':'.", nameof(secretName));
+        return trimmed;
+    }
+
     public Task SetSecretAsync(string secretName, string plaintext, CancellationToken ct = default)
-        => _store.SetConfigAsync("secret:" + secretName, _vault.EncryptString(plaintext), ct);
+        => _store.SetConfigAsync("secret:" + ValidateSecretName(secretName), _vault.EncryptString(plaintext), ct);
 
     /// <summary>Stores a secret scoped to one stack so target-limited keys cannot overwrite another stack's secrets.</summary>
     public Task SetStackSecretAsync(string stackName, string secretName, string plaintext, CancellationToken ct = default)
     {
         var valid = ValidateStackName(stackName);
-        return _store.SetConfigAsync($"secret:{valid}:{secretName}", _vault.EncryptString(plaintext), ct);
+        return _store.SetConfigAsync($"secret:{valid}:{ValidateSecretName(secretName)}", _vault.EncryptString(plaintext), ct);
     }
+
+    /// <summary>Lists secret names and scopes (global vs stack-scoped) without reading or decrypting values.</summary>
+    public async Task<List<StackSecretMeta>> ListSecretMetadataAsync(string? stackName = null, CancellationToken ct = default)
+    {
+        var filterStack = string.IsNullOrWhiteSpace(stackName) ? null : ValidateStackName(stackName);
+        var keys = await _store.ListConfigKeysByPrefixAsync("secret:", ct).ConfigureAwait(false);
+        var list = new List<StackSecretMeta>();
+        foreach (var key in keys)
+        {
+            var rest = key["secret:".Length..];
+            if (string.IsNullOrEmpty(rest)) continue;
+            var sep = rest.IndexOf(':');
+            if (sep > 0 && sep < rest.Length - 1)
+            {
+                var stack = rest[..sep];
+                var name = rest[(sep + 1)..];
+                if (filterStack is null || string.Equals(stack, filterStack, StringComparison.OrdinalIgnoreCase))
+                    list.Add(new StackSecretMeta(name, "stack", stack));
+            }
+            else if (sep < 0)
+            {
+                list.Add(new StackSecretMeta(rest, "global", null));
+            }
+        }
+        return list.OrderBy(s => s.Scope == "stack" ? 0 : 1)
+            .ThenBy(s => s.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public async Task<bool> DeleteSecretAsync(string secretName, string? stackName = null, CancellationToken ct = default)
+    {
+        var cleanName = ValidateSecretName(secretName);
+        var key = !string.IsNullOrWhiteSpace(stackName)
+            ? $"secret:{ValidateStackName(stackName)}:{cleanName}"
+            : $"secret:{cleanName}";
+        return await _store.DeleteConfigAsync(key, ct).ConfigureAwait(false) > 0;
+    }
+
+    public sealed record StackSecretMeta(string Name, string Scope, string? Stack);
 
     public async Task<string?> GetSecretAsync(string secretName, CancellationToken ct = default, string? stackName = null)
     {

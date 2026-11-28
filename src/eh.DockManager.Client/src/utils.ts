@@ -1,0 +1,138 @@
+// File: src/eh.DockManager.Client/src/utils.ts
+
+/**
+ * Incrementally parses Server-Sent Events (SSE) frames from a streamed text chunk.
+ * Returns decoded `data:` payloads plus the trailing incomplete buffer for the next chunk.
+ */
+export function parseSseLines(chunk: string, carry = ''): { events: string[]; carry: string } {
+  const normalized = (carry + chunk).replace(/\r\n/g, '\n');
+  const blocks = normalized.split('\n\n');
+  const nextCarry = blocks.pop() ?? '';
+  const events: string[] = [];
+  for (const block of blocks) {
+    const dataLines: string[] = [];
+    for (const rawLine of block.split('\n')) {
+      if (rawLine.startsWith('data:')) {
+        const value = rawLine.slice(5);
+        dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+      }
+    }
+    if (dataLines.length > 0) events.push(dataLines.join('\n'));
+  }
+  return { events, carry: nextCarry };
+}
+
+/**
+ * Formats a raw Docker pull JSON event line (or plain text) into a concise progress line.
+ */
+export function formatPullEvent(raw: string): { line: string; done: boolean; error?: string } {
+  try {
+    const parsed = JSON.parse(raw) as {
+      id?: string;
+      status?: string;
+      progress?: string;
+      done?: boolean;
+      error?: string;
+      errorDetail?: { message?: string };
+    };
+    const err = parsed.error || parsed.errorDetail?.message;
+    if (err) return { line: `Error: ${err}`, done: true, error: err };
+    if (parsed.done) return { line: parsed.status || 'Pull complete', done: true };
+    const parts = [parsed.id, parsed.status, parsed.progress].filter(Boolean);
+    return { line: parts.join(' · ') || raw, done: false };
+  } catch {
+    return { line: raw, done: false };
+  }
+}
+
+export interface AnsiSegment {
+  text: string;
+  className?: string;
+}
+
+const FG_MAP: Record<number, string> = {
+  30: 'text-slate-500',
+  31: 'text-red-400',
+  32: 'text-emerald-400',
+  33: 'text-amber-300',
+  34: 'text-sky-400',
+  35: 'text-fuchsia-400',
+  36: 'text-cyan-300',
+  37: 'text-slate-200',
+  90: 'text-slate-400',
+  91: 'text-red-300',
+  92: 'text-emerald-300',
+  93: 'text-yellow-200',
+  94: 'text-sky-300',
+  95: 'text-fuchsia-300',
+  96: 'text-cyan-200',
+  97: 'text-white'
+};
+
+/**
+ * Splits a log line containing ANSI SGR escape codes into styled React-safe text segments.
+ * Non-SGR CSI sequences are stripped so escape noise never pollutes the log viewer.
+ */
+export function parseAnsiSegments(line: string): AnsiSegment[] {
+  if (!line.includes('\x1b[')) return [{ text: line }];
+  const segments: AnsiSegment[] = [];
+  const regex = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+  let lastIndex = 0;
+  let fg = '';
+  let bold = false;
+  let dim = false;
+
+  const currentClass = () => [fg, bold ? 'font-semibold' : '', dim ? 'opacity-70' : ''].filter(Boolean).join(' ') || undefined;
+
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ text: line.slice(lastIndex, match.index), className: currentClass() });
+    }
+    const [, params, cmd] = match;
+    if (cmd === 'm') {
+      const codes = params === '' ? [0] : params.split(';').map((n) => Number.parseInt(n || '0', 10));
+      for (const code of codes) {
+        if (code === 0) {
+          fg = '';
+          bold = false;
+          dim = false;
+        } else if (code === 1) {
+          bold = true;
+        } else if (code === 2) {
+          dim = true;
+        } else if (code === 22) {
+          bold = false;
+          dim = false;
+        } else if (code === 39) {
+          fg = '';
+        } else if (FG_MAP[code]) {
+          fg = FG_MAP[code];
+        }
+      }
+    }
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < line.length) {
+    segments.push({ text: line.slice(lastIndex), className: currentClass() });
+  }
+  return segments.length > 0 ? segments : [{ text: '' }];
+}
+
+/** Returns true when an environment variable key likely holds a sensitive value. */
+export function isSensitiveEnvKey(key: string): boolean {
+  return /(secret|pass|passwd|password|token|api[_-]?key|private[_-]?key|pwd|auth|credential)/i.test(key);
+}
+
+/** Triggers a browser download of a UTF-8 text blob without extra dependencies. */
+export function downloadTextFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}

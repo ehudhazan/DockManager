@@ -41,6 +41,7 @@ import {
 } from './ui';
 import type { Notify, OpenTerminal } from './ui';
 import { lintEnums, mergeIssues, type YamlIssue } from './yaml';
+import { downloadTextFile, formatPullEvent, isSensitiveEnvKey, parseAnsiSegments } from './utils';
 import type {
   AcmeSettings,
   AuditLogEntry,
@@ -52,6 +53,7 @@ import type {
   ExtendedContainerMetric,
   HealthInfo,
   NetworkSummary,
+  StackSecretMeta,
   StackStats,
   DockerContainerSummary,
   DockerHostInfo,
@@ -120,6 +122,12 @@ interface TerminalTab {
   id: string;
   title: string;
   url: string;
+  nonce?: number;
+}
+
+interface InspectorTarget {
+  id: string;
+  name?: string;
 }
 
 interface ToastState {
@@ -152,7 +160,8 @@ export default function App() {
   const [activeHost, setActiveHost] = useState<number | undefined>(undefined);
   const [terminals, setTerminals] = useState<TerminalTab[]>([]);
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const [inspector, setInspector] = useState<string | null>(null);
+  const [inspector, setInspector] = useState<InspectorTarget | null>(null);
+  const [requestedStack, setRequestedStack] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastId = useRef(0);
   const [stepUpPrompt, setStepUpPrompt] = useState<{ action?: string; error?: string } | null>(null);
@@ -311,8 +320,23 @@ export default function App() {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setCommandOpen((open) => !open);
+        return;
       }
-      if (event.key === 'Escape') setCommandOpen(false);
+      if (event.key === 'Escape') {
+        setCommandOpen(false);
+        return;
+      }
+      if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+        const search = document.querySelector<HTMLInputElement>('[data-search-input]');
+        if (search) {
+          event.preventDefault();
+          search.focus();
+          search.select();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -325,8 +349,21 @@ export default function App() {
 
   const openTerminal = useCallback<OpenTerminal>((title, url) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setTerminals((tabs) => [...tabs, { id, title, url }]);
+    setTerminals((tabs) => [...tabs, { id, title, url, nonce: 0 }]);
     setTerminalOpen(true);
+  }, []);
+
+  const reconnectTerminal = useCallback((id: string) => {
+    setTerminals((tabs) => tabs.map((tab) => (tab.id === id ? { ...tab, nonce: (tab.nonce ?? 0) + 1 } : tab)));
+  }, []);
+
+  const openInspector = useCallback((id: string, name?: string) => {
+    setInspector({ id, name });
+  }, []);
+
+  const openStackByName = useCallback((name: string) => {
+    setRequestedStack(name);
+    setView('stacks');
   }, []);
 
   const logout = useCallback(async () => {
@@ -352,6 +389,9 @@ export default function App() {
           onCommand={() => setCommandOpen(true)}
           onInstall={installApp}
           canInstall={!standalone}
+          terminalsCount={terminals.length}
+          terminalOpen={terminalOpen}
+          onOpenTerminals={() => setTerminalOpen(true)}
           onNavigate={setView}
           onLogout={logout}
         />
@@ -373,11 +413,28 @@ export default function App() {
               setView={setView}
               isAdmin={isAdmin}
               session={session}
+              inspect={openInspector}
+              openTerminal={openTerminal}
             />
           )}
-          {view === 'stacks' && <StacksView notify={notify} />}
+          {view === 'stacks' && (
+            <StacksView
+              activeHost={activeHost}
+              notify={notify}
+              inspect={openInspector}
+              openTerminal={openTerminal}
+              requestedStack={requestedStack}
+              onConsumedRequestedStack={() => setRequestedStack(null)}
+            />
+          )}
           {view === 'containers' && (
-            <ContainersView activeHost={activeHost} notify={notify} openTerminal={openTerminal} inspect={setInspector} />
+            <ContainersView
+              activeHost={activeHost}
+              notify={notify}
+              openTerminal={openTerminal}
+              inspect={openInspector}
+              setView={setView}
+            />
           )}
           {view === 'kubernetes' && <KubernetesView notify={notify} openTerminal={openTerminal} />}
           {view === 'images' && <ImagesAndRegistriesView activeHost={activeHost} notify={notify} setView={setView} />}
@@ -395,6 +452,13 @@ export default function App() {
       {commandOpen && (
         <CommandPalette
           nav={visibleNav}
+          isAdmin={isAdmin}
+          hosts={hosts}
+          activeHost={activeHost}
+          setActiveHost={setActiveHost}
+          inspect={openInspector}
+          openTerminal={openTerminal}
+          openStack={openStackByName}
           onClose={() => setCommandOpen(false)}
           onNavigate={(key) => {
             setView(key);
@@ -417,11 +481,16 @@ export default function App() {
 
       {inspector && (
         <ContainerInspector
-          id={inspector}
+          id={inspector.id}
+          name={inspector.name}
           hostId={activeHost}
           onClose={() => setInspector(null)}
           notify={notify}
           openTerminal={openTerminal}
+          onOpenStack={(stackName) => {
+            setInspector(null);
+            openStackByName(stackName);
+          }}
         />
       )}
 
@@ -439,6 +508,7 @@ export default function App() {
         open={terminalOpen}
         onOpenChange={setTerminalOpen}
         onClose={(id) => setTerminals((tabs) => tabs.filter((t) => t.id !== id))}
+        onReconnect={reconnectTerminal}
       />
 
       {toast && <Toast key={toast.id} toast={toast} onClose={closeToast} />}
@@ -696,6 +766,9 @@ function TopBar({
   onCommand,
   onInstall,
   canInstall,
+  terminalsCount,
+  terminalOpen,
+  onOpenTerminals,
   onNavigate,
   onLogout
 }: {
@@ -708,6 +781,9 @@ function TopBar({
   onCommand: () => void;
   onInstall: () => void;
   canInstall: boolean;
+  terminalsCount: number;
+  terminalOpen: boolean;
+  onOpenTerminals: () => void;
   onNavigate: (v: ViewKey) => void;
   onLogout: () => void;
 }) {
@@ -752,6 +828,19 @@ function TopBar({
       )}
 
       <div className="ml-auto flex items-center gap-2">
+        {terminalsCount > 0 && !terminalOpen && (
+          <button
+            type="button"
+            className="btn-ghost border-accent-soft/40 bg-accent-muted/30 px-2 py-1.5 text-xs text-accent"
+            onClick={onOpenTerminals}
+            title={`Show ${terminalsCount} running terminal session${terminalsCount === 1 ? '' : 's'}`}
+            aria-label={`Show ${terminalsCount} open terminals`}
+          >
+            <Icon name="terminal" className="h-4 w-4" />
+            <span className="hidden sm:inline">Terminals</span>
+            <span className="badge border border-accent-soft/40 bg-ink-900 px-1.5 py-0 text-[10px] text-accent">{terminalsCount}</span>
+          </button>
+        )}
         {canInstall && (
           <button
             type="button"
@@ -937,59 +1026,196 @@ function MoreSheet({
 
 function CommandPalette({
   nav,
+  isAdmin,
+  hosts,
+  activeHost,
+  setActiveHost,
+  inspect,
+  openTerminal,
+  openStack,
   onClose,
   onNavigate,
   actions
 }: {
   nav: NavItem[];
+  isAdmin: boolean;
+  hosts: DockerHostInfo[];
+  activeHost?: number;
+  setActiveHost: (id?: number) => void;
+  inspect: (id: string, name?: string) => void;
+  openTerminal: OpenTerminal;
+  openStack: (name: string) => void;
   onClose: () => void;
   onNavigate: (key: ViewKey) => void;
   actions: { label: string; icon: IconName; run: () => void | Promise<void> }[];
 }) {
   const [query, setQuery] = useState('');
-  const items = useMemo(
-    () => [
-      ...nav.map((n) => ({ label: `Go to ${n.label}`, icon: n.icon, hint: n.blurb, run: () => onNavigate(n.key) })),
-      ...actions.map((a) => ({ label: a.label, icon: a.icon, hint: '', run: a.run }))
-    ],
-    [nav, actions, onNavigate]
-  );
-  const filtered = items.filter((item) => `${item.label} ${item.hint}`.toLowerCase().includes(query.toLowerCase()));
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [portalApps, setPortalApps] = useState<PortalApp[]>([]);
+  const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
+  const [stacks, setStacks] = useState<StackSummary[]>([]);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.landing(false).then((r) => { if (!cancelled) setPortalApps(r.apps ?? []); }).catch(() => undefined);
+    if (isAdmin) {
+      api.containers(activeHost).then((list) => { if (!cancelled) setContainers(list); }).catch(() => undefined);
+      api.stacks().then((list) => { if (!cancelled) setStacks(list); }).catch(() => undefined);
+    }
+    return () => { cancelled = true; };
+  }, [isAdmin, activeHost]);
+
+  const items = useMemo(() => {
+    const out: { key: string; label: string; icon: IconName; hint: string; group: string; run: () => void | Promise<void> }[] = [
+      ...nav.map((n) => ({ key: `nav-${n.key}`, label: `Go to ${n.label}`, icon: n.icon, hint: n.blurb, group: 'Views', run: () => onNavigate(n.key) })),
+      ...actions.map((a) => ({ key: `act-${a.label}`, label: a.label, icon: a.icon, hint: '', group: 'Actions', run: a.run }))
+    ];
+    if (isAdmin && hosts.length > 0) {
+      out.push({
+        key: 'host-local',
+        label: 'Switch host → Local (default)',
+        icon: 'plug',
+        hint: activeHost === undefined ? 'Currently active' : 'Use the local Docker socket',
+        group: 'Hosts',
+        run: () => setActiveHost(undefined)
+      });
+      for (const h of hosts) {
+        out.push({
+          key: `host-${h.id}`,
+          label: `Switch host → ${h.name}`,
+          icon: h.kind === 'UnixSocket' ? 'plug' : 'server',
+          hint: `${h.kind} · ${h.endpoint}${activeHost === h.id ? ' (active)' : ''}`,
+          group: 'Hosts',
+          run: () => setActiveHost(h.id)
+        });
+      }
+    }
+    for (const app of portalApps) {
+      const target = app.url ?? '';
+      if (!/^https?:\/\//i.test(target)) continue;
+      out.push({
+        key: `portal-${app.subdomain}`,
+        label: `Open ${app.name}`,
+        icon: 'externalLink',
+        hint: `${app.category} · ${app.subdomain}`,
+        group: 'Portal apps',
+        run: () => { window.open(target, '_blank', 'noopener,noreferrer'); }
+      });
+    }
+    for (const st of stacks) {
+      out.push({
+        key: `stack-${st.name}`,
+        label: `Edit stack ${st.name}`,
+        icon: 'layers',
+        hint: `Compose stack · ${st.state}`,
+        group: 'Stacks',
+        run: () => openStack(st.name)
+      });
+    }
+    for (const c of containers) {
+      const name = containerName(c);
+      out.push({
+        key: `inspect-${c.Id}`,
+        label: `Inspect ${name}`,
+        icon: 'panels',
+        hint: `${c.State} · ${c.Image}`,
+        group: 'Containers',
+        run: () => inspect(c.Id, name)
+      });
+      if (c.State === 'running') {
+        out.push({
+          key: `exec-${c.Id}`,
+          label: `Exec shell in ${name}`,
+          icon: 'terminal',
+          hint: c.Image,
+          group: 'Containers',
+          run: () => openTerminal(name, api.execUrl(c.Id, '/bin/sh', activeHost))
+        });
+      }
+    }
+    return out;
+  }, [nav, actions, onNavigate, isAdmin, hosts, activeHost, setActiveHost, portalApps, stacks, containers, inspect, openTerminal, openStack]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items.slice(0, 24);
+    return items.filter((item) => `${item.label} ${item.hint} ${item.group}`.toLowerCase().includes(q)).slice(0, 40);
+  }, [items, query]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    const el = listRef.current?.querySelector<HTMLElement>(`[data-cmd-idx="${activeIndex}"]`);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, filtered.length]);
+
+  const execute = (item: (typeof filtered)[number] | undefined) => {
+    if (!item) return;
+    void item.run();
+    onClose();
+  };
+
   return (
-    <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/60 p-4 pt-20 sm:pt-24" onClick={onClose}>
+    <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/60 p-4 pt-16 sm:pt-24" onClick={onClose}>
       <div className="card w-full max-w-lg overflow-hidden" onClick={(event) => event.stopPropagation()}>
         <div className="flex items-center gap-2 border-b border-ink-700 px-4 py-3">
           <Icon name="search" className="h-4 w-4 text-slate-400" />
           <input
             autoFocus
             className="w-full bg-transparent text-sm outline-none"
-            placeholder="Type a command…"
+            placeholder="Type a command, container, stack or app…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                setActiveIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                setActiveIndex((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
+              } else if (event.key === 'Enter') {
+                event.preventDefault();
+                execute(filtered[activeIndex]);
+              } else if (event.key === 'Escape') {
+                event.preventDefault();
+                onClose();
+              }
+            }}
           />
           <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">Esc</kbd>
         </div>
         <p className="border-b border-ink-700 px-4 py-1.5 text-[11px] text-slate-400">
-          The command palette is a quick keyboard way to move around and act — it is not help. Press{' '}
-          <kbd className="mx-1 rounded border border-ink-600 px-1 text-[10px] text-slate-400">Ctrl/⌘ K</kbd>{' '}
-          anywhere to open it.
+          Use <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">↑</kbd>{' '}
+          <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">↓</kbd> and{' '}
+          <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">Enter</kbd> to jump to views,
+          containers, stacks, portal apps or hosts. Press{' '}
+          <kbd className="mx-0.5 rounded border border-ink-600 px-1 text-[10px] text-slate-400">Ctrl/⌘ K</kbd>{' '}
+          anywhere to toggle.
         </p>
-        <div className="max-h-80 overflow-y-auto p-1">
-          {filtered.map((item) => (
+        <div ref={listRef} className="max-h-80 overflow-y-auto p-1" role="listbox">
+          {filtered.map((item, idx) => (
             <button
-              key={item.label}
+              key={item.key}
+              data-cmd-idx={idx}
+              role="option"
+              aria-selected={idx === activeIndex}
               type="button"
-              className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left hover:bg-ink-800"
-              onClick={() => {
-                void item.run();
-                onClose();
-              }}
+              className={classNames(
+                'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left',
+                idx === activeIndex ? 'bg-accent-muted/40 text-white' : 'hover:bg-ink-800'
+              )}
+              onMouseEnter={() => setActiveIndex(idx)}
+              onClick={() => execute(item)}
             >
-              <Icon name={item.icon} className="h-4 w-4 text-slate-400" />
+              <Icon name={item.icon} className="h-4 w-4 shrink-0 text-slate-400" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm text-slate-200">{item.label}</span>
                 {item.hint && <span className="block truncate text-[11px] text-slate-400">{item.hint}</span>}
               </span>
+              <span className="shrink-0 text-[10px] text-slate-400">{item.group}</span>
             </button>
           ))}
           {filtered.length === 0 && <div className="px-4 py-6 text-center text-sm text-slate-400">No matches</div>}
@@ -1158,6 +1384,8 @@ function emptyPortalApp(): PortalApp {
 function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; openTerminal: OpenTerminal; isAdmin: boolean }) {
   const [landing, setLanding] = useState<LandingResponse | null>(null);
   const [query, setQuery] = useState('');
+  const [activeCategory, setActiveCategory] = useState<string>('All');
+  const [dragSubdomain, setDragSubdomain] = useState<string | null>(null);
   const [liveMetrics, setLiveMetrics] = useState(true);
   const [showHidden, setShowHidden] = useState(false);
   const [editing, setEditing] = useState<PortalApp | null>(null);
@@ -1172,7 +1400,10 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   const toggleHidden = async (app: PortalApp) => {
     try {
       await api.savePortalApp({ ...app, hidden: !app.hidden });
-      notify(app.hidden ? 'App shown on the portal' : 'App hidden from the portal', 'success');
+      const manualNote = !app.hidden && app.autoDiscovered && !app.manual
+        ? ' (marked manual so discovery will not re-show it)'
+        : '';
+      notify(app.hidden ? 'App shown on the portal' : `App hidden from the portal${manualNote}`, 'success');
       load();
     } catch (error) {
       notify((error as Error).message, 'error');
@@ -1189,10 +1420,17 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
     }
   };
 
+  const allCategoryNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const app of landing?.apps ?? []) names.add(app.category);
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }, [landing]);
+
   const categories = useMemo(() => {
-    const apps = (landing?.apps ?? []).filter((a) =>
-      `${a.name} ${a.subdomain} ${a.category}`.toLowerCase().includes(query.toLowerCase())
-    );
+    const apps = (landing?.apps ?? []).filter((a) => {
+      if (activeCategory !== 'All' && a.category !== activeCategory) return false;
+      return `${a.name} ${a.subdomain} ${a.category}`.toLowerCase().includes(query.toLowerCase());
+    });
     const map = new Map<string, PortalApp[]>();
     for (const app of apps) {
       const list = map.get(app.category) ?? [];
@@ -1201,7 +1439,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
     }
     // Categories are alphabetical; the order inside a category is the manual SortOrder.
     return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  }, [landing, query]);
+  }, [landing, query, activeCategory]);
 
   const moveApp = async (app: PortalApp, direction: -1 | 1) => {
     if (!landing) return;
@@ -1211,6 +1449,23 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
     if (index < 0 || target < 0 || target >= siblings.length) return;
     const reordered = [...siblings];
     [reordered[index], reordered[target]] = [reordered[target], reordered[index]];
+    try {
+      await api.reorderPortalApps(reordered.map((item) => item.subdomain));
+      load();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    }
+  };
+
+  const dropAppBefore = async (draggedSubdomain: string, targetApp: PortalApp) => {
+    if (!landing || draggedSubdomain === targetApp.subdomain) return;
+    const siblings = landing.apps.filter((item) => item.category === targetApp.category);
+    const fromIdx = siblings.findIndex((item) => item.subdomain === draggedSubdomain);
+    const toIdx = siblings.findIndex((item) => item.subdomain === targetApp.subdomain);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const reordered = [...siblings];
+    const [moved] = reordered.splice(fromIdx, 1);
+    reordered.splice(toIdx, 0, moved);
     try {
       await api.reorderPortalApps(reordered.map((item) => item.subdomain));
       load();
@@ -1229,7 +1484,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
           <>
             This is the public landing page. Each card is a container or external link that DockManager
             reverse-proxies under <code>https://&lt;subdomain&gt;.{landing?.domain ?? 'dock.lan'}</code>. Edit a card
-            to change its name, icon, category or access mode; refresh to re-run auto-discovery.
+            to change its name, icon, category or access mode; drag cards or use the arrows to reorder within a category; press <code>/</code> to search.
           </>
         }
         actions={
@@ -1254,7 +1509,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative min-w-[14rem] flex-1">
           <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input className="input pl-9" placeholder="Search apps…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input data-search-input className="input pl-9" placeholder="Search apps…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
         <label className="flex items-center gap-2 text-xs text-slate-400">
           <input type="checkbox" checked={liveMetrics} onChange={(e) => setLiveMetrics(e.target.checked)} />
@@ -1276,6 +1531,26 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
         )}
       </div>
 
+      {allCategoryNames.length > 1 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {['All', ...allCategoryNames].map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setActiveCategory(cat)}
+              className={classNames(
+                'rounded-full border px-3 py-1 text-xs transition-colors',
+                activeCategory === cat
+                  ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
+                  : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+              )}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+      )}
+
       {categories.map(([category, apps]) => (
         <section key={category} className="space-y-2">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">{category}</h2>
@@ -1286,6 +1561,19 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
                 app={app}
                 live={liveMetrics}
                 canEdit={isAdmin}
+                dragging={dragSubdomain === app.subdomain}
+                onDragStart={() => setDragSubdomain(app.subdomain)}
+                onDragEnd={() => setDragSubdomain(null)}
+                onDropOn={() => {
+                  if (dragSubdomain) void dropAppBefore(dragSubdomain, app);
+                  setDragSubdomain(null);
+                }}
+                onCopyUrl={() => {
+                  if (app.url) {
+                    void navigator.clipboard?.writeText(app.url);
+                    notify(`Copied ${app.url}`, 'success');
+                  }
+                }}
                 onEdit={() => setEditing(app)}
                 onOpen={() => {
                   const target = app.url ?? '';
@@ -1337,6 +1625,11 @@ function PortalCard({
   app,
   live,
   canEdit,
+  dragging,
+  onDragStart,
+  onDragEnd,
+  onDropOn,
+  onCopyUrl,
   onEdit,
   onOpen,
   onTerminal,
@@ -1350,6 +1643,11 @@ function PortalCard({
   app: PortalApp;
   live: boolean;
   canEdit: boolean;
+  dragging?: boolean;
+  onDragStart?: () => void;
+  onDragEnd?: () => void;
+  onDropOn?: () => void;
+  onCopyUrl?: () => void;
   onEdit: () => void;
   onOpen: () => void;
   onTerminal: () => void;
@@ -1362,6 +1660,7 @@ function PortalCard({
 }) {
   const [cpu, setCpu] = useState<number[]>([]);
   const [ram, setRam] = useState<number[]>([]);
+  const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
     if (!live || !app.containerName) return undefined;
@@ -1380,9 +1679,25 @@ function PortalCard({
   }, [live, app.containerName]);
 
   const accessLabel = app.auth === 'Public' ? 'anyone' : app.auth === 'Sso' ? 'signed-in users' : 'admins only';
+  const stateBadge = app.containerState
+    ? (app.containerState.toLowerCase() === 'exited' && app.autoscale !== 'None' ? 'sleeping' : app.containerState)
+    : null;
 
   return (
-    <div className={classNames('card group flex flex-col gap-3 p-4 outline outline-1 outline-transparent transition-colors hover:outline-accent-soft/40', app.hidden && 'opacity-60')}>
+    <div
+      draggable={canEdit}
+      onDragStart={canEdit ? onDragStart : undefined}
+      onDragEnd={canEdit ? () => { setDragOver(false); onDragEnd?.(); } : undefined}
+      onDragOver={canEdit ? (e) => { e.preventDefault(); setDragOver(true); } : undefined}
+      onDragLeave={canEdit ? () => setDragOver(false) : undefined}
+      onDrop={canEdit ? (e) => { e.preventDefault(); setDragOver(false); onDropOn?.(); } : undefined}
+      className={classNames(
+        'card group flex flex-col gap-3 p-4 outline outline-1 transition-colors',
+        dragOver ? 'outline-accent' : 'outline-transparent hover:outline-accent-soft/40',
+        app.hidden && 'opacity-60',
+        dragging && 'opacity-40'
+      )}
+    >
       <div className="flex items-start gap-3">
         <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-lg">
           {app.icon ? <img src={app.icon} alt="" className="h-6 w-6 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
@@ -1391,16 +1706,19 @@ function PortalCard({
           <div className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</div>
           <div className="truncate text-[11px] text-slate-400">{app.subdomain}</div>
         </button>
-        {app.autoscale !== 'None' && (
-          <span className="badge border border-cyan-800/60 bg-cyan-950/60 text-cyan-300" title="Stops when idle and wakes on first request">
-            <Icon name="power" className="h-3 w-3" /> scale-0
-          </span>
-        )}
-        {app.hidden && (
-          <span className="badge border border-ink-700 bg-ink-800 text-slate-400" title="Hidden from the portal list (still reachable by URL)">
-            hidden
-          </span>
-        )}
+        <div className="flex shrink-0 flex-col items-end gap-1">
+          {stateBadge && <StatusPill status={stateBadge} />}
+          {app.autoscale !== 'None' && (
+            <span className="badge border border-cyan-800/60 bg-cyan-950/60 text-cyan-300" title="Stops when idle and wakes on first request">
+              <Icon name="power" className="h-3 w-3" /> scale-0
+            </span>
+          )}
+          {app.hidden && (
+            <span className="badge border border-ink-700 bg-ink-800 text-slate-400" title="Hidden from the portal list (still reachable by URL)">
+              hidden
+            </span>
+          )}
+        </div>
       </div>
 
       {live && app.containerName && (
@@ -1419,7 +1737,19 @@ function PortalCard({
       <div className="mt-auto space-y-2">
         <Expand title="More info" hint={app.auth === 'Public' ? 'public' : app.auth === 'Sso' ? 'signed-in' : 'admins'}>
           <MetricRow label="Name" value={app.name} />
-          <MetricRow label="Address" value={<span className="font-mono text-[11px]">{app.subdomain}</span>} />
+          <MetricRow
+            label="URL"
+            value={
+              <span className="inline-flex items-center gap-1">
+                <span className="break-all font-mono text-[11px]">{app.url ?? app.subdomain}</span>
+                {app.url && onCopyUrl && (
+                  <button type="button" className="btn-ghost px-1 py-0.5 text-[10px]" onClick={onCopyUrl} aria-label="Copy app URL" title="Copy URL">
+                    <Icon name="copy" className="h-3 w-3" />
+                  </button>
+                )}
+              </span>
+            }
+          />
           <MetricRow label="Category" value={app.category} />
           <MetricRow label="Access" value={app.auth === 'Public' ? 'Public (anyone)' : app.auth === 'Sso' ? 'Signed-in users' : 'Administrators only'} />
           <MetricRow label="Scale to zero" value={app.autoscale === 'None' ? 'Never' : app.autoscale === 'Idle15m' ? 'After 15 min idle' : 'After 1 hour idle'} />
@@ -1905,7 +2235,9 @@ function DashboardView({
   notify,
   setView,
   isAdmin,
-  session
+  session,
+  inspect,
+  openTerminal
 }: {
   activeHost?: number;
   setActiveHost: (id?: number) => void;
@@ -1913,12 +2245,18 @@ function DashboardView({
   setView: (v: ViewKey) => void;
   isAdmin: boolean;
   session: SessionUser;
+  inspect: (id: string, name?: string) => void;
+  openTerminal: OpenTerminal;
 }) {
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [events, setEvents] = useState<AuditLogEntry[]>([]);
-  const [cves, setCves] = useState<CveFinding[]>([]);
+  const [actorFilter, setActorFilter] = useState<string>('all');
+  const [eventQuery, setEventQuery] = useState('');
+  const [cves, setCves] = useState<(CveFinding & { containerName?: string })[]>([]);
+  const [scanTargetId, setScanTargetId] = useState<string>('');
   const [scanning, setScanning] = useState(false);
+  const [scanLabel, setScanLabel] = useState('');
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.dashboard', 10);
   const [sortKey, setSortKey] = useState<'cpu' | 'mem' | 'net' | 'size' | 'name'>('cpu');
   const [expandedContainer, setExpandedContainer] = useState<string | null>(null);
@@ -1971,22 +2309,71 @@ function DashboardView({
     return list;
   }, [data, sortKey]);
 
-  const scan = async () => {
-    const target = data?.containers.find((c) => c.state === 'running');
+  const runningContainers = useMemo(
+    () => (data?.containers ?? []).filter((c) => c.state === 'running'),
+    [data]
+  );
+
+  useEffect(() => {
+    if (!scanTargetId && runningContainers.length > 0) setScanTargetId(runningContainers[0].id);
+    else if (scanTargetId && runningContainers.length > 0 && !runningContainers.some((c) => c.id === scanTargetId))
+      setScanTargetId(runningContainers[0].id);
+  }, [runningContainers, scanTargetId]);
+
+  const filteredEvents = useMemo(() => {
+    const q = eventQuery.trim().toLowerCase();
+    return events.filter((ev) => {
+      if (actorFilter !== 'all' && ev.actor.toLowerCase() !== actorFilter) return false;
+      if (!q) return true;
+      return `${ev.actor} ${ev.actorDetail ?? ''} ${ev.action} ${ev.target ?? ''}`.toLowerCase().includes(q);
+    });
+  }, [events, actorFilter, eventQuery]);
+
+  const scanOne = async () => {
+    const target = runningContainers.find((c) => c.id === scanTargetId) ?? runningContainers[0];
     if (!target) {
       notify('No running container to scan.', 'error');
       return;
     }
     setScanning(true);
+    setScanLabel(target.name);
     try {
-      const findings = await api.cveScan(target.id);
-      setCves(findings);
-      notify(`${findings.length} findings`, findings.length ? 'error' : 'success');
+      const findings = await api.cveScan(target.id, activeHost);
+      setCves(findings.map((f) => ({ ...f, containerName: target.name })));
+      notify(`${findings.length} finding${findings.length === 1 ? '' : 's'} in ${target.name}`, findings.length ? 'error' : 'success');
     } catch (error) {
       notify((error as Error).message, 'error');
     } finally {
       setScanning(false);
+      setScanLabel('');
     }
+  };
+
+  const scanAll = async () => {
+    if (runningContainers.length === 0) {
+      notify('No running containers to scan.', 'error');
+      return;
+    }
+    setScanning(true);
+    const all: (CveFinding & { containerName?: string })[] = [];
+    let failed = 0;
+    for (let idx = 0; idx < runningContainers.length; idx += 1) {
+      const target = runningContainers[idx];
+      setScanLabel(`${idx + 1}/${runningContainers.length} · ${target.name}`);
+      try {
+        const findings = await api.cveScan(target.id, activeHost);
+        all.push(...findings.map((f) => ({ ...f, containerName: target.name })));
+      } catch {
+        failed += 1;
+      }
+    }
+    setCves(all);
+    setScanning(false);
+    setScanLabel('');
+    notify(
+      `Scanned ${runningContainers.length} container${runningContainers.length === 1 ? '' : 's'}: ${all.length} findings${failed ? ` (${failed} skipped)` : ''}`,
+      all.length > 0 ? 'error' : 'success'
+    );
   };
 
   if (!isAdmin) {
@@ -2017,7 +2404,7 @@ function DashboardView({
         title="Dashboard"
         icon="gauge"
         subtitle={`Health and activity on ${data?.hostName ?? 'the selected host'}.`}
-        info="Overall totals, a live per-container breakdown and one panel per Docker host. The data refreshes every 12 seconds; every tile links to the area it describes."
+        info="Overall totals, a live per-container breakdown and one panel per Docker host. Polling uses the Refresh interval above; every tile links to the area it describes."
         actions={
           <>
             <RefreshControl value={refresh} onChange={setRefresh} />
@@ -2168,8 +2555,20 @@ function DashboardView({
                           <Icon name={expandedContainer === container.id ? 'chevronDown' : 'chevronRight'} className="h-3.5 w-3.5" />
                         </button>
                         <div className="min-w-0">
-                          <div className="truncate font-medium">{container.name}</div>
+                          <button type="button" className="block truncate text-left font-medium hover:text-accent" onClick={() => inspect(container.id, container.name)}>
+                            {container.name}
+                          </button>
                           <div className="truncate text-[11px] text-slate-400">{container.image}</div>
+                        </div>
+                        <div className="ml-auto flex shrink-0 gap-1">
+                          <button type="button" className="btn-ghost px-1.5 py-0.5 text-[10px]" onClick={() => inspect(container.id, container.name)} title="Inspect & logs" aria-label={`Inspect ${container.name}`}>
+                            <Icon name="panels" className="h-3 w-3" />
+                          </button>
+                          {container.state === 'running' && (
+                            <button type="button" className="btn-ghost px-1.5 py-0.5 text-[10px]" onClick={() => openTerminal(container.name, api.execUrl(container.id, '/bin/sh', activeHost))} title="Exec shell" aria-label={`Exec in ${container.name}`}>
+                              <Icon name="terminal" className="h-3 w-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </td>
@@ -2210,10 +2609,10 @@ function DashboardView({
           {sortedContainers.map((container) => (
             <div key={container.id} className="rounded-lg border border-ink-800 bg-ink-900/50 p-3">
               <div className="flex items-center gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-medium">{container.name}</div>
+                <button type="button" className="min-w-0 flex-1 text-left" onClick={() => inspect(container.id, container.name)}>
+                  <div className="truncate text-sm font-medium hover:text-accent">{container.name}</div>
                   <div className="truncate text-[11px] text-slate-400">{container.image}</div>
-                </div>
+                </button>
                 <StatusPill status={container.state} />
               </div>
               <div className="mt-2 grid grid-cols-2 gap-1 text-[11px] text-slate-400">
@@ -2294,8 +2693,36 @@ function DashboardView({
           description="WebUI · MCP · Updater · CLI"
           info="Every action is stamped with the actor that performed it, so you can tell Web UI, MCP, auto-updater and external CLI changes apart."
         >
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            {([
+              ['all', 'All'],
+              ['webui', 'WebUI'],
+              ['mcp', 'MCP'],
+              ['updater', 'Updater'],
+              ['externalcli', 'CLI']
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActorFilter(key)}
+                className={classNames(
+                  'rounded-full border px-2.5 py-0.5 text-[11px]',
+                  actorFilter === key ? 'border-accent-soft/60 bg-accent-muted/40 text-white' : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+                )}
+              >
+                {label}
+              </button>
+            ))}
+            <input
+              className="input ml-auto w-full py-1 text-xs sm:w-44"
+              placeholder="Filter events…"
+              value={eventQuery}
+              onChange={(e) => setEventQuery(e.target.value)}
+              aria-label="Filter provenance events"
+            />
+          </div>
           <div className="max-h-80 space-y-1 overflow-y-auto font-mono text-xs">
-            {events.map((event) => (
+            {filteredEvents.map((event) => (
               <div key={`${event.id}-${event.timestamp}`} className="flex items-center gap-2 border-b border-ink-800/60 py-1">
                 <ActorBadge actor={event.actor} />
                 {event.actorDetail && (
@@ -2311,7 +2738,7 @@ function DashboardView({
                 <span className="ml-auto shrink-0 text-[10px] text-slate-400">{new Date(event.timestamp).toLocaleTimeString()}</span>
               </div>
             ))}
-            {events.length === 0 && <div className="py-6 text-center text-slate-400">No events yet.</div>}
+            {filteredEvents.length === 0 && <div className="py-6 text-center text-slate-400">No matching events.</div>}
           </div>
         </Section>
 
@@ -2319,22 +2746,38 @@ function DashboardView({
           className="min-w-0"
           title="Vulnerability summary"
           description="Agentless CVE scan via OSV.dev"
-          info="Reads the package database inside a running container and queries OSV.dev. No agent is installed."
+          info="Reads the package database inside running containers on the active host and queries OSV.dev. No agent is installed."
           actions={
-            <button className="btn-ghost px-2 py-1 text-xs" disabled={scanning} onClick={scan}>
-              <Icon name="shieldCheck" className="h-3.5 w-3.5" /> {scanning ? 'Scanning…' : 'Scan a container'}
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {runningContainers.length > 0 && (
+                <select
+                  className="input w-40 py-1 text-xs"
+                  value={scanTargetId}
+                  onChange={(e) => setScanTargetId(e.target.value)}
+                  aria-label="Container to scan for CVEs"
+                >
+                  {runningContainers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              )}
+              <button className="btn-ghost px-2 py-1 text-xs" disabled={scanning || runningContainers.length === 0} onClick={scanOne}>
+                <Icon name="shieldCheck" className="h-3.5 w-3.5" /> {scanning ? `Scanning ${scanLabel}…` : 'Scan selected'}
+              </button>
+              <button className="btn-ghost px-2 py-1 text-xs" disabled={scanning || runningContainers.length === 0} onClick={scanAll}>
+                Scan all ({runningContainers.length})
+              </button>
+            </div>
           }
         >
           <div className="max-h-80 space-y-1 overflow-y-auto text-xs">
-            {cves.map((cve) => (
-              <div key={cve.id + cve.package} className="flex items-center gap-2 border-b border-ink-800/60 py-1">
-                <span className="text-red-300">{cve.id}</span>
+            {cves.map((cve, idx) => (
+              <div key={`${cve.containerName ?? ''}-${cve.id}-${cve.package}-${idx}`} className="flex flex-wrap items-center gap-2 border-b border-ink-800/60 py-1">
+                {cve.containerName && <span className="badge border border-ink-700 bg-ink-800 text-[10px] text-slate-300">{cve.containerName}</span>}
+                <span className="font-mono text-red-300">{cve.id}</span>
                 <span className="text-slate-300">{cve.package}</span>
                 <span className="text-slate-400">{cve.version}</span>
               </div>
             ))}
-            {cves.length === 0 && <div className="py-6 text-center text-slate-400">No scan run yet.</div>}
+            {cves.length === 0 && <div className="py-6 text-center text-slate-400">Pick a container or run Scan all to check OSV.dev.</div>}
           </div>
         </Section>
       </div>
@@ -2516,12 +2959,35 @@ function ActorBadge({ actor }: { actor: string }) {
 // ────────────────────────────────────────────────────────────────────────────
 // View 3 — Stacks
 // ────────────────────────────────────────────────────────────────────────────
-function StacksView({ notify }: { notify: Notify }) {
+function StacksView({
+  activeHost,
+  notify,
+  inspect,
+  openTerminal,
+  requestedStack,
+  onConsumedRequestedStack
+}: {
+  activeHost?: number;
+  notify: Notify;
+  inspect: (id: string, name?: string) => void;
+  openTerminal: OpenTerminal;
+  requestedStack?: string | null;
+  onConsumedRequestedStack?: () => void;
+}) {
   const [stacks, setStacks] = useState<StackSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [yaml, setYaml] = useState('');
   const [original, setOriginal] = useState('');
-  const [showDiff, setShowDiff] = useState(false);
+  const [envText, setEnvText] = useState('');
+  const [originalEnv, setOriginalEnv] = useState('');
+  const [editorTab, setEditorTab] = useState<'yaml' | 'diff' | 'env'>('yaml');
+  const [secrets, setSecrets] = useState<StackSecretMeta[]>([]);
+  const [secretName, setSecretName] = useState('');
+  const [secretValue, setSecretValue] = useState('');
+  const [secretScope, setSecretScope] = useState<'stack' | 'global'>('stack');
+  const [savingSecret, setSavingSecret] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [newName, setNewName] = useState('');
@@ -2530,10 +2996,14 @@ function StacksView({ notify }: { notify: Notify }) {
   const [converterInput, setConverterInput] = useState('docker run -d --name web -p 8080:80 -e TZ=UTC nginx:latest');
   const [converterOutput, setConverterOutput] = useState('');
   const [k8sOutput, setK8sOutput] = useState('');
+  const [saveOutputOpen, setSaveOutputOpen] = useState(false);
+  const [saveOutputName, setSaveOutputName] = useState('');
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.stacks', 30);
   const [stats, setStats] = useState<StackStats | null>(null);
   const [serverIssues, setServerIssues] = useState<YamlIssue[]>([]);
   const [validation, setValidation] = useState<{ valid: boolean; name?: string | null; serviceCount: number } | null>(null);
+
+  const dirty = selected !== null && (yaml !== original || envText !== originalEnv);
 
   const validateYaml = useCallback((next: string) => {
     api.validateStack(next)
@@ -2542,6 +3012,10 @@ function StacksView({ notify }: { notify: Notify }) {
         setValidation({ valid: result.valid, name: result.name, serviceCount: result.serviceCount });
       })
       .catch(() => undefined);
+  }, []);
+
+  const loadSecrets = useCallback((stackName: string) => {
+    api.stackSecrets(stackName).then(setSecrets).catch(() => setSecrets([]));
   }, []);
 
   const load = useCallback(() => {
@@ -2556,31 +3030,71 @@ function StacksView({ notify }: { notify: Notify }) {
     return () => window.clearInterval(timer);
   }, [load, refresh]);
 
-  const open = useCallback(
+  const openNow = useCallback(
     async (name: string) => {
       try {
         const result = await api.stack(name);
         setSelected(name);
         setYaml(result.yaml);
         setOriginal(result.yaml);
-        setShowDiff(false);
+        setEnvText(result.env ?? '');
+        setOriginalEnv(result.env ?? '');
+        setEditorTab('yaml');
         setServerIssues([]);
-        api.stackStats(name).then(setStats).catch(() => setStats(null));
+        api.stackStats(name, activeHost).then(setStats).catch(() => setStats(null));
+        loadSecrets(name);
         validateYaml(result.yaml);
       } catch (error) {
         notify((error as Error).message, 'error');
       }
     },
-    [notify]
+    [activeHost, loadSecrets, notify, validateYaml]
   );
+
+  const requestOpen = useCallback(
+    (name: string) => {
+      if (name === selected) return;
+      if (dirty) {
+        setPendingSwitch(name);
+        return;
+      }
+      void openNow(name);
+    },
+    [dirty, openNow, selected]
+  );
+
+  useEffect(() => {
+    if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => setStats(null));
+  }, [activeHost, selected]);
+
+  useEffect(() => {
+    if (requestedStack) {
+      void openNow(requestedStack);
+      onConsumedRequestedStack?.();
+    }
+  }, [requestedStack, openNow, onConsumedRequestedStack]);
+
+  const runStackOp = async (label: string, fn: () => Promise<unknown>, successMsg: string) => {
+    setBusyAction(label);
+    try {
+      await fn();
+      load();
+      if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
+      notify(successMsg, 'success');
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Compose stacks"
         icon="layers"
-        subtitle="Compose files stored on disk so manual docker compose stays compatible."
-        info="Each stack is a docker-compose.yaml plus an optional encrypted .env. Deploy recreates only the services whose image changed; the auto-updater can pull, health-guard for 25s and roll back on failure."
+        subtitle="Compose files and .env stored on disk so manual docker compose stays compatible."
+        info="Each stack is a compose.yaml plus an optional .env and encrypted Vault secrets (${VAULT:NAME}). Deploy recreates only services whose image changed on the selected Docker host."
         actions={
           <>
             <RefreshControl value={refresh} onChange={setRefresh} />
@@ -2596,11 +3110,11 @@ function StacksView({ notify }: { notify: Notify }) {
             <button
               key={stack.name}
               type="button"
-              onClick={() => open(stack.name)}
+              onClick={() => requestOpen(stack.name)}
               className={classNames('flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm', selected === stack.name ? 'bg-accent-muted/40' : 'hover:bg-ink-800/60')}
             >
-              <Icon name="layers" className="h-4 w-4 text-slate-400" />
-              <span className="truncate">{stack.name}</span>
+              <Icon name="layers" className="h-4 w-4 shrink-0 text-slate-400" />
+              <span className="min-w-0 flex-1 truncate">{stack.name}</span>
               <StatusPill status={stack.state} />
               {stack.autoUpdateEnabled && <span className="badge border border-cyan-800/60 bg-cyan-950/60 text-cyan-300">auto</span>}
             </button>
@@ -2608,28 +3122,62 @@ function StacksView({ notify }: { notify: Notify }) {
           {stacks.length === 0 && <div className="p-4 text-sm text-slate-400">No stacks yet. Create one or import a compose file.</div>}
         </div>
 
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           {selected ? (
             <Section
-              title={selected}
-              info="Deploy applies the YAML. start/stop/restart/down/update map to docker compose subcommands. Live diff compares your edits against the file on disk."
+              title={
+                <span className="flex flex-wrap items-center gap-2">
+                  <span>{selected}</span>
+                  {dirty && <span className="badge border border-amber-800/60 bg-amber-950/60 text-amber-300">unsaved</span>}
+                </span>
+              }
+              info="Deploy applies the YAML on the active Docker host. start/stop/restart/down/update map to docker compose subcommands. Use .env & Vault secrets for environment configuration."
               actions={
                 <>
-                  <button className="btn-primary px-2 py-1 text-xs" onClick={async () => { await api.deployStack(selected); load(); notify('Deploy requested', 'success'); }}>
-                    <Icon name="rocket" className="h-3.5 w-3.5" /> Deploy
+                  <button
+                    className="btn-primary px-2 py-1 text-xs"
+                    disabled={busyAction !== null}
+                    onClick={() => void runStackOp('deploy', () => api.deployStack(selected, activeHost), `Deployed ${selected}`)}
+                  >
+                    <Icon name="rocket" className="h-3.5 w-3.5" /> {busyAction === 'deploy' ? 'Deploying…' : 'Deploy'}
                   </button>
-                  {(['start', 'stop', 'restart', 'down', 'update'] as const).map((action) => (
-                    <button key={action} className="btn-ghost px-2 py-1 text-xs" onClick={async () => { await api.stackAction(selected, action); load(); }}>
-                      {action}
+                  {(['start', 'stop', 'restart', 'update'] as const).map((action) => (
+                    <button
+                      key={action}
+                      className="btn-ghost px-2 py-1 text-xs"
+                      disabled={busyAction !== null}
+                      onClick={() => void runStackOp(action, () => api.stackAction(selected, action, activeHost), `Stack ${selected}: ${action} completed`)}
+                    >
+                      {busyAction === action ? `${action}…` : action}
                     </button>
                   ))}
-                  <button className="btn-ghost px-2 py-1 text-xs" onClick={() => setShowDiff((value) => !value)}>
-                    <Icon name={showDiff ? 'pencil' : 'panels'} className="h-3.5 w-3.5" /> {showDiff ? 'Edit YAML' : 'Live diff'}
-                  </button>
+                  <ConfirmButton
+                    label="down"
+                    confirmLabel="Confirm down"
+                    busy={busyAction === 'down'}
+                    onConfirm={() => runStackOp('down', () => api.stackAction(selected, 'down', activeHost), `Stack ${selected} torn down`)}
+                  />
                 </>
               }
             >
-              {showDiff ? (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <Tabs
+                  value={editorTab}
+                  onChange={setEditorTab}
+                  tabs={[
+                    { key: 'yaml', label: 'Compose YAML', icon: 'file' },
+                    { key: 'diff', label: 'Live diff', icon: 'panels' },
+                    {
+                      key: 'env',
+                      label: '.env & Vault secrets',
+                      icon: 'key',
+                      badge: secrets.length > 0 ? <span className="badge border border-transparent bg-ink-800 text-slate-300">{secrets.length}</span> : undefined
+                    }
+                  ]}
+                />
+              </div>
+
+              {editorTab === 'diff' && (
                 <pre className="max-h-96 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs">
                   {diffLines(original, yaml).map((line, index) => (
                     <div
@@ -2645,7 +3193,9 @@ function StacksView({ notify }: { notify: Notify }) {
                     </div>
                   ))}
                 </pre>
-              ) : (
+              )}
+
+              {editorTab === 'yaml' && (
                 <YamlEditor
                   value={yaml}
                   onChange={setYaml}
@@ -2657,6 +3207,145 @@ function StacksView({ notify }: { notify: Notify }) {
                 />
               )}
 
+              {editorTab === 'env' && (
+                <div className="space-y-4">
+                  <Field
+                    label={`Stack .env (/data/stacks/${selected}/.env)`}
+                    hint="One KEY=VALUE per line. Reference encrypted secrets with ${VAULT:SECRET_NAME}. Saved together with compose.yaml."
+                  >
+                    <textarea
+                      className="input h-44 font-mono text-xs"
+                      value={envText}
+                      onChange={(e) => setEnvText(e.target.value)}
+                      placeholder={'TZ=UTC\nDB_PASSWORD=${VAULT:DB_PASSWORD}'}
+                      spellCheck={false}
+                    />
+                  </Field>
+
+                  <div className="rounded-lg border border-ink-800 bg-ink-900/50 p-3 space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Icon name="lock" className="h-4 w-4 text-accent" />
+                      <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-200">Encrypted Vault secrets</h4>
+                      <InfoTip label="Vault secrets">
+                        Secrets are encrypted at rest with AES-256-GCM and injected into containers in memory only.
+                        Values are write-only and never returned to the browser. Stack-scoped secrets override global
+                        secrets of the same name for this stack.
+                      </InfoTip>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto]">
+                      <input
+                        className="input font-mono text-xs"
+                        placeholder="SECRET_NAME"
+                        value={secretName}
+                        onChange={(e) => setSecretName(e.target.value)}
+                        aria-label="Vault secret name"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                      />
+                      <input
+                        className="input font-mono text-xs"
+                        type="password"
+                        placeholder="Secret value (write-only)"
+                        value={secretValue}
+                        onChange={(e) => setSecretValue(e.target.value)}
+                        aria-label="Vault secret value"
+                      />
+                      <select
+                        className="input text-xs"
+                        value={secretScope}
+                        onChange={(e) => setSecretScope(e.target.value as 'stack' | 'global')}
+                        aria-label="Secret scope"
+                      >
+                        <option value="stack">This stack ({selected})</option>
+                        <option value="global">Global</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="btn-primary px-3 py-1.5 text-xs"
+                        disabled={savingSecret || !secretName.trim() || !secretValue}
+                        onClick={async () => {
+                          setSavingSecret(true);
+                          try {
+                            await api.saveSecret(secretName.trim(), secretValue, secretScope === 'stack' ? selected : undefined);
+                            setSecretName('');
+                            setSecretValue('');
+                            loadSecrets(selected);
+                            notify('Secret saved in encrypted vault', 'success');
+                          } catch (error) {
+                            notify((error as Error).message, 'error');
+                          } finally {
+                            setSavingSecret(false);
+                          }
+                        }}
+                      >
+                        <Icon name="plus" className="h-3.5 w-3.5" /> {savingSecret ? 'Saving…' : 'Save secret'}
+                      </button>
+                    </div>
+
+                    <div className="divide-y divide-ink-800/70 rounded-lg border border-ink-800">
+                      {secrets.map((sec) => {
+                        const refToken = `\${VAULT:${sec.name}}`;
+                        return (
+                          <div key={`${sec.scope}-${sec.stack ?? 'g'}-${sec.name}`} className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+                            <code className="font-mono text-slate-200">{sec.name}</code>
+                            <span className={classNames(
+                              'badge border text-[10px]',
+                              sec.scope === 'stack'
+                                ? 'border-cyan-800/60 bg-cyan-950/60 text-cyan-300'
+                                : 'border-ink-700 bg-ink-800 text-slate-300'
+                            )}>
+                              {sec.scope === 'stack' ? `stack: ${sec.stack}` : 'global'}
+                            </span>
+                            <div className="ml-auto flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                className="btn-ghost px-2 py-0.5 text-[11px]"
+                                onClick={() => {
+                                  setEnvText((prev) => `${prev ? `${prev.replace(/\n$/, '')}\n` : ''}${sec.name}=${refToken}\n`);
+                                  notify(`Appended ${sec.name}=${refToken} to .env`, 'success');
+                                }}
+                                title="Insert into .env"
+                              >
+                                + .env
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost px-2 py-0.5 text-[11px]"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(refToken);
+                                  notify(`Copied ${refToken}`, 'success');
+                                }}
+                                title={`Copy ${refToken}`}
+                              >
+                                <Icon name="copy" className="h-3 w-3" /> Copy ref
+                              </button>
+                              <ConfirmButton
+                                label="Delete"
+                                confirmLabel="Delete secret"
+                                onConfirm={async () => {
+                                  try {
+                                    await api.deleteSecret(sec.name, sec.scope === 'stack' ? sec.stack ?? selected : undefined);
+                                    loadSecrets(selected);
+                                    notify(`Deleted secret ${sec.name}`, 'success');
+                                  } catch (error) {
+                                    notify((error as Error).message, 'error');
+                                  }
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {secrets.length === 0 && (
+                        <div className="px-3 py-3 text-xs text-slate-400">
+                          No vault secrets saved yet. Add one above and reference it as <code>${'{VAULT:NAME}'}</code>.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <button className="btn-primary px-3 py-1.5 text-xs" onClick={async () => {
                   const issues = mergeIssues(serverIssues, lintEnums(yaml));
@@ -2666,11 +3355,12 @@ function StacksView({ notify }: { notify: Notify }) {
                     return;
                   }
                   try {
-                    await api.saveStack(selected, { yaml });
+                    await api.saveStack(selected, { yaml, env: envText });
                     setOriginal(yaml);
+                    setOriginalEnv(envText);
                     load();
-                    if (selected) api.stackStats(selected).then(setStats).catch(() => undefined);
-                    notify('Stack saved', 'success');
+                    if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
+                    notify('Stack and .env saved', 'success');
                   } catch (error) {
                     notify((error as Error).message, 'error');
                   }
@@ -2680,7 +3370,19 @@ function StacksView({ notify }: { notify: Notify }) {
                 <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => validateYaml(yaml)}>
                   <Icon name="shieldCheck" className="h-3.5 w-3.5" /> Validate
                 </button>
-                <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => { const result = await api.stack(selected); setYaml(result.yaml); setOriginal(result.yaml); validateYaml(result.yaml); notify('Reloaded from disk'); }}>
+                <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => {
+                  try {
+                    const result = await api.stack(selected);
+                    setYaml(result.yaml);
+                    setOriginal(result.yaml);
+                    setEnvText(result.env ?? '');
+                    setOriginalEnv(result.env ?? '');
+                    validateYaml(result.yaml);
+                    notify('Reloaded from disk');
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  }
+                }}>
                   <Icon name="refreshCw" className="h-3.5 w-3.5" /> Reload
                 </button>
                 {validation && (
@@ -2693,19 +3395,42 @@ function StacksView({ notify }: { notify: Notify }) {
                   className="ml-auto"
                   label="Delete stack"
                   confirmLabel="Delete permanently"
-                  onConfirm={async () => { await api.deleteStack(selected); setSelected(null); load(); notify('Stack deleted', 'success'); }}
+                  onConfirm={async () => {
+                    try {
+                      await api.deleteStack(selected);
+                      setSelected(null);
+                      load();
+                      notify('Stack deleted', 'success');
+                    } catch (error) {
+                      notify((error as Error).message, 'error');
+                    }
+                  }}
                 />
               </div>
 
-              <StackStatsPanel stats={stats} notify={notify} refresh={() => { if (selected) api.stackStats(selected).then(setStats).catch(() => undefined); }} />
+              <StackStatsPanel
+                stats={stats}
+                activeHost={activeHost}
+                inspect={inspect}
+                openTerminal={openTerminal}
+                refresh={() => { if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => undefined); }}
+              />
 
               <AutoUpdateConfig
                 stack={stacks.find((s) => s.name === selected)}
-                onSave={async (payload) => { await api.setAutoUpdate(selected, payload); load(); notify('Auto-update saved', 'success'); }}
+                onSave={async (payload) => {
+                  try {
+                    await api.setAutoUpdate(selected, payload);
+                    load();
+                    notify('Auto-update saved', 'success');
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  }
+                }}
               />
             </Section>
           ) : (
-            <EmptyState icon="layers" title="Select a stack" hint="Pick a stack on the left to edit its YAML, deploy it and configure auto-updates." />
+            <EmptyState icon="layers" title="Select a stack" hint="Pick a stack on the left to edit its YAML, .env and Vault secrets, deploy it and configure auto-updates." />
           )}
 
           <Section
@@ -2716,15 +3441,106 @@ function StacksView({ notify }: { notify: Notify }) {
               <textarea className="input h-20 font-mono text-xs" value={converterInput} onChange={(e) => setConverterInput(e.target.value)} />
             </Field>
             <div className="mt-2 flex flex-wrap gap-2">
-              <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => setConverterOutput((await api.convertDockerRun(converterInput)).yaml)}>→ Compose</button>
-              <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => setConverterOutput(await api.convertToK8s({ source: converterOutput }))}>Compose → K8s</button>
-              <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => setK8sOutput(await api.convertToK8s({ name: selected ?? '' }))}>Export selected stack</button>
+              <button className="btn-ghost px-3 py-1.5 text-xs" onClick={async () => {
+                try { setConverterOutput((await api.convertDockerRun(converterInput)).yaml); }
+                catch (e) { notify((e as Error).message, 'error'); }
+              }}>→ Compose</button>
+              <button className="btn-ghost px-3 py-1.5 text-xs" disabled={!converterOutput.trim()} onClick={async () => {
+                try { setConverterOutput(await api.convertToK8s({ source: converterOutput })); }
+                catch (e) { notify((e as Error).message, 'error'); }
+              }}>Compose → K8s</button>
+              <button className="btn-ghost px-3 py-1.5 text-xs" disabled={!selected} onClick={async () => {
+                if (!selected) return;
+                try { setK8sOutput(await api.convertToK8s({ name: selected })); }
+                catch (e) { notify((e as Error).message, 'error'); }
+              }}>Export selected stack</button>
+              {converterOutput && (
+                <>
+                  <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => {
+                    void navigator.clipboard?.writeText(converterOutput);
+                    notify('Output copied', 'success');
+                  }}>
+                    <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+                  </button>
+                  {converterOutput.includes('services:') && (
+                    <button className="btn-primary px-3 py-1.5 text-xs" onClick={() => { setSaveOutputName(''); setSaveOutputOpen(true); }}>
+                      <Icon name="plus" className="h-3.5 w-3.5" /> Save as stack
+                    </button>
+                  )}
+                </>
+              )}
             </div>
             <pre className="mt-2 max-h-60 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs text-slate-300">{converterOutput || '// output appears here'}</pre>
-            {k8sOutput && <pre className="mt-2 max-h-60 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs text-slate-300">{k8sOutput}</pre>}
+            {k8sOutput && (
+              <div className="mt-2 space-y-1">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Kubernetes manifest ({selected})</span>
+                  <button type="button" className="btn-ghost px-2 py-0.5 text-[11px]" onClick={() => {
+                    void navigator.clipboard?.writeText(k8sOutput);
+                    notify('Manifest copied', 'success');
+                  }}>
+                    <Icon name="copy" className="h-3 w-3" /> Copy
+                  </button>
+                </div>
+                <pre className="max-h-60 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs text-slate-300">{k8sOutput}</pre>
+              </div>
+            )}
           </Section>
         </div>
       </div>
+
+      {pendingSwitch && (
+        <Modal title="Unsaved changes" onClose={() => setPendingSwitch(null)}>
+          <p className="text-sm text-slate-300">
+            Stack <code>{selected}</code> has unsaved YAML or <code>.env</code> edits. Discard them and open{' '}
+            <code>{pendingSwitch}</code>?
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button className="btn-ghost" onClick={() => setPendingSwitch(null)}>Stay here</button>
+            <button
+              className="btn-primary"
+              onClick={() => {
+                const target = pendingSwitch;
+                setPendingSwitch(null);
+                void openNow(target);
+              }}
+            >
+              Discard &amp; switch
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {saveOutputOpen && (
+        <Modal title="Save converted Compose as stack" onClose={() => setSaveOutputOpen(false)}>
+          <div className="space-y-3">
+            <Field label="Stack name" hint="Lowercase letters, digits and dashes.">
+              <input className="input" value={saveOutputName} onChange={(e) => setSaveOutputName(e.target.value)} placeholder="converted-stack" />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button className="btn-ghost" onClick={() => setSaveOutputOpen(false)}>Cancel</button>
+              <button
+                className="btn-primary"
+                disabled={!saveOutputName.trim()}
+                onClick={async () => {
+                  try {
+                    const name = saveOutputName.trim();
+                    await api.saveStack(name, { yaml: converterOutput });
+                    setSaveOutputOpen(false);
+                    load();
+                    void openNow(name);
+                    notify(`Saved stack ${name}`, 'success');
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  }
+                }}
+              >
+                Save stack
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {newOpen && (
         <Modal title="New stack" onClose={() => setNewOpen(false)}>
@@ -2738,10 +3554,14 @@ function StacksView({ notify }: { notify: Notify }) {
                 className="btn-primary"
                 disabled={!newName.trim()}
                 onClick={async () => {
-                  await api.saveStack(newName, { yaml: `name: ${newName}\nservices:\n  app:\n    image: nginx:latest\n    ports:\n      - "8080:80"\n` });
-                  setNewOpen(false);
-                  load();
-                  void open(newName);
+                  try {
+                    await api.saveStack(newName.trim(), { yaml: `name: ${newName.trim()}\nservices:\n  app:\n    image: nginx:latest\n    ports:\n      - "8080:80"\n` });
+                    setNewOpen(false);
+                    load();
+                    void openNow(newName.trim());
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  }
                 }}
               >
                 Create
@@ -2761,7 +3581,17 @@ function StacksView({ notify }: { notify: Notify }) {
               <button
                 className="btn-primary"
                 disabled={!importName.trim() || !importUrl.trim()}
-                onClick={async () => { await api.importStack(importName, importUrl); setImportOpen(false); load(); notify('Import requested', 'success'); }}
+                onClick={async () => {
+                  try {
+                    await api.importStack(importName.trim(), importUrl.trim());
+                    setImportOpen(false);
+                    load();
+                    void openNow(importName.trim());
+                    notify('Stack imported', 'success');
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  }
+                }}
               >
                 Import
               </button>
@@ -2796,7 +3626,19 @@ function intervalHuman(minutes: number): string {
 }
 
 /** Per-stack operational stats: state, counters and a per-service container breakdown (expandable). */
-function StackStatsPanel({ stats, notify, refresh }: { stats: StackStats | null; notify: Notify; refresh: () => void }) {
+function StackStatsPanel({
+  stats,
+  activeHost,
+  inspect,
+  openTerminal,
+  refresh
+}: {
+  stats: StackStats | null;
+  activeHost?: number;
+  inspect: (id: string, name?: string) => void;
+  openTerminal: OpenTerminal;
+  refresh: () => void;
+}) {
   if (!stats) return null;
   const t = stats.totals;
   const issues = stats.services.reduce((sum, svc) => sum + svc.networkRxErrors + svc.networkTxErrors + svc.networkRxDropped + svc.networkTxDropped, 0);
@@ -2844,6 +3686,18 @@ function StackStatsPanel({ stats, notify, refresh }: { stats: StackStats | null;
             title={<span className="flex items-center gap-2">{svc.name} <StatusPill status={svc.state} /></span>}
             hint={svc.image ?? undefined}
           >
+            {svc.state !== 'missing' && (
+              <div className="mb-2 flex flex-wrap gap-1.5">
+                <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => inspect(svc.container, svc.container)}>
+                  <Icon name="panels" className="h-3.5 w-3.5" /> Inspect &amp; logs
+                </button>
+                {svc.state === 'running' && (
+                  <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(svc.container, api.execUrl(svc.container, '/bin/sh', activeHost))}>
+                    <Icon name="terminal" className="h-3.5 w-3.5" /> Exec shell
+                  </button>
+                )}
+              </div>
+            )}
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <MetricRow label="Container" value={<span className="font-mono text-[11px]">{svc.container}</span>} />
@@ -2993,15 +3847,20 @@ function ContainersView({
   activeHost,
   notify,
   openTerminal,
-  inspect
+  inspect,
+  setView
 }: {
   activeHost?: number;
   notify: Notify;
   openTerminal: OpenTerminal;
-  inspect: (id: string) => void;
+  inspect: (id: string, name?: string) => void;
+  setView: (v: ViewKey) => void;
 }) {
   const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
   const [query, setQuery] = useState('');
+  const [stateFilter, setStateFilter] = useState<'all' | 'running' | 'stopped' | 'paused'>('all');
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.containers', 5);
@@ -3011,13 +3870,75 @@ function ContainersView({
   }, [activeHost, notify]);
 
   useEffect(() => {
+    setSelected(new Set());
+  }, [activeHost]);
+
+  useEffect(() => {
     load();
     if (refresh <= 0) return undefined;
     const timer = window.setInterval(load, refresh * 1000);
     return () => window.clearInterval(timer);
   }, [load, refresh]);
 
-  const filtered = containers.filter((c) => `${containerName(c)} ${c.Image}`.toLowerCase().includes(query.toLowerCase()));
+  const counts = useMemo(() => {
+    let running = 0;
+    let paused = 0;
+    let stopped = 0;
+    for (const c of containers) {
+      const st = c.State.toLowerCase();
+      if (st === 'running') running += 1;
+      else if (st === 'paused') paused += 1;
+      else stopped += 1;
+    }
+    return { all: containers.length, running, paused, stopped };
+  }, [containers]);
+
+  const filtered = containers.filter((c) => {
+    const st = c.State.toLowerCase();
+    if (stateFilter === 'running' && st !== 'running') return false;
+    if (stateFilter === 'paused' && st !== 'paused') return false;
+    if (stateFilter === 'stopped' && (st === 'running' || st === 'paused')) return false;
+    return `${containerName(c)} ${c.Image}`.toLowerCase().includes(query.toLowerCase());
+  });
+
+  const allFilteredSelected = filtered.length > 0 && filtered.every((c) => selected.has(c.Id));
+  const toggleOne = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const toggleAllFiltered = (checked: boolean) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const c of filtered) {
+        if (checked) next.add(c.Id);
+        else next.delete(c.Id);
+      }
+      return next;
+    });
+
+  const runBulk = async (action: 'start' | 'stop' | 'restart' | 'remove') => {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    setBulkBusy(true);
+    let ok = 0;
+    const errors: string[] = [];
+    for (const id of ids) {
+      try {
+        await api.containerAction(id, action, activeHost);
+        ok += 1;
+      } catch (error) {
+        errors.push((error as Error).message);
+      }
+    }
+    setBulkBusy(false);
+    setSelected(new Set());
+    load();
+    if (errors.length === 0) notify(`${action}: completed for ${ok} container${ok === 1 ? '' : 's'}`, 'success');
+    else notify(`${action}: ${ok} succeeded, ${errors.length} failed (${errors[0]})`, 'error');
+  };
 
   const act = async (id: string, action: string) => {
     setBusyId(id);
@@ -3033,7 +3954,7 @@ function ContainersView({
 
   const actions = (container: DockerContainerSummary, compact: boolean) => (
     <div className={classNames('flex flex-wrap gap-1', compact ? '' : 'justify-end')}>
-      <button className="btn-ghost px-2 py-1 text-xs" onClick={() => inspect(container.Id)}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
+      <button className="btn-ghost px-2 py-1 text-xs" onClick={() => inspect(container.Id, containerName(container))}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
       <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
       <button className="btn-ghost px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, 'restart')}><Icon name="rotateCw" className="h-3.5 w-3.5" /> Restart</button>
       <button className="btn-ghost px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, container.State === 'running' ? 'stop' : 'start')}>
@@ -3055,24 +3976,78 @@ function ContainersView({
         title="Containers"
         icon="box"
         subtitle="Everything running on the selected host."
-        info="Use Inspect for live CPU/RAM, network and a file browser, Exec for a shell, and the action buttons to restart, stop, start or remove. On mobile, swipe a card right for start/stop & restart or left for exec & remove."
+        info="Click any container name to open Overview, Stats, Logs and Files. Select multiple containers for bulk start/stop/restart/remove. On mobile, swipe a card right for start/stop & restart or left for exec & remove."
         actions={
           <>
             <RefreshControl value={refresh} onChange={setRefresh} />
             <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
+            <button className="btn-primary" onClick={() => setView('images')} title="Pick an image to run a new container">
+              <Icon name="plus" className="h-4 w-4" /> <span className="hidden sm:inline">Run image</span>
+            </button>
           </>
         }
       />
 
-      <div className="relative">
-        <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-        <input className="input pl-9" placeholder="Filter by name or image…" value={query} onChange={(e) => setQuery(e.target.value)} />
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[14rem] flex-1">
+          <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input data-search-input className="input pl-9" placeholder="Filter by name or image…" value={query} onChange={(e) => setQuery(e.target.value)} />
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {([
+            ['all', `All (${counts.all})`],
+            ['running', `Running (${counts.running})`],
+            ['stopped', `Stopped (${counts.stopped})`],
+            ['paused', `Paused (${counts.paused})`]
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setStateFilter(key)}
+              className={classNames(
+                'rounded-full border px-3 py-1 text-xs transition-colors',
+                stateFilter === key
+                  ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
+                  : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
+
+      {selected.size > 0 && (
+        <div className="card flex flex-wrap items-center gap-2 border-accent-soft/40 p-3">
+          <span className="text-sm font-medium">{selected.size} selected</span>
+          <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setSelected(new Set())}>Clear</button>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkBusy} onClick={() => void runBulk('start')}><Icon name="play" className="h-3.5 w-3.5" /> Start</button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkBusy} onClick={() => void runBulk('stop')}><Icon name="stopCircle" className="h-3.5 w-3.5" /> Stop</button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkBusy} onClick={() => void runBulk('restart')}><Icon name="rotateCw" className="h-3.5 w-3.5" /> Restart</button>
+            <ConfirmButton
+              label={`Remove (${selected.size})`}
+              confirmLabel={`Remove ${selected.size} container${selected.size === 1 ? '' : 's'}`}
+              busy={bulkBusy}
+              onConfirm={() => runBulk('remove')}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="card hidden overflow-x-auto p-0 md:block">
         <table className="w-full text-sm">
           <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
             <tr className="border-b border-ink-800">
+              <th className="w-8 px-3 py-2">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 rounded border-ink-600 bg-ink-900 accent-sky-500"
+                  checked={allFilteredSelected}
+                  onChange={(e) => toggleAllFiltered(e.target.checked)}
+                  aria-label="Select all containers"
+                />
+              </th>
               <th className="px-3 py-2">Name</th>
               <th className="px-3 py-2">Image</th>
               <th className="px-3 py-2">State</th>
@@ -3087,6 +4062,15 @@ function ContainersView({
             {filtered.map((container) => (
               <Fragment key={container.Id}>
                 <tr className="table-row">
+                  <td className="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 rounded border-ink-600 bg-ink-900 accent-sky-500"
+                      checked={selected.has(container.Id)}
+                      onChange={() => toggleOne(container.Id)}
+                      aria-label={`Select ${containerName(container)}`}
+                    />
+                  </td>
                   <td className="px-3 py-2 font-medium">
                     <div className="flex items-start gap-1.5">
                       <button
@@ -3097,7 +4081,9 @@ function ContainersView({
                       >
                         <Icon name={expanded === container.Id ? 'chevronDown' : 'chevronRight'} className="h-3.5 w-3.5" />
                       </button>
-                      <span className="min-w-0 truncate">{containerName(container)}</span>
+                      <button type="button" className="min-w-0 truncate text-left hover:text-accent" onClick={() => inspect(container.Id, containerName(container))}>
+                        {containerName(container)}
+                      </button>
                     </div>
                   </td>
                   <td className="px-3 py-2 text-slate-400">{container.Image}</td>
@@ -3117,7 +4103,7 @@ function ContainersView({
                 </tr>
                 {expanded === container.Id && (
                   <tr className="bg-ink-900/40">
-                    <td colSpan={8} className="px-3 py-3">
+                    <td colSpan={9} className="px-3 py-3">
                       <ContainerStatsPanel id={container.Id} hostId={activeHost} ports={containerPorts(container)} created={container.Created} sizeRwBytes={container.SizeRw} />
                     </td>
                   </tr>
@@ -3125,7 +4111,7 @@ function ContainersView({
               </Fragment>
             ))}
             {filtered.length === 0 && (
-              <tr><td colSpan={8} className="px-3 py-8 text-center text-slate-400">No containers match.</td></tr>
+              <tr><td colSpan={9} className="px-3 py-8 text-center text-slate-400">No containers match.</td></tr>
             )}
           </tbody>
         </table>
@@ -3143,10 +4129,17 @@ function ContainersView({
             onRemove={() => act(container.Id, 'remove')}
           >
             <div className="flex items-center gap-2">
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-medium">{containerName(container)}</div>
+              <input
+                type="checkbox"
+                className="h-4 w-4 shrink-0 rounded border-ink-600 bg-ink-900 accent-sky-500"
+                checked={selected.has(container.Id)}
+                onChange={() => toggleOne(container.Id)}
+                aria-label={`Select ${containerName(container)}`}
+              />
+              <button type="button" className="min-w-0 flex-1 text-left" onClick={() => inspect(container.Id, containerName(container))}>
+                <div className="truncate text-sm font-medium hover:text-accent">{containerName(container)}</div>
                 <div className="truncate text-xs text-slate-400">{container.Image}</div>
-              </div>
+              </button>
               <StatusPill status={container.State} />
             </div>
             <div className="text-[11px] text-slate-400">{container.Status}</div>
@@ -3580,39 +4573,99 @@ function ContainerStatsPanel({
 
 function ContainerInspector({
   id,
+  name,
   hostId,
   onClose,
   notify,
-  openTerminal
+  openTerminal,
+  onOpenStack
 }: {
   id: string;
+  name?: string;
   hostId?: number;
   onClose: () => void;
   notify: Notify;
   openTerminal: OpenTerminal;
+  onOpenStack?: (stackName: string) => void;
 }) {
-  const [tab, setTab] = useState<'stats' | 'logs' | 'files'>('stats');
+  const [tab, setTab] = useState<'overview' | 'stats' | 'logs' | 'files'>('overview');
+  const [inspectData, setInspectData] = useState<Record<string, unknown> | null>(null);
+  const [revealedEnv, setRevealedEnv] = useState<Set<string>>(new Set());
   const [shell, setShell] = useState('/bin/sh');
   const [logs, setLogs] = useState<{ stream: string; line: string }[]>([]);
+  const [pausedLogs, setPausedLogs] = useState<{ stream: string; line: string }[]>([]);
+  const [logsPaused, setLogsPaused] = useState(false);
+  const logsPausedRef = useRef(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [logTail, setLogTail] = useState(300);
   const [filter, setFilter] = useState('');
+  const logBoxRef = useRef<HTMLPreElement | null>(null);
   const [path, setPath] = useState('/');
   const [entries, setEntries] = useState<TarEntryInfo[]>([]);
+  const [filesLoaded, setFilesLoaded] = useState(false);
+  const [fileModal, setFileModal] = useState<{
+    path: string;
+    dir: string;
+    fileName: string;
+    text?: string;
+    binary: boolean;
+    tooLarge?: boolean;
+    size: number;
+    dirty: boolean;
+    saving: boolean;
+  } | null>(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const fileUploadRef = useRef<HTMLInputElement | null>(null);
+  const [exportModal, setExportModal] = useState<{ yaml: string; name: string; saving: boolean } | null>(null);
   const [cves, setCves] = useState<CveFinding[]>([]);
   const [scanning, setScanning] = useState(false);
   const [logTimestamps, setLogTimestamps] = usePersistentState<boolean>('ehdm.logs.timestamps', true);
 
+  logsPausedRef.current = logsPaused;
+
+  useEffect(() => {
+    setInspectData(null);
+    setRevealedEnv(new Set());
+    setCves([]);
+    setFilesLoaded(false);
+    setEntries([]);
+    setPath('/');
+    api.container(id, hostId).then(setInspectData).catch(() => undefined);
+  }, [id, hostId]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !fileModal && !exportModal) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, fileModal, exportModal]);
+
   useEffect(() => {
     if (tab !== 'logs') return undefined;
-    const source = new EventSource(api.logsUrl(id, 300, logTimestamps, hostId), { withCredentials: true });
+    setLogs([]);
+    setPausedLogs([]);
+    const source = new EventSource(api.logsUrl(id, logTail, logTimestamps, hostId), { withCredentials: true });
     source.onmessage = (event) => {
       try {
-        setLogs((prev) => [...prev, JSON.parse(event.data) as { stream: string; line: string }].slice(-500));
+        const entry = JSON.parse(event.data) as { stream: string; line: string };
+        if (logsPausedRef.current) {
+          setPausedLogs((prev) => [...prev, entry].slice(-500));
+        } else {
+          setLogs((prev) => [...prev, entry].slice(-2000));
+        }
       } catch {
         /* ignore */
       }
     };
     return () => source.close();
-  }, [id, hostId, tab, logTimestamps]);
+  }, [id, hostId, tab, logTail, logTimestamps]);
+
+  useEffect(() => {
+    if (tab === 'logs' && autoScroll && !logsPaused && logBoxRef.current) {
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+    }
+  }, [logs, tab, autoScroll, logsPaused]);
 
   const loadFiles = useCallback(
     (target: string) => {
@@ -3624,11 +4677,53 @@ function ContainerInspector({
             )
           );
           setPath(target);
+          setFilesLoaded(true);
         })
         .catch((e) => notify((e as Error).message, 'error'));
     },
     [id, hostId, notify]
   );
+
+  useEffect(() => {
+    if (tab === 'files' && !filesLoaded) loadFiles('/');
+  }, [tab, filesLoaded, loadFiles]);
+
+  const openFile = async (fullPath: string) => {
+    const clean = fullPath.startsWith('/') ? fullPath : `/${fullPath}`;
+    const lastSlash = clean.lastIndexOf('/');
+    const dir = lastSlash <= 0 ? '/' : clean.slice(0, lastSlash);
+    const fileName = clean.slice(lastSlash + 1);
+    try {
+      const res = await api.readArchiveFileText(id, clean, hostId);
+      setFileModal({
+        path: clean,
+        dir,
+        fileName,
+        text: res.text,
+        binary: res.binary,
+        tooLarge: res.tooLarge,
+        size: res.size,
+        dirty: false,
+        saving: false
+      });
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    }
+  };
+
+  const handleUploadFile = async (file: File) => {
+    setUploadingFile(true);
+    try {
+      await api.uploadArchiveFile(id, path, file.name, file, hostId);
+      notify(`Uploaded ${file.name} to ${path}`, 'success');
+      loadFiles(path);
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setUploadingFile(false);
+      if (fileUploadRef.current) fileUploadRef.current.value = '';
+    }
+  };
 
   const visibleLogs = logs.filter((entry) => {
     if (!filter) return true;
@@ -3639,42 +4734,205 @@ function ContainerInspector({
     }
   });
 
+  const rawName = (inspectData?.Name as string | undefined)?.replace(/^\//, '');
+  const displayName = name || rawName || id.slice(0, 12);
+  const stateObj = inspectData?.State as Record<string, unknown> | undefined;
+  const configObj = inspectData?.Config as Record<string, unknown> | undefined;
+  const hostCfg = inspectData?.HostConfig as Record<string, unknown> | undefined;
+  const netObj = inspectData?.NetworkSettings as Record<string, unknown> | undefined;
+  const mounts = (inspectData?.Mounts as Record<string, unknown>[] | undefined) ?? [];
+  const envList = (configObj?.Env as string[] | undefined) ?? [];
+  const labelsObj = (configObj?.Labels as Record<string, string> | undefined) ?? {};
+  const networksMap = (netObj?.Networks as Record<string, Record<string, unknown>> | undefined) ?? {};
+  const restartPolicy = (hostCfg?.RestartPolicy as { Name?: string; MaximumRetryCount?: number } | undefined)?.Name;
+  const containerState = (stateObj?.Status as string | undefined) ?? undefined;
+  const breadcrumbs = path.split('/').filter(Boolean);
+
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-black/50" onClick={onClose}>
-      <div className="flex h-full w-full max-w-2xl flex-col border-l border-ink-700 bg-ink-900" onClick={(e) => e.stopPropagation()}>
+      <div className="flex h-full w-full max-w-3xl flex-col border-l border-ink-700 bg-ink-900" onClick={(e) => e.stopPropagation()}>
         <div className="flex flex-wrap items-center gap-2 border-b border-ink-800 px-4 py-3">
-          <h2 className="text-sm font-semibold">Container {id.slice(0, 12)}</h2>
-          <div className="ml-auto flex items-center gap-1">
-            <Tabs
-              value={tab}
-              onChange={setTab}
-              tabs={[
-                { key: 'stats', label: 'Stats', icon: 'activity' },
-                { key: 'logs', label: 'Logs', icon: 'terminal' },
-                { key: 'files', label: 'Files', icon: 'folder' }
-              ]}
-            />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2 className="truncate text-sm font-semibold">{displayName}</h2>
+              {containerState && <StatusPill status={containerState} />}
+            </div>
+            <div className="font-mono text-[11px] text-slate-400">{id.slice(0, 12)}</div>
+          </div>
+          <div className="ml-auto flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              className="btn-ghost px-2 py-1 text-xs"
+              onClick={async () => {
+                try {
+                  const res = await api.exportCompose(id, hostId);
+                  setExportModal({ yaml: res.yaml, name: res.name || displayName, saving: false });
+                } catch (error) {
+                  notify((error as Error).message, 'error');
+                }
+              }}
+              title="Export container configuration as Compose YAML"
+            >
+              <Icon name="layers" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Export Compose</span>
+            </button>
             <select className="input w-28 py-1 text-xs" value={shell} onChange={(e) => setShell(e.target.value)} aria-label="Shell to run">
               <option value="/bin/sh">/bin/sh</option>
               <option value="/bin/bash">/bin/bash</option>
               <option value="/bin/ash">/bin/ash</option>
               <option value="/bin/busybox sh">busybox sh</option>
             </select>
-            <button className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(id.slice(0, 12), api.execUrl(id, shell, hostId))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
-            <button className="btn-ghost px-2 py-1 text-xs" onClick={onClose} aria-label="Close inspector"><Icon name="x" className="h-4 w-4" /></button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(displayName, api.execUrl(id, shell, hostId))}>
+              <Icon name="terminal" className="h-3.5 w-3.5" /> Exec
+            </button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={onClose} aria-label="Close inspector">
+              <Icon name="x" className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="w-full pt-1">
+            <Tabs
+              value={tab}
+              onChange={setTab}
+              tabs={[
+                { key: 'overview', label: 'Overview', icon: 'info' },
+                { key: 'stats', label: 'Stats & CVE', icon: 'activity' },
+                { key: 'logs', label: 'Logs', icon: 'terminal' },
+                { key: 'files', label: 'Files', icon: 'folder' }
+              ]}
+            />
           </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4">
+          {tab === 'overview' && (
+            <div className="space-y-4">
+              {!inspectData ? (
+                <Skeleton className="h-40 w-full" />
+              ) : (
+                <>
+                  <div className="rounded-lg border border-ink-800 bg-ink-900/50 p-3">
+                    <MetricRow label="Image" value={<span className="font-mono text-xs">{String(configObj?.Image ?? '—')}</span>} />
+                    <MetricRow label="Created" value={inspectData.Created ? formatRelative(String(inspectData.Created)) : '—'} />
+                    <MetricRow label="Started" value={stateObj?.StartedAt ? formatRelative(String(stateObj.StartedAt)) : '—'} />
+                    <MetricRow label="Restart policy" value={restartPolicy || 'no'} />
+                    <MetricRow label="Working dir" value={<span className="font-mono text-xs">{String(configObj?.WorkingDir || '/')}</span>} />
+                    <MetricRow
+                      label="Entrypoint / Cmd"
+                      value={
+                        <span className="break-all font-mono text-xs">
+                          {[...((configObj?.Entrypoint as string[] | null) ?? []), ...((configObj?.Cmd as string[] | null) ?? [])].join(' ') || '—'}
+                        </span>
+                      }
+                    />
+                  </div>
+
+                  {Object.keys(networksMap).length > 0 && (
+                    <div className="rounded-lg border border-ink-800 bg-ink-900/50 p-3">
+                      <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Networks</h3>
+                      <div className="space-y-1.5 text-xs">
+                        {Object.entries(networksMap).map(([netName, netInfo]) => (
+                          <div key={netName} className="flex flex-wrap items-center gap-2 border-b border-ink-800/60 pb-1 last:border-0">
+                            <span className="font-medium text-slate-200">{netName}</span>
+                            <code className="text-slate-300">{String(netInfo?.IPAddress || 'no IP')}</code>
+                            {Boolean(netInfo?.Gateway) && <span className="text-slate-400">gw {String(netInfo.Gateway)}</span>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <Expand title={`Environment variables (${envList.length})`} hint="sensitive values masked" defaultOpen={envList.length > 0 && envList.length <= 12}>
+                    <div className="space-y-1 font-mono text-xs">
+                      {envList.map((entry) => {
+                        const eq = entry.indexOf('=');
+                        const k = eq >= 0 ? entry.slice(0, eq) : entry;
+                        const v = eq >= 0 ? entry.slice(eq + 1) : '';
+                        const sensitive = isSensitiveEnvKey(k);
+                        const shown = !sensitive || revealedEnv.has(k);
+                        return (
+                          <div key={k} className="flex items-center gap-2 border-b border-ink-800/50 py-1">
+                            <span className="shrink-0 text-sky-300">{k}</span>
+                            <span className="min-w-0 flex-1 break-all text-slate-300">{shown ? v : '••••••••'}</span>
+                            {sensitive && (
+                              <button
+                                type="button"
+                                className="btn-ghost px-1.5 py-0.5 text-[10px]"
+                                onClick={() => setRevealedEnv((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(k)) next.delete(k);
+                                  else next.add(k);
+                                  return next;
+                                })}
+                                aria-label={shown ? `Hide ${k}` : `Reveal ${k}`}
+                              >
+                                <Icon name={shown ? 'eyeOff' : 'eye'} className="h-3 w-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn-ghost px-1.5 py-0.5 text-[10px]"
+                              onClick={() => { void navigator.clipboard?.writeText(v); notify(`Copied ${k}`, 'success'); }}
+                              aria-label={`Copy value of ${k}`}
+                            >
+                              <Icon name="copy" className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                      {envList.length === 0 && <div className="text-slate-400">No environment variables.</div>}
+                    </div>
+                  </Expand>
+
+                  <Expand title={`Mounts & volumes (${mounts.length})`} defaultOpen={mounts.length > 0}>
+                    <div className="space-y-1.5 font-mono text-xs">
+                      {mounts.map((m, idx) => (
+                        <div key={idx} className="flex flex-wrap items-center gap-2 border-b border-ink-800/50 py-1">
+                          <span className="badge border border-ink-700 bg-ink-800 text-[10px] text-slate-300">{String(m.Type ?? 'bind')}</span>
+                          <span className="break-all text-slate-400">{String(m.Source || m.Name || '—')}</span>
+                          <span className="text-slate-400">→</span>
+                          <span className="break-all text-slate-200">{String(m.Destination ?? '—')}</span>
+                          <span className="ml-auto text-[10px] text-slate-400">{m.RW === false ? 'ro' : 'rw'}</span>
+                        </div>
+                      ))}
+                      {mounts.length === 0 && <div className="text-slate-400">No mounts.</div>}
+                    </div>
+                  </Expand>
+
+                  <Expand title={`Labels (${Object.keys(labelsObj).length})`}>
+                    <div className="space-y-1 font-mono text-xs">
+                      {Object.entries(labelsObj).map(([k, v]) => (
+                        <div key={k} className="break-all border-b border-ink-800/50 py-1">
+                          <span className="text-slate-400">{k}</span>=<span className="text-slate-200">{v}</span>
+                        </div>
+                      ))}
+                      {Object.keys(labelsObj).length === 0 && <div className="text-slate-400">No labels.</div>}
+                    </div>
+                  </Expand>
+                </>
+              )}
+            </div>
+          )}
+
           {tab === 'stats' && (
             <div className="space-y-4">
               <ContainerStatsPanel id={id} hostId={hostId} />
-              <button className="btn-ghost w-full" disabled={scanning} onClick={async () => { setScanning(true); try { setCves(await api.cveScan(id, hostId)); } catch (error) { notify((error as Error).message, 'error'); } finally { setScanning(false); } }}>
+              <button className="btn-ghost w-full" disabled={scanning} onClick={async () => {
+                setScanning(true);
+                try {
+                  const found = await api.cveScan(id, hostId);
+                  setCves(found);
+                  notify(`${found.length} CVE finding${found.length === 1 ? '' : 's'}`, found.length ? 'error' : 'success');
+                } catch (error) {
+                  notify((error as Error).message, 'error');
+                } finally {
+                  setScanning(false);
+                }
+              }}>
                 <Icon name="shieldCheck" className="h-4 w-4" /> {scanning ? 'Scanning…' : 'Run agentless CVE scan (OSV.dev)'}
               </button>
               {cves.map((cve) => (
                 <div key={cve.id + cve.package} className="rounded border border-red-900/50 bg-red-950/30 p-2 text-xs">
-                  <span className="text-red-300">{cve.id}</span> {cve.package} {cve.version}
+                  <span className="font-semibold text-red-300">{cve.id}</span> · {cve.package} <span className="text-slate-400">{cve.version}</span>
+                  {cve.summary && <div className="mt-0.5 text-[11px] text-slate-300">{cve.summary}</div>}
                 </div>
               ))}
             </div>
@@ -3683,18 +4941,75 @@ function ContainerInspector({
           {tab === 'logs' && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <input className="input min-w-[12rem] flex-1" placeholder="Filter with text or a regex…" value={filter} onChange={(e) => setFilter(e.target.value)} />
-                <label className="flex items-center gap-1.5 text-xs text-slate-400">
-                  <input type="checkbox" checked={logTimestamps} onChange={(e) => setLogTimestamps(e.target.checked)} />
-                  Show timestamps
-                  <InfoTip label="Timestamps">
-                    Docker prefixes every line with its RFC 3339 timestamp. Turn this off for a cleaner log view.
-                  </InfoTip>
-                </label>
+                <input className="input min-w-[11rem] flex-1" placeholder="Filter with text or a regex…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+                <select className="input w-24 py-1 text-xs" value={logTail} onChange={(e) => setLogTail(Number(e.target.value))} aria-label="Log tail lines">
+                  <option value={100}>100 lines</option>
+                  <option value={300}>300 lines</option>
+                  <option value={1000}>1000 lines</option>
+                  <option value={2000}>2000 lines</option>
+                </select>
               </div>
-              <pre className="max-h-[60vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="flex items-center gap-1.5 text-slate-400">
+                  <input type="checkbox" checked={logTimestamps} onChange={(e) => setLogTimestamps(e.target.checked)} />
+                  Timestamps
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-400">
+                  <input type="checkbox" checked={autoScroll} onChange={(e) => setAutoScroll(e.target.checked)} />
+                  Auto-scroll
+                </label>
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => {
+                    if (logsPaused) {
+                      setLogs((prev) => [...prev, ...pausedLogs].slice(-2000));
+                      setPausedLogs([]);
+                      setLogsPaused(false);
+                    } else {
+                      setLogsPaused(true);
+                    }
+                  }}
+                >
+                  <Icon name={logsPaused ? 'play' : 'stopCircle'} className="h-3.5 w-3.5" />
+                  {logsPaused ? `Resume (${pausedLogs.length})` : 'Pause'}
+                </button>
+                <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => { setLogs([]); setPausedLogs([]); }}>
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(visibleLogs.map((l) => l.line).join('\n'));
+                    notify('Logs copied', 'success');
+                  }}
+                >
+                  <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => downloadTextFile(`${displayName}.log`, visibleLogs.map((l) => l.line).join('\n'))}
+                >
+                  <Icon name="download" className="h-3.5 w-3.5" /> .log
+                </button>
+              </div>
+              <pre
+                ref={logBoxRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+                  if (!nearBottom && autoScroll) setAutoScroll(false);
+                }}
+                className="max-h-[60vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs leading-relaxed"
+              >
                 {visibleLogs.map((entry, index) => (
-                  <div key={index} className={entry.stream === 'stderr' ? 'text-amber-300' : 'text-slate-300'}>{entry.line}</div>
+                  <div key={index} className={entry.stream === 'stderr' ? 'text-amber-300' : 'text-slate-300'}>
+                    {parseAnsiSegments(entry.line).map((seg, i) => (
+                      <span key={i} className={seg.className}>{seg.text}</span>
+                    ))}
+                  </div>
                 ))}
                 {visibleLogs.length === 0 && <span className="text-slate-400">Waiting for log output…</span>}
               </pre>
@@ -3703,25 +5018,174 @@ function ContainerInspector({
 
           {tab === 'files' && (
             <div className="space-y-2">
-              <div className="flex gap-2">
-                <input className="input font-mono text-xs" value={path} onChange={(e) => setPath(e.target.value)} />
-                <button className="btn-ghost" onClick={() => loadFiles(path)}>Browse</button>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  className="input min-w-[10rem] flex-1 font-mono text-xs"
+                  value={path}
+                  onChange={(e) => setPath(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') loadFiles(path); }}
+                />
+                <button type="button" className="btn-ghost" onClick={() => loadFiles(path)}>Browse</button>
+                <input
+                  ref={fileUploadRef}
+                  type="file"
+                  className="hidden"
+                  onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleUploadFile(f); }}
+                />
+                <button type="button" className="btn-primary text-xs" disabled={uploadingFile} onClick={() => fileUploadRef.current?.click()}>
+                  <Icon name="plus" className="h-3.5 w-3.5" /> {uploadingFile ? 'Uploading…' : 'Upload file'}
+                </button>
               </div>
-              <button className="btn-ghost px-2 py-1 text-xs" onClick={() => loadFiles(path === '/' ? '/' : path.split('/').slice(0, -1).join('/') || '/')}><Icon name="arrowLeft" className="h-3.5 w-3.5" /> Up</button>
+              <div className="flex flex-wrap items-center gap-1 text-xs text-slate-400">
+                <button type="button" className="btn-ghost px-2 py-0.5 text-xs" onClick={() => loadFiles(path === '/' ? '/' : path.split('/').slice(0, -1).join('/') || '/')}>
+                  <Icon name="arrowLeft" className="h-3.5 w-3.5" /> Up
+                </button>
+                <button type="button" className="rounded px-1.5 py-0.5 font-mono hover:bg-ink-800 hover:text-white" onClick={() => loadFiles('/')}>/</button>
+                {breadcrumbs.map((part, idx) => {
+                  const full = '/' + breadcrumbs.slice(0, idx + 1).join('/');
+                  return (
+                    <Fragment key={full}>
+                      <span>/</span>
+                      <button type="button" className="rounded px-1.5 py-0.5 font-mono hover:bg-ink-800 hover:text-white" onClick={() => loadFiles(full)}>
+                        {part}
+                      </button>
+                    </Fragment>
+                  );
+                })}
+              </div>
               <div className="divide-y divide-ink-800 rounded-lg border border-ink-800">
                 {entries.map((entry) => (
                   <div key={entry.name} className="flex items-center gap-2 px-3 py-2 text-sm">
-                    <Icon name={entry.isDirectory ? 'folder' : 'file'} className="h-4 w-4 text-slate-400" />
-                    <button className="truncate text-left hover:text-accent" onClick={() => (entry.isDirectory ? loadFiles(entry.name) : window.open(api.archiveFileUrl(id, entry.name, hostId), '_blank'))}>{entry.name}</button>
-                    <span className="ml-auto shrink-0 text-xs text-slate-400">{entry.isDirectory ? '—' : formatBytes(entry.size)}</span>
+                    <Icon name={entry.isDirectory ? 'folder' : 'file'} className="h-4 w-4 shrink-0 text-slate-400" />
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 truncate text-left font-mono text-xs hover:text-accent"
+                      onClick={() => (entry.isDirectory ? loadFiles(entry.name) : void openFile(entry.name))}
+                    >
+                      {entry.name.split('/').pop() || entry.name}
+                    </button>
+                    <span className="shrink-0 text-xs text-slate-400">{entry.isDirectory ? 'dir' : formatBytes(entry.size)}</span>
+                    {!entry.isDirectory && (
+                      <a
+                        className="btn-ghost px-1.5 py-0.5 text-xs"
+                        href={api.archiveFileUrl(id, entry.name, hostId)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Download file"
+                        aria-label={`Download ${entry.name}`}
+                      >
+                        <Icon name="download" className="h-3.5 w-3.5" />
+                      </a>
+                    )}
                   </div>
                 ))}
-                {entries.length === 0 && <div className="px-3 py-4 text-sm text-slate-400">Browse a path to list files.</div>}
+                {entries.length === 0 && <div className="px-3 py-4 text-sm text-slate-400">Empty directory or browse a path above.</div>}
               </div>
             </div>
           )}
         </div>
       </div>
+
+      {fileModal && (
+        <Modal title={fileModal.path} onClose={() => setFileModal(null)} wide>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <span>{formatBytes(fileModal.size)} · {fileModal.binary ? 'binary file' : fileModal.tooLarge ? 'file too large for inline edit' : 'UTF-8 text'}</span>
+              <a
+                className="btn-ghost px-2 py-1 text-xs"
+                href={api.archiveFileUrl(id, fileModal.path, hostId)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <Icon name="download" className="h-3.5 w-3.5" /> Download
+              </a>
+            </div>
+            {fileModal.binary || fileModal.tooLarge ? (
+              <Callout tone="info" title={fileModal.binary ? 'Binary file' : 'Large file'}>
+                Inline editing is available for UTF-8 text files up to 512 KB. Use Download to inspect this file locally.
+              </Callout>
+            ) : (
+              <>
+                <textarea
+                  className="input h-80 font-mono text-xs"
+                  value={fileModal.text ?? ''}
+                  onChange={(e) => setFileModal((m) => (m ? { ...m, text: e.target.value, dirty: true } : m))}
+                  spellCheck={false}
+                />
+                <div className="flex justify-end gap-2">
+                  <button type="button" className="btn-ghost" onClick={() => setFileModal(null)}>Close</button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!fileModal.dirty || fileModal.saving}
+                    onClick={async () => {
+                      setFileModal((m) => (m ? { ...m, saving: true } : m));
+                      try {
+                        await api.uploadArchiveFile(id, fileModal.dir, fileModal.fileName, fileModal.text ?? '', hostId);
+                        notify(`Saved ${fileModal.path}`, 'success');
+                        setFileModal((m) => (m ? { ...m, dirty: false, saving: false } : m));
+                        loadFiles(path);
+                      } catch (error) {
+                        notify((error as Error).message, 'error');
+                        setFileModal((m) => (m ? { ...m, saving: false } : m));
+                      }
+                    }}
+                  >
+                    <Icon name="check" className="h-4 w-4" /> {fileModal.saving ? 'Saving…' : 'Save to container'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </Modal>
+      )}
+
+      {exportModal && (
+        <Modal title="Export container to Compose" onClose={() => setExportModal(null)} wide>
+          <div className="space-y-3">
+            <Field label="Stack name (if saving)">
+              <input
+                className="input"
+                value={exportModal.name}
+                onChange={(e) => setExportModal((m) => (m ? { ...m, name: e.target.value } : m))}
+              />
+            </Field>
+            <pre className="max-h-80 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs text-slate-200">{exportModal.yaml}</pre>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(exportModal.yaml);
+                  notify('Compose YAML copied', 'success');
+                }}
+              >
+                <Icon name="copy" className="h-4 w-4" /> Copy YAML
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!exportModal.name.trim() || exportModal.saving}
+                onClick={async () => {
+                  const stackName = exportModal.name.trim();
+                  setExportModal((m) => (m ? { ...m, saving: true } : m));
+                  try {
+                    await api.saveStack(stackName, { yaml: exportModal.yaml });
+                    notify(`Saved stack ${stackName}`, 'success');
+                    setExportModal(null);
+                    onOpenStack?.(stackName);
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                    setExportModal((m) => (m ? { ...m, saving: false } : m));
+                  }
+                }}
+              >
+                <Icon name="layers" className="h-4 w-4" /> {exportModal.saving ? 'Saving…' : 'Save & open in Stacks'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
@@ -3734,14 +5198,20 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
   const [active, setActive] = useState<number | null>(null);
   const [pods, setPods] = useState<Record<string, unknown>[]>([]);
   const [deployments, setDeployments] = useState<Record<string, unknown>[]>([]);
+  const [services, setServices] = useState<Record<string, unknown>[]>([]);
+  const [httpRoutes, setHttpRoutes] = useState<Record<string, unknown>[]>([]);
   const [namespaces, setNamespaces] = useState<string[]>([]);
   const [namespaceError, setNamespaceError] = useState<string | null>(null);
   const [namespace, setNamespace] = useState('default');
+  const [viewTab, setViewTab] = useState<'workloads' | 'networking'>('workloads');
+  const [query, setQuery] = useState('');
+  const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.k8s', 15);
   const [manifest, setManifest] = useState('apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n');
   const [kubeconfig, setKubeconfig] = useState('');
   const [clusterName, setClusterName] = useState('');
-  const [scaleTarget, setScaleTarget] = useState<string | null>(null);
+  const [scaleTarget, setScaleTarget] = useState<{ name: string; ns: string } | null>(null);
   const [replicas, setReplicas] = useState(1);
+  const [podLogTarget, setPodLogTarget] = useState<{ ns: string; name: string; containers: string[] } | null>(null);
 
   const loadClusters = useCallback(() => {
     api.clusters().then((list) => {
@@ -3781,9 +5251,16 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
   const loadWorkloads = useCallback(async () => {
     if (active === null) return;
     try {
-      const [podResult, deploymentResult] = await Promise.all([api.pods(active, namespace), api.deployments(active, namespace)]);
+      const [podResult, deploymentResult, svcResult, routeResult] = await Promise.all([
+        api.pods(active, namespace),
+        api.deployments(active, namespace),
+        api.services(active, namespace).catch(() => ({ items: [] })),
+        api.httpRoutes(active, namespace).catch(() => ({ items: [] }))
+      ]);
       setPods((podResult.items as Record<string, unknown>[]) ?? []);
       setDeployments((deploymentResult.items as Record<string, unknown>[]) ?? []);
+      setServices((svcResult.items as Record<string, unknown>[]) ?? []);
+      setHttpRoutes((routeResult.items as Record<string, unknown>[]) ?? []);
     } catch (error) {
       notify((error as Error).message, 'error');
     }
@@ -3791,19 +5268,37 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
 
   useEffect(() => {
     void loadWorkloads();
-  }, [loadWorkloads]);
+    if (refresh <= 0) return undefined;
+    const timer = window.setInterval(() => { void loadWorkloads(); }, refresh * 1000);
+    return () => window.clearInterval(timer);
+  }, [loadWorkloads, refresh]);
 
-  // '*' is only a list filter; mutations need a concrete namespace.
+  // '*' is only a list filter; mutations fall back to 'default' only when an item lacks its own metadata.namespace.
   const workloadNamespace = namespace === '*' ? 'default' : namespace;
+  const q = query.trim().toLowerCase();
+  const matchesQuery = (item: Record<string, unknown>) => {
+    if (!q) return true;
+    const meta = item.metadata as Record<string, unknown> | undefined;
+    return `${String(meta?.name ?? '')} ${String(meta?.namespace ?? '')}`.toLowerCase().includes(q);
+  };
+  const filteredPods = pods.filter(matchesQuery);
+  const filteredDeployments = deployments.filter(matchesQuery);
+  const filteredServices = services.filter(matchesQuery);
+  const filteredRoutes = httpRoutes.filter(matchesQuery);
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Kubernetes"
         icon="hexagon"
-        subtitle="Multi-cluster pods, deployments and manifests."
-        info="Import a kubeconfig to manage a cluster. The pod list is scoped to the namespace field; deployments can be scaled or rolled out from here."
-        actions={<button className="btn-ghost" onClick={loadWorkloads}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>}
+        subtitle="Multi-cluster pods, deployments, services, HTTPRoutes and manifests."
+        info="Import a kubeconfig to manage a cluster. The workload list is scoped to the namespace picker; pods support Logs and Exec, deployments support Rollout and Scale."
+        actions={
+          <>
+            <RefreshControl value={refresh} onChange={setRefresh} />
+            <button className="btn-ghost" onClick={loadWorkloads}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
+          </>
+        }
       />
 
       <div className="grid gap-3 sm:grid-cols-3">
@@ -3832,94 +5327,349 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
             <input className="input font-mono" value={namespace} onChange={(e) => setNamespace(e.target.value)} placeholder="default" />
           )}
         </Field>
-        <div className="flex items-end">
-          <StatusPill status={active === null ? 'no cluster' : `${pods.length} pods`} />
-        </div>
+        <Field label="Filter workloads">
+          <div className="relative">
+            <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input data-search-input className="input pl-9" placeholder="Search pods, deployments, services…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          </div>
+        </Field>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Section title="Clusters" info="Each entry is a kubeconfig imported into the encrypted store. Test checks connectivity; delete removes it.">
-          <div className="space-y-2">
-            {clusters.map((cluster) => (
-              <div key={cluster.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-sm">
-                <Icon name="hexagon" className="h-4 w-4 text-slate-400" />
-                <span className="font-medium">{cluster.name}</span>
-                <span className="truncate text-xs text-slate-400">{cluster.serverUrl}</span>
-                <div className="ml-auto flex gap-1">
-                  <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const online = (await api.testCluster(cluster.id)).online; notify(online ? 'Online' : 'Unreachable', online ? 'success' : 'error'); }}>Test</button>
-                  <ConfirmButton label="Delete" confirmLabel="Delete cluster" onConfirm={() => api.deleteCluster(cluster.id).then(loadClusters)} />
+      <Tabs
+        value={viewTab}
+        onChange={setViewTab}
+        tabs={[
+          { key: 'workloads', label: `Workloads (${filteredPods.length} pods · ${filteredDeployments.length} deploys)`, icon: 'box' },
+          { key: 'networking', label: `Networking (${filteredServices.length} svcs · ${filteredRoutes.length} routes)`, icon: 'network' }
+        ]}
+      />
+
+      {viewTab === 'workloads' && (
+        <>
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Section title="Clusters" info="Each entry is a kubeconfig imported into the encrypted store. Test checks connectivity; delete removes it.">
+              <div className="space-y-2">
+                {clusters.map((cluster) => (
+                  <div key={cluster.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-sm">
+                    <Icon name="hexagon" className="h-4 w-4 text-slate-400" />
+                    <span className="font-medium">{cluster.name}</span>
+                    <span className="truncate text-xs text-slate-400">{cluster.serverUrl}</span>
+                    <div className="ml-auto flex gap-1">
+                      <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const online = (await api.testCluster(cluster.id)).online; notify(online ? 'Online' : 'Unreachable', online ? 'success' : 'error'); }}>Test</button>
+                      <ConfirmButton label="Delete" confirmLabel="Delete cluster" onConfirm={() => api.deleteCluster(cluster.id).then(loadClusters)} />
+                    </div>
+                  </div>
+                ))}
+                {clusters.length === 0 && <div className="text-sm text-slate-400">No clusters imported.</div>}
+              </div>
+              <div className="mt-3 space-y-2">
+                <Field label="Import kubeconfig"><textarea className="input h-28 font-mono text-xs" value={kubeconfig} onChange={(e) => setKubeconfig(e.target.value)} placeholder="apiVersion: v1&#10;clusters: …" /></Field>
+                <div className="flex gap-2">
+                  <input className="input" placeholder="cluster name" value={clusterName} onChange={(e) => setClusterName(e.target.value)} />
+                  <button className="btn-primary" disabled={!kubeconfig.trim()} onClick={async () => {
+                    try {
+                      await api.saveCluster({ name: clusterName || 'cluster', enabled: true, kubeConfigYaml: kubeconfig, serverUrl: '' });
+                      setKubeconfig('');
+                      setClusterName('');
+                      loadClusters();
+                      notify('Cluster imported', 'success');
+                    } catch (error) {
+                      notify((error as Error).message, 'error');
+                    }
+                  }}>Import</button>
                 </div>
               </div>
-            ))}
-            {clusters.length === 0 && <div className="text-sm text-slate-400">No clusters imported.</div>}
+            </Section>
+
+            <Section title={`Pods (${filteredPods.length})`} info="Pods in the selected namespace. Logs fetches container output; Exec opens a shell inside the pod.">
+              <div className="max-h-80 space-y-1 overflow-y-auto text-xs">
+                {filteredPods.map((pod, index) => {
+                  const meta = pod.metadata as Record<string, unknown> | undefined;
+                  const spec = pod.spec as { containers?: { name?: string }[] } | undefined;
+                  const status = pod.status as { phase?: string; containerStatuses?: { ready?: boolean; restartCount?: number }[] } | undefined;
+                  const name = (meta?.name as string) ?? `pod-${index}`;
+                  const podNs = (meta?.namespace as string | undefined) ?? workloadNamespace;
+                  const phase = status?.phase ?? 'Unknown';
+                  const cs = status?.containerStatuses ?? [];
+                  const readyCount = cs.filter((c) => c.ready).length;
+                  const restarts = cs.reduce((sum, c) => sum + (c.restartCount ?? 0), 0);
+                  const containerNames = (spec?.containers ?? []).map((c) => c.name ?? '').filter(Boolean);
+                  return (
+                    <div key={`${podNs}-${name}`} className="flex flex-wrap items-center gap-2 border-b border-ink-800/60 py-1.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-slate-200">{name}</div>
+                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+                          {namespace === '*' && <span className="font-mono">{podNs}</span>}
+                          {cs.length > 0 && <span>ready {readyCount}/{cs.length}</span>}
+                          {restarts > 0 && <span className="text-amber-300">{restarts} restarts</span>}
+                        </div>
+                      </div>
+                      <StatusPill status={phase} />
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          className="btn-ghost px-2 py-0.5 text-[11px]"
+                          onClick={() => setPodLogTarget({ ns: podNs, name, containers: containerNames })}
+                        >
+                          <Icon name="file" className="h-3 w-3" /> Logs
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost px-2 py-0.5 text-[11px]"
+                          onClick={() => openTerminal(name, `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/k8s-exec/${active}/${encodeURIComponent(podNs)}/${encodeURIComponent(name)}`)}
+                        >
+                          <Icon name="terminal" className="h-3 w-3" /> Exec
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {filteredPods.length === 0 && <div className="py-4 text-slate-400">No pods.</div>}
+              </div>
+            </Section>
           </div>
-          <div className="mt-3 space-y-2">
-            <Field label="Import kubeconfig"><textarea className="input h-28 font-mono text-xs" value={kubeconfig} onChange={(e) => setKubeconfig(e.target.value)} placeholder="apiVersion: v1&#10;clusters: …" /></Field>
-            <div className="flex gap-2">
-              <input className="input" placeholder="cluster name" value={clusterName} onChange={(e) => setClusterName(e.target.value)} />
-              <button className="btn-primary" disabled={!kubeconfig.trim()} onClick={async () => { await api.saveCluster({ name: clusterName || 'cluster', enabled: true, kubeConfigYaml: kubeconfig, serverUrl: '' }); setKubeconfig(''); setClusterName(''); loadClusters(); notify('Cluster imported', 'success'); }}>Import</button>
+
+          <Section title={`Deployments (${filteredDeployments.length})`} info="Scale changes the replica count; rollout restart recreates the pods in each deployment's own namespace. The manifest box applies raw YAML.">
+            <div className="space-y-1 text-xs">
+              {filteredDeployments.map((deployment, index) => {
+                const meta = deployment.metadata as Record<string, unknown> | undefined;
+                const spec = deployment.spec as Record<string, unknown> | undefined;
+                const status = deployment.status as { readyReplicas?: number } | undefined;
+                const name = (meta?.name as string) ?? `deployment-${index}`;
+                const depNs = (meta?.namespace as string | undefined) ?? workloadNamespace;
+                const desired = Number(spec?.replicas ?? 0);
+                const ready = Number(status?.readyReplicas ?? 0);
+                return (
+                  <div key={`${depNs}-${name}`} className="flex flex-wrap items-center gap-2 border-b border-ink-800/60 py-1.5">
+                    <span className="truncate font-medium text-slate-200">{name}</span>
+                    {namespace === '*' && <span className="badge border border-ink-700 bg-ink-800 font-mono text-[10px] text-slate-300">{depNs}</span>}
+                    <span className="text-slate-400">ready {ready}/{desired}</span>
+                    <div className="ml-auto flex gap-1">
+                      <button
+                        type="button"
+                        className="btn-ghost px-2 py-0.5 text-[11px]"
+                        onClick={async () => {
+                          if (active === null) return;
+                          try {
+                            await api.restartDeployment(active, depNs, name);
+                            notify(`Rollout restart triggered for ${depNs}/${name}`, 'success');
+                            void loadWorkloads();
+                          } catch (error) {
+                            notify((error as Error).message, 'error');
+                          }
+                        }}
+                      >
+                        <Icon name="rotateCw" className="h-3 w-3" /> Rollout
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost px-2 py-0.5 text-[11px]"
+                        onClick={() => { setScaleTarget({ name, ns: depNs }); setReplicas(desired || 1); }}
+                      >
+                        <Icon name="sliders" className="h-3 w-3" /> Scale
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              {filteredDeployments.length === 0 && <div className="py-4 text-slate-400">No deployments.</div>}
             </div>
-          </div>
-        </Section>
 
-        <Section title={`Pods (${pods.length})`} info="Pods in the selected namespace. Exec opens a shell inside the pod.">
-          <div className="max-h-72 space-y-1 overflow-y-auto text-xs">
-            {pods.map((pod, index) => {
-              const meta = pod.metadata as Record<string, unknown> | undefined;
-              const status = pod.status as Record<string, unknown> | undefined;
-              const name = (meta?.name as string) ?? `pod-${index}`;
-              const phase = (status?.phase as string) ?? 'Unknown';
-              return (
-                <div key={name} className="flex items-center gap-2 border-b border-ink-800/60 py-1.5">
-                  <span className="truncate">{name}</span>
-                  <StatusPill status={phase} />
-                  <button className="btn-ghost ml-auto px-2 py-0.5 text-[11px]" onClick={() => openTerminal(name, `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/k8s-exec/${active}/${(meta?.namespace as string | undefined) ?? workloadNamespace}/${name}`)}>
-                    <Icon name="terminal" className="h-3 w-3" /> Exec
-                  </button>
-                </div>
-              );
-            })}
-            {pods.length === 0 && <div className="py-4 text-slate-400">No pods.</div>}
-          </div>
-        </Section>
-      </div>
+            <div className="mt-4">
+              <Field label="Deploy manifest"><textarea className="input h-40 font-mono text-xs" value={manifest} onChange={(e) => setManifest(e.target.value)} /></Field>
+              <button className="btn-primary mt-2" disabled={active === null} onClick={async () => {
+                if (active === null) return;
+                try {
+                  const result = await api.applyManifest(active, manifest, workloadNamespace);
+                  notify(`Applied: ${result.applied.join(', ') || 'nothing'}`, 'success');
+                  void loadWorkloads();
+                } catch (error) {
+                  notify((error as Error).message, 'error');
+                }
+              }}>Apply</button>
+            </div>
+          </Section>
+        </>
+      )}
 
-      <Section title={`Deployments (${deployments.length})`} info="Scale changes the replica count; rollout restart recreates the pods. The manifest box applies raw YAML.">
-        <div className="space-y-1 text-xs">
-          {deployments.map((deployment, index) => {
-            const meta = deployment.metadata as Record<string, unknown> | undefined;
-            const spec = deployment.spec as Record<string, unknown> | undefined;
-            const name = (meta?.name as string) ?? `deployment-${index}`;
-            return (
-              <div key={name} className="flex items-center gap-2 border-b border-ink-800/60 py-1.5">
-                <span className="truncate">{name}</span>
-                <span className="text-slate-400">replicas {String(spec?.replicas ?? '?')}</span>
-                <div className="ml-auto flex gap-1">
-                  <button className="btn-ghost px-2 py-0.5 text-[11px]" onClick={() => active && api.restartDeployment(active, workloadNamespace, name).then(loadWorkloads)}><Icon name="rotateCw" className="h-3 w-3" /> Rollout</button>
-                  <button className="btn-ghost px-2 py-0.5 text-[11px]" onClick={() => { setScaleTarget(name); setReplicas(Number(spec?.replicas ?? 1)); }}><Icon name="sliders" className="h-3 w-3" /> Scale</button>
-                </div>
-              </div>
-            );
-          })}
-          {deployments.length === 0 && <div className="py-4 text-slate-400">No deployments.</div>}
+      {viewTab === 'networking' && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Section title={`Services (${filteredServices.length})`} info="Kubernetes Services in the selected namespace (ClusterIP, NodePort, LoadBalancer).">
+            <div className="max-h-96 space-y-1.5 overflow-y-auto text-xs">
+              {filteredServices.map((svc, idx) => {
+                const meta = svc.metadata as Record<string, unknown> | undefined;
+                const spec = svc.spec as { type?: string; clusterIP?: string; ports?: { port?: number; nodePort?: number; protocol?: string }[] } | undefined;
+                const name = (meta?.name as string) ?? `service-${idx}`;
+                const svcNs = (meta?.namespace as string | undefined) ?? workloadNamespace;
+                const ports = (spec?.ports ?? []).map((p) => `${p.port}${p.nodePort ? `:${p.nodePort}` : ''}/${(p.protocol ?? 'TCP').toLowerCase()}`);
+                return (
+                  <div key={`${svcNs}-${name}`} className="rounded-lg border border-ink-800/70 bg-ink-900/40 p-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-200">{name}</span>
+                      {namespace === '*' && <span className="font-mono text-[10px] text-slate-400">{svcNs}</span>}
+                      <span className="badge border border-ink-700 bg-ink-800 text-[10px] text-slate-300">{spec?.type ?? 'ClusterIP'}</span>
+                      {spec?.clusterIP && <code className="ml-auto text-[11px] text-slate-400">{spec.clusterIP}</code>}
+                    </div>
+                    {ports.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {ports.map((p) => (
+                          <span key={p} className="badge border border-ink-700 bg-ink-800/60 font-mono text-[10px] text-slate-300">{p}</span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {filteredServices.length === 0 && <div className="py-4 text-slate-400">No services found.</div>}
+            </div>
+          </Section>
+
+          <Section title={`Gateway API HTTPRoutes (${filteredRoutes.length})`} info="Gateway API HTTPRoutes discovered in the selected namespace.">
+            <div className="max-h-96 space-y-1.5 overflow-y-auto text-xs">
+              {filteredRoutes.map((route, idx) => {
+                const meta = route.metadata as Record<string, unknown> | undefined;
+                const spec = route.spec as { hostnames?: string[]; parentRefs?: { name?: string }[] } | undefined;
+                const name = (meta?.name as string) ?? `route-${idx}`;
+                const routeNs = (meta?.namespace as string | undefined) ?? workloadNamespace;
+                return (
+                  <div key={`${routeNs}-${name}`} className="rounded-lg border border-ink-800/70 bg-ink-900/40 p-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-slate-200">{name}</span>
+                      {namespace === '*' && <span className="font-mono text-[10px] text-slate-400">{routeNs}</span>}
+                      {spec?.parentRefs?.[0]?.name && (
+                        <span className="ml-auto text-[10px] text-slate-400">gw: {spec.parentRefs[0].name}</span>
+                      )}
+                    </div>
+                    {(spec?.hostnames ?? []).length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {(spec?.hostnames ?? []).map((host) => (
+                          <span key={host} className="badge border border-cyan-800/60 bg-cyan-950/50 font-mono text-[10px] text-cyan-300">{host}</span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {filteredRoutes.length === 0 && <div className="py-4 text-slate-400">No HTTPRoutes found.</div>}
+            </div>
+          </Section>
         </div>
-
-        <div className="mt-4">
-          <Field label="Deploy manifest"><textarea className="input h-40 font-mono text-xs" value={manifest} onChange={(e) => setManifest(e.target.value)} /></Field>
-          <button className="btn-primary mt-2" onClick={async () => { if (active === null) return; const result = await api.applyManifest(active, manifest, workloadNamespace); notify(`Applied: ${result.applied.join(', ') || 'nothing'}`, 'success'); loadWorkloads(); }}>Apply</button>
-        </div>
-      </Section>
+      )}
 
       {scaleTarget && (
-        <Modal title={`Scale ${scaleTarget}`} onClose={() => setScaleTarget(null)}>
+        <Modal title={`Scale ${scaleTarget.ns}/${scaleTarget.name}`} onClose={() => setScaleTarget(null)}>
           <Field label="Replicas"><input className="input" type="number" min={0} value={replicas} onChange={(e) => setReplicas(Number(e.target.value))} /></Field>
           <div className="mt-3 flex justify-end gap-2">
             <button className="btn-ghost" onClick={() => setScaleTarget(null)}>Cancel</button>
-            <button className="btn-primary" onClick={() => { if (active !== null) void api.scaleDeployment(active, workloadNamespace, scaleTarget, replicas).then(() => { setScaleTarget(null); loadWorkloads(); }); }}>Scale</button>
+            <button
+              className="btn-primary"
+              onClick={async () => {
+                if (active === null) return;
+                try {
+                  await api.scaleDeployment(active, scaleTarget.ns, scaleTarget.name, replicas);
+                  notify(`Scaled ${scaleTarget.ns}/${scaleTarget.name} to ${replicas}`, 'success');
+                  setScaleTarget(null);
+                  void loadWorkloads();
+                } catch (error) {
+                  notify((error as Error).message, 'error');
+                }
+              }}
+            >
+              Scale
+            </button>
           </div>
         </Modal>
       )}
+
+      {podLogTarget && active !== null && (
+        <PodLogsModal
+          clusterId={active}
+          namespace={podLogTarget.ns}
+          pod={podLogTarget.name}
+          containers={podLogTarget.containers}
+          notify={notify}
+          onClose={() => setPodLogTarget(null)}
+        />
+      )}
     </div>
+  );
+}
+
+function PodLogsModal({
+  clusterId,
+  namespace,
+  pod,
+  containers,
+  notify,
+  onClose
+}: {
+  clusterId: number;
+  namespace: string;
+  pod: string;
+  containers: string[];
+  notify: Notify;
+  onClose: () => void;
+}) {
+  const [container, setContainer] = useState(containers[0] ?? '');
+  const [timestamps, setTimestamps] = usePersistentState<boolean>('ehdm.logs.timestamps', true);
+  const [text, setText] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState('');
+
+  const load = useCallback(() => {
+    setLoading(true);
+    api.podLogs(clusterId, namespace, pod, container || undefined, timestamps)
+      .then(setText)
+      .catch((error) => notify((error as Error).message, 'error'))
+      .finally(() => setLoading(false));
+  }, [clusterId, namespace, pod, container, timestamps, notify]);
+
+  useEffect(load, [load]);
+
+  const lines = useMemo(() => {
+    const raw = text ? text.split('\n') : [];
+    if (!filter) return raw;
+    try {
+      const re = new RegExp(filter, 'i');
+      return raw.filter((l) => re.test(l));
+    } catch {
+      return raw.filter((l) => l.toLowerCase().includes(filter.toLowerCase()));
+    }
+  }, [text, filter]);
+
+  return (
+    <Modal title={`Pod logs · ${namespace}/${pod}`} onClose={onClose} wide>
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {containers.length > 1 && (
+            <select className="input w-44 py-1 text-xs" value={container} onChange={(e) => setContainer(e.target.value)} aria-label="Pod container">
+              {containers.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          )}
+          <input className="input min-w-[10rem] flex-1 py-1 text-xs" placeholder="Filter logs (text or regex)…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <label className="flex items-center gap-1.5 text-xs text-slate-400">
+            <input type="checkbox" checked={timestamps} onChange={(e) => setTimestamps(e.target.checked)} />
+            Timestamps
+          </label>
+          <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={load} disabled={loading}>
+            <Icon name="refreshCw" className="h-3.5 w-3.5" /> Refresh
+          </button>
+          <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => { void navigator.clipboard?.writeText(lines.join('\n')); notify('Logs copied', 'success'); }}>
+            <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+          </button>
+          <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => downloadTextFile(`${pod}.log`, lines.join('\n'))}>
+            <Icon name="download" className="h-3.5 w-3.5" /> .log
+          </button>
+        </div>
+        <pre className="max-h-[60vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs text-slate-300">
+          {loading ? 'Loading pod logs…' : lines.length === 0 ? 'No matching log lines.' : lines.map((line, idx) => (
+            <div key={idx}>
+              {parseAnsiSegments(line).map((seg, i) => <span key={i} className={seg.className}>{seg.text}</span>)}
+            </div>
+          ))}
+        </pre>
+      </div>
+    </Modal>
   );
 }
 
@@ -3940,8 +5690,10 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
   const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
   const [registries, setRegistries] = useState<RegistryInfo[]>([]);
   const [pullImage, setPullImage] = useState('nginx:latest');
+  const [pullRegistryId, setPullRegistryId] = useState<number | undefined>(undefined);
   const [pullProgress, setPullProgress] = useState<string[]>([]);
   const [pulling, setPulling] = useState(false);
+  const pullAbortRef = useRef<AbortController | null>(null);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [runTarget, setRunTarget] = useState<DockerImageSummary | null>(null);
@@ -3954,6 +5706,8 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
   }, [activeHost]);
 
   useEffect(load, [load]);
+
+  useEffect(() => () => pullAbortRef.current?.abort(), []);
 
   useEffect(() => {
     if (refresh <= 0) return undefined;
@@ -3969,20 +5723,50 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
   }, [containers]);
   const usedBy = (image: DockerImageSummary) => usage.get(image.Id) ?? 0;
 
-  const startPull = () => {
-    const [name, tag] = pullImage.includes(':') ? pullImage.split(':') : [pullImage, 'latest'];
-    const source = new EventSource(api.pullUrl(name, tag), { withCredentials: true });
-    setPullProgress([]);
+  const startPull = async () => {
+    const trimmed = pullImage.trim();
+    if (!trimmed) return;
+    // Support registry ports (e.g. host:5000/repo:tag): split tag on the last ':' after the last '/'.
+    const lastSlash = trimmed.lastIndexOf('/');
+    const lastColon = trimmed.lastIndexOf(':');
+    const hasTag = lastColon > lastSlash;
+    const name = hasTag ? trimmed.slice(0, lastColon) : trimmed;
+    const tag = hasTag ? trimmed.slice(lastColon + 1) : 'latest';
+
+    pullAbortRef.current?.abort();
+    const controller = new AbortController();
+    pullAbortRef.current = controller;
+    setPullProgress([`Pulling ${name}:${tag}…`]);
     setPulling(true);
-    source.onmessage = (event) => {
-      setPullProgress((prev) => [...prev, event.data].slice(-40));
-      if (event.data.includes('"done":true')) {
-        source.close();
-        setPulling(false);
+    let streamError: string | undefined;
+    try {
+      await api.pullImageStream(
+        { image: name, tag, registryId: pullRegistryId },
+        activeHost,
+        (raw) => {
+          const formatted = formatPullEvent(raw);
+          if (formatted.error) streamError = formatted.error;
+          setPullProgress((prev) => [...prev, formatted.line].slice(-80));
+        },
+        controller.signal
+      );
+      if (streamError) notify(`Pull failed: ${streamError}`, 'error');
+      else {
+        notify(`Pulled ${name}:${tag}`, 'success');
         load();
       }
-    };
-    source.onerror = () => { setPulling(false); source.close(); };
+    } catch (error) {
+      if ((error as Error).name === 'AbortError') {
+        setPullProgress((prev) => [...prev, 'Pull cancelled.']);
+      } else {
+        const msg = (error as Error).message;
+        setPullProgress((prev) => [...prev, `Error: ${msg}`]);
+        notify(msg, 'error');
+      }
+    } finally {
+      setPulling(false);
+      if (pullAbortRef.current === controller) pullAbortRef.current = null;
+    }
   };
 
   const filtered = images.filter((image) => {
@@ -4019,7 +5803,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
     const failures: string[] = [];
     for (const id of ids) {
       try {
-        await api.removeImage(id);
+        await api.removeImage(id, activeHost);
         removed += 1;
       } catch (error) {
         failures.push((error as Error).message);
@@ -4061,10 +5845,38 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
         </div>
       </div>
 
-      <Section title="Pull & prune" info="Pull accepts name:tag. Prune removes dangling layers that no container references.">
+      <Section title="Pull & prune" info="Pull accepts name:tag (including private registry hosts) and streams progress from the active Docker host. Prune removes unused images.">
         <div className="flex flex-wrap items-center gap-2">
-          <input className="input min-w-[12rem] flex-1" value={pullImage} onChange={(e) => setPullImage(e.target.value)} placeholder="image:tag" />
-          <button className="btn-primary" disabled={pulling} onClick={startPull}><Icon name="download" className="h-4 w-4" /> {pulling ? 'Pulling…' : 'Pull image'}</button>
+          <input
+            className="input min-w-[12rem] flex-1"
+            value={pullImage}
+            onChange={(e) => setPullImage(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !pulling) void startPull(); }}
+            placeholder="image:tag"
+            aria-label="Image name and tag to pull"
+          />
+          {registries.length > 0 && (
+            <select
+              className="input w-44 text-xs"
+              value={pullRegistryId ?? ''}
+              onChange={(e) => setPullRegistryId(e.target.value ? Number(e.target.value) : undefined)}
+              aria-label="Registry credentials"
+            >
+              <option value="">Auto / Public</option>
+              {registries.map((reg) => (
+                <option key={reg.id} value={reg.id}>{reg.name}</option>
+              ))}
+            </select>
+          )}
+          {pulling ? (
+            <button type="button" className="btn-ghost" onClick={() => pullAbortRef.current?.abort()}>
+              <Icon name="x" className="h-4 w-4" /> Cancel pull
+            </button>
+          ) : (
+            <button type="button" className="btn-primary" disabled={!pullImage.trim()} onClick={() => void startPull()}>
+              <Icon name="download" className="h-4 w-4" /> Pull image
+            </button>
+          )}
           <ConfirmButton
             className="btn-ghost"
             icon="trash"
@@ -4072,7 +5884,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
             confirmLabel="Prune unused images"
             onConfirm={async () => {
               try {
-                const result = await api.pruneImages(false);
+                const result = await api.pruneImages(false, activeHost);
                 notify(`Pruned ${result.ImagesDeleted?.length ?? 0} images; reclaimed ${formatBytes(result.SpaceReclaimed ?? 0)}`, 'success');
                 load();
               } catch (error) {
@@ -4081,13 +5893,13 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
             }}
           />
         </div>
-        {pullProgress.length > 0 && <pre className="mt-3 max-h-40 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-[11px] text-slate-400">{pullProgress.join('\n')}</pre>}
+        {pullProgress.length > 0 && <pre className="mt-3 max-h-44 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-[11px] text-slate-300">{pullProgress.join('\n')}</pre>}
       </Section>
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[14rem] flex-1">
           <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input className="input pl-9" placeholder="Filter by repository, tag, ID or label…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input data-search-input className="input pl-9" placeholder="Filter by repository, tag, ID or label…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
         <button className="btn-ghost" disabled={unused === 0} onClick={selectAllUnused}>
           <Icon name="check" className="h-4 w-4" /> Select unused ({unused})
@@ -4179,7 +5991,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
                   <td className="px-3 py-2 text-right">
                     <div className="flex justify-end gap-1">
                       <button className="btn-primary px-2 py-1 text-xs" onClick={() => setRunTarget(image)}><Icon name="play" className="h-3.5 w-3.5" /> Run</button>
-                      <ConfirmButton label="Remove" confirmLabel="Remove image" onConfirm={() => api.removeImage(image.Id).then(load)} />
+                      <ConfirmButton label="Remove" confirmLabel="Remove image" onConfirm={async () => { try { await api.removeImage(image.Id, activeHost); load(); } catch (e) { notify((e as Error).message, 'error'); } }} />
                     </div>
                   </td>
                 </tr>
@@ -4217,7 +6029,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
               </div>
               <div className="flex items-center gap-1">
                 <button className="btn-primary px-2 py-1 text-xs" onClick={() => setRunTarget(image)}><Icon name="play" className="h-3.5 w-3.5" /> Run</button>
-                <ConfirmButton label="Remove image" confirmLabel="Remove image" onConfirm={() => api.removeImage(image.Id).then(load)} />
+                <ConfirmButton label="Remove image" confirmLabel="Remove image" onConfirm={async () => { try { await api.removeImage(image.Id, activeHost); load(); } catch (e) { notify((e as Error).message, 'error'); } }} />
               </div>
             </div>
           );
@@ -4230,6 +6042,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
       {runTarget && (
         <RunImageModal
           image={runTarget}
+          hostId={activeHost}
           onClose={() => setRunTarget(null)}
           onDone={(name) => {
             setRunTarget(null);
@@ -4245,11 +6058,13 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
 
 function RunImageModal({
   image,
+  hostId,
   onClose,
   onDone,
   notify
 }: {
   image: DockerImageSummary;
+  hostId?: number;
   onClose: () => void;
   onDone: (name: string) => void;
   notify: Notify;
@@ -4277,7 +6092,7 @@ function RunImageModal({
         ports: ports.split('\n').map((line) => line.trim()).filter(Boolean),
         restartPolicy: restart,
         start
-      });
+      }, hostId);
       onDone(result.name);
     } catch (error) {
       notify((error as Error).message, 'error');
@@ -4450,7 +6265,20 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
                   <span className="badge border border-transparent bg-ink-800 text-slate-300">{host.kind}</span>
                 </span>
               }
-              description={<span className="break-all font-mono text-[11px]">{host.endpoint}</span>}
+              description={
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <span className="break-all font-mono text-[11px]">{host.endpoint}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost px-1 py-0.5 text-[10px]"
+                    onClick={() => { void navigator.clipboard?.writeText(host.endpoint); notify('Endpoint copied', 'success'); }}
+                    aria-label={`Copy endpoint for ${host.name}`}
+                    title="Copy endpoint"
+                  >
+                    <Icon name="copy" className="h-3 w-3" />
+                  </button>
+                </span>
+              }
               info="Test checks the Docker API. Wake-on-LAN needs a MAC address. Edit to change the endpoint, credentials or Wake-on-LAN settings."
               actions={
                 <>
@@ -6179,14 +8007,19 @@ function TerminalDrawer({
   tabs,
   open,
   onOpenChange,
-  onClose
+  onClose,
+  onReconnect
 }: {
   tabs: TerminalTab[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onClose: (id: string) => void;
+  onReconnect: (id: string) => void;
 }) {
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [closedIds, setClosedIds] = useState<Set<string>>(new Set());
+  const writersRef = useRef<Map<string, (data: string) => void>>(new Map());
   const previousCount = useRef(tabs.length);
 
   useEffect(() => {
@@ -6197,20 +8030,44 @@ function TerminalDrawer({
     if (tabs.length === 0) onOpenChange(false);
   }, [tabs, activeId, onOpenChange]);
 
-  if (!open || tabs.length === 0) return null;
+  const registerWriter = useCallback((id: string, writer: ((data: string) => void) | null) => {
+    if (writer) writersRef.current.set(id, writer);
+    else writersRef.current.delete(id);
+  }, []);
+  const markClosed = useCallback((id: string, closed: boolean) => {
+    setClosedIds((prev) => {
+      const has = prev.has(id);
+      if (has === closed) return prev;
+      const next = new Set(prev);
+      if (closed) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  if (tabs.length === 0) return null;
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
 
+  // Keep every open TerminalPane mounted (using `hidden` when collapsed or inactive)
+  // so switching tabs or hiding the drawer never kills active shell sessions.
   return (
-    <div className="fixed inset-x-0 bottom-0 z-40 flex h-[55vh] flex-col border-t border-ink-700 bg-ink-950 md:bottom-0 md:left-60">
+    <div
+      className={classNames(
+        'fixed inset-x-0 bottom-0 z-40 flex flex-col border-t border-ink-700 bg-ink-950 md:bottom-0 md:left-60',
+        expanded ? 'h-[85vh]' : 'h-[55vh]',
+        !open && 'hidden'
+      )}
+    >
       <div className="flex items-center gap-1 overflow-x-auto border-b border-ink-800 px-2 py-1">
         <Icon name="terminal" className="ml-1 h-4 w-4 shrink-0 text-slate-400" />
         {tabs.map((tab) => (
           <button
             key={tab.id}
             type="button"
-            className={classNames('flex shrink-0 items-center gap-1 rounded px-2 py-1 text-xs', tab.id === active.id ? 'bg-ink-800 text-white' : 'text-slate-400 hover:bg-ink-800/60')}
+            className={classNames('flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-xs', tab.id === active.id ? 'bg-ink-800 text-white' : 'text-slate-400 hover:bg-ink-800/60')}
             onClick={() => setActiveId(tab.id)}
           >
+            <span className={classNames('h-1.5 w-1.5 rounded-full', closedIds.has(tab.id) ? 'bg-red-400' : 'bg-emerald-400')} />
             {tab.title}
             <span
               className="text-slate-400 hover:text-red-300"
@@ -6221,10 +8078,31 @@ function TerminalDrawer({
           </button>
         ))}
         <span className="ml-auto flex shrink-0 items-center gap-1">
-          <button className="btn-ghost px-2 py-1 text-xs" onClick={() => onOpenChange(false)}>
+          {closedIds.has(active.id) && (
+            <button
+              type="button"
+              className="btn-ghost px-2 py-1 text-xs text-amber-300"
+              onClick={() => onReconnect(active.id)}
+              title="Reconnect this terminal"
+            >
+              <Icon name="refreshCw" className="h-3.5 w-3.5" /> Reconnect
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-ghost px-2 py-1 text-xs"
+            onClick={() => setExpanded((e) => !e)}
+            title={expanded ? 'Restore drawer height' : 'Expand drawer height'}
+            aria-label={expanded ? 'Restore drawer height' : 'Expand drawer height'}
+          >
+            <Icon name="chevronDown" className={classNames('h-3.5 w-3.5 transition-transform', !expanded && 'rotate-180')} />
+            <span className="hidden sm:inline">{expanded ? 'Compact' : 'Expand'}</span>
+          </button>
+          <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => onOpenChange(false)}>
             <Icon name="chevronDown" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Hide</span>
           </button>
           <button
+            type="button"
             className="btn-ghost px-2 py-1 text-xs"
             onClick={() => { tabs.forEach((tab) => onClose(tab.id)); onOpenChange(false); }}
             aria-label="Close all terminals"
@@ -6234,14 +8112,39 @@ function TerminalDrawer({
           </button>
         </span>
       </div>
-      <TerminalPane key={active.id} tab={active} />
-      <MobileTouchBar />
+      <div className="relative min-h-0 flex-1">
+        {tabs.map((tab) => (
+          <TerminalPane
+            key={`${tab.id}-${tab.nonce ?? 0}`}
+            tab={tab}
+            visible={open && tab.id === active.id}
+            expanded={expanded}
+            onRegisterWriter={registerWriter}
+            onClosedChange={markClosed}
+          />
+        ))}
+      </div>
+      <MobileTouchBar onSend={(data) => writersRef.current.get(active.id)?.(data)} />
     </div>
   );
 }
 
-function TerminalPane({ tab }: { tab: TerminalTab }) {
+function TerminalPane({
+  tab,
+  visible,
+  expanded,
+  onRegisterWriter,
+  onClosedChange
+}: {
+  tab: TerminalTab;
+  visible: boolean;
+  expanded: boolean;
+  onRegisterWriter: (id: string, writer: ((data: string) => void) | null) => void;
+  onClosedChange: (id: string, closed: boolean) => void;
+}) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const termRef = useRef<Terminal | null>(null);
 
   useEffect(() => {
     if (!containerRef.current) return undefined;
@@ -6256,10 +8159,16 @@ function TerminalPane({ tab }: { tab: TerminalTab }) {
     terminal.loadAddon(fit);
     terminal.open(containerRef.current);
     fit.fit();
+    fitRef.current = fit;
+    termRef.current = terminal;
 
     const socket = new WebSocket(tab.url);
     socket.binaryType = 'arraybuffer';
-    const write = (data: string) => socket.readyState === WebSocket.OPEN && socket.send(new TextEncoder().encode(data));
+    const write = (data: string) => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data));
+    };
+    onRegisterWriter(tab.id, write);
+    onClosedChange(tab.id, false);
 
     socket.onmessage = (event) => {
       if (typeof event.data === 'string') terminal.write(event.data);
@@ -6270,6 +8179,7 @@ function TerminalPane({ tab }: { tab: TerminalTab }) {
       fit.fit();
     };
     socket.onclose = (event) => {
+      onClosedChange(tab.id, true);
       // 1000 = clean close; 4001 = the server already explained the failure in-band.
       if (event.code === 1000 || event.code === 4001) return;
       terminal.write(`\r\n\x1b[31m[connection closed${event.reason ? `: ${event.reason}` : ''}]\x1b[0m\r\n`);
@@ -6280,15 +8190,27 @@ function TerminalPane({ tab }: { tab: TerminalTab }) {
     window.addEventListener('resize', onResize);
     return () => {
       window.removeEventListener('resize', onResize);
+      onRegisterWriter(tab.id, null);
       socket.close();
       terminal.dispose();
+      fitRef.current = null;
+      termRef.current = null;
     };
-  }, [tab]);
+  }, [tab.id, tab.url, tab.nonce, onRegisterWriter, onClosedChange]);
 
-  return <div ref={containerRef} className="h-[calc(55vh-5.5rem)] w-full p-1" />;
+  useEffect(() => {
+    if (!visible) return;
+    const raf = requestAnimationFrame(() => {
+      fitRef.current?.fit();
+      termRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [visible, expanded]);
+
+  return <div ref={containerRef} className={classNames('h-full w-full p-1', !visible && 'hidden')} />;
 }
 
-function MobileTouchBar() {
+function MobileTouchBar({ onSend }: { onSend: (data: string) => void }) {
   const keys: { label: string; send: string }[] = [
     { label: 'ESC', send: '\x1b' },
     { label: 'TAB', send: '\t' },
@@ -6303,14 +8225,6 @@ function MobileTouchBar() {
     { label: '-', send: '-' },
     { label: '|', send: '|' }
   ];
-  const sendKey = (data: string) => {
-    const active = document.activeElement as HTMLTextAreaElement | null;
-    if (active && active.classList.contains('xterm-helper-textarea')) {
-      active.value += data;
-      active.dispatchEvent(new InputEvent('input', { data }));
-      active.value = '';
-    }
-  };
   return (
     <div className="flex gap-1 overflow-x-auto border-t border-ink-800 bg-ink-900 px-2 py-1 md:hidden">
       {keys.map((key) => (
@@ -6318,7 +8232,7 @@ function MobileTouchBar() {
           key={key.label}
           type="button"
           className="btn-ghost shrink-0 px-2 py-1 text-xs"
-          onMouseDown={(event) => { event.preventDefault(); sendKey(key.send); }}
+          onPointerDown={(event) => { event.preventDefault(); onSend(key.send); }}
         >
           {key.label}
         </button>

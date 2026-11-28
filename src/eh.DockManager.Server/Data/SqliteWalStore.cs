@@ -321,6 +321,16 @@ public sealed class SqliteWalStore
             "ON CONFLICT(Key) DO UPDATE SET Value = excluded.Value, UpdatedAt = excluded.UpdatedAt",
             ct, ("$k", key), ("$v", value), ("$t", Iso(DateTimeOffset.UtcNow))).ConfigureAwait(false);
 
+    /// <summary>Lists config keys matching an exact prefix without returning values.</summary>
+    public async Task<List<string>> ListConfigKeysByPrefixAsync(string prefix, CancellationToken ct = default)
+        => await QueryAsync(
+            "SELECT Key FROM Config WHERE substr(Key, 1, length($p)) = $p ORDER BY Key",
+            r => S(r, "Key") ?? "", ct, ("$p", prefix)).ConfigureAwait(false);
+
+    /// <summary>Removes a single config entry by exact key.</summary>
+    public Task<int> DeleteConfigAsync(string key, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM Config WHERE Key = $k", ct, ("$k", key));
+
     public async Task<T> GetConfigObjectAsync<T>(string key, T fallback, CancellationToken ct = default)
     {
         var raw = await GetConfigAsync(key, ct).ConfigureAwait(false);

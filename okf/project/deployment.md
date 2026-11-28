@@ -4,11 +4,14 @@ title: Host preparation
 description: "Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback."
 tags: [deployment, compose, permissions, bootstrap]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T08:15:00Z }
 sources:
   - id: compose-file
     resource: ../../docker-compose.yml
     title: docker-compose.yml — the stack definition
+  - id: k8s-quickstart
+    resource: ../../deploy/k8s/quickstart.yaml
+    title: deploy/k8s/quickstart.yaml — Kubernetes quickstart bundle
   - id: dockerfile
     resource: ../../Dockerfile
     title: Dockerfile — distroless runtime image
@@ -73,6 +76,29 @@ docker logs eh-dockmanager | grep -E 'Initial admin|Seeded the local Docker host
 
 A successful login with the generated password and `GET /api/containers` returning the
 container list confirms the Docker socket is reachable through the `group_add` gid.
+
+# Kubernetes deployment
+
+In addition to Docker Compose, production-ready Kubernetes manifests are provided under [`deploy/k8s/`](../../deploy/k8s/):
+
+1. **ConfigMap & Secret** ([`deploy/k8s/01-configmap.yaml`](../../deploy/k8s/01-configmap.yaml)):
+   - ConfigMap `dockmanager-config` with standard `EHDM_DATA_DIR`, `EHDM_HTTP_PORT=80`, `EHDM_PORTAL_PORT=443`, `EHDM_ADMIN_PORT=8443`, `EHDM_PORTAL_DOMAIN`, and `EHDM_LAN_IP`.
+   - Secret `dockmanager-secret` for optional first-run `EHDM_ADMIN_PASSWORD` bootstrap.
+2. **Persistent Storage** ([`deploy/k8s/02-pvc.yaml`](../../deploy/k8s/02-pvc.yaml)):
+   - PVC `dockmanager-data` requesting 10Gi for `/data` (SQLite WAL database, TLS/SAML certificates, crypto master keys, and stack files).
+3. **Deployment** ([`deploy/k8s/03-deployment.yaml`](../../deploy/k8s/03-deployment.yaml)):
+   - Hardened non-root pod (`runAsUser: 64198`, `runAsGroup: 64198`, `fsGroup: 64198`).
+   - Read-only root filesystem (`readOnlyRootFilesystem: true`, `drop: [ALL]`, `allowPrivilegeEscalation: false`).
+   - In-memory tmpfs mounted at `/tmp` (32Mi).
+   - Single replica with `strategy.type: Recreate` (preserving SQLite single-writer semantics).
+   - Startup, liveness, and readiness probes using `/app/eh-dockmanager --health-probe`.
+4. **Service** ([`deploy/k8s/04-service.yaml`](../../deploy/k8s/04-service.yaml)):
+   - Exposes ports 80 (HTTP redirect), 443 (Portal/HTTPS), and 8443 (Admin API).
+5. **Ingress** ([`deploy/k8s/05-ingress.yaml`](../../deploy/k8s/05-ingress.yaml)):
+   - Routing for `dock.lan` to backend port 443 with HTTPS backend protocol.
+6. **Quickstart bundles**:
+   - `kubectl apply -f deploy/k8s/quickstart.yaml` applies the complete stack.
+   - `kubectl apply -k deploy/k8s/` applies via Kustomize ([`kustomization.yaml`](../../deploy/k8s/kustomization.yaml)).
 
 # Notes
 

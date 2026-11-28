@@ -24,6 +24,7 @@ export interface PortalApp {
   autoscale: 'None' | 'Idle15m' | 'Idle1h';
   targetPort?: number | null;
   containerName?: string | null;
+  containerState?: string | null;
   externalUrl?: string | null;
   sortOrder: number;
   hidden: boolean;
@@ -77,6 +78,12 @@ export interface PortalAppInput {
   containerName?: string | null;
   hostId?: number | null;
   externalUrl?: string | null;
+}
+
+export interface StackSecretMeta {
+  name: string;
+  scope: 'global' | 'stack';
+  stack?: string | null;
 }
 
 export interface StackSummary {

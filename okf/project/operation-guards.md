@@ -4,7 +4,7 @@ title: Operation guards across UI, MCP and server
 description: The rule that an operation's allow/block decision is defined once server-side and applied on every surface — client UI, MCP and REST — in the same change.
 tags: [convention, guards, permissions, mcp, ui, api]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T07:50:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -60,7 +60,7 @@ All four landed in the same change — see [Portal visibility & ordering](/proje
 
 # Worked example — step-up TOTP for destructive actions
 
-Destructive REST endpoints (`DELETE` on stacks, images, registries, hosts, clusters, portal apps,
+Destructive REST endpoints (`DELETE` on stacks, stack Vault secrets, images, registries, hosts, clusters, portal apps,
 webhooks, users, passkeys, MCP keys; `POST` on MCP key rotate, SSL regenerate, image prune, stack
 `down`, and container `remove`/`kill`) require step-up TOTP confirmation when the signed-in user has
 2FA enabled:
@@ -78,7 +78,10 @@ webhooks, users, passkeys, MCP keys; `POST` on MCP key rotate, SSL regenerate, i
 4. **MCP (deliberate surface difference):** MCP is non-interactive and authenticates via scoped
    bearer keys (`ehdm_…`) rather than user cookie sessions; destructive MCP actions are instead gated
    by the independent `delete` scope (`write` never implies `delete`), as documented in
-   [MCP server permissions & audit](/project/mcp.md).[^mcp]
+   [MCP server permissions & audit](/project/mcp.md). For stack Vault secrets specifically, REST
+   exposes names-only listing (`GET /api/stacks/secrets`) and step-up-protected deletion
+   (`DELETE /api/stacks/secrets/{name}`), while MCP intentionally stays write-only
+   (`save_stack_secret`) without secret listing or deletion.[^mcp]
 
 # Checklist for a new guard
 

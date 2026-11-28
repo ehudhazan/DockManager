@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T07:50:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -26,6 +26,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
 |------|------|
 | `src/App.tsx` | App shell (sidebar, top bar, bottom nav, command palette) plus every view and the terminal drawer |
 | `src/yaml.ts` | Compose schema tree, completion engine, smart Enter/Tab indentation and the local enum lint behind `YamlEditor` |
+| `src/utils.ts` | Pure client helpers: incremental SSE parser (`parseSseLines`) for `POST /api/images/pull`, pull-progress formatter (`formatPullEvent`), ANSI SGR log tokenizer (`parseAnsiSegments`), sensitive env key matcher (`isSensitiveEnvKey`), and text download helper (`downloadTextFile`) |
 | `src/ui.tsx` | Shared atoms: `InfoTip`, `StatusPill`, `RoleBadge`, `PageHeader`, `Section`, `StatTile`, `EmptyState`, `Sparkline`, `TrafficChart`, `MiniMetric`, `Tabs`, `Toggle`, `Field`, `ConfirmButton`, `Modal`, `Callout`, `Skeleton`, `Expand`, `MetricRow`, `RefreshControl`, `counterRate`, `usePersistentState`, `classNames`, `formatBytes`, `formatNumber`, `formatPercent`, `formatRate`, `formatDuration`, `intervalLabel`, `roleBlurb`, and the `Notify`/`OpenTerminal` prop types |
 | `src/icons.tsx` | Dependency-free 24x24 line-icon set (`Icon` + `IconName`), replacing the original emoji |
 | `src/index.css` | Tailwind layers plus focus rings, background gradient, thin mobile scrollbars, and min touch heights |
@@ -66,13 +67,9 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   and are redirected away from admin-only views.
 * **Human-readable values.** Use `formatBytes` for image sizes, disk totals, prune results and
   file listings, and `formatRelative` for created/last-seen timestamps; never show raw bytes.
-* **Exec UX.** The terminal drawer always shows why a session ended; Inspect offers a shell
-  picker (`/bin/sh`, `/bin/bash`, `/bin/ash`, `/bin/busybox sh`) and the server replaces
-  distroless "no shell" OCI errors with guidance to try another interpreter or use Files.
-* **Images clarity.** Show repository:tag or an explicit `untagged` badge, the short image ID,
-  relative creation age, human size, and a used-by count derived from containers (Docker's
-  `Containers` field is `-1`, so it is not trusted). Rows and cards are selectable (with a
-  header select-all and a "Select unused" shortcut) and a bulk bar can delete the selection.
+* **Exec UX & persistent multi-tab terminals.** `TerminalDrawer` keeps every open `TerminalPane` mounted (hiding inactive tabs or a collapsed drawer with CSS rather than unmounting them), so switching tabs or hiding the drawer never kills active WebSocket shells or wipes scrollback. Each tab shows live/closed status, closed tabs offer a **Reconnect** button, the drawer toggles between compact (`55vh`) and expanded (`85vh`) heights, hiding active tabs shows a **Terminals (N)** pill in `TopBar`, and `MobileTouchBar` writes directly to the active tab's WebSocket writer. Inspect offers a shell picker (`/bin/sh`, `/bin/bash`, `/bin/ash`, `/bin/busybox sh`) and the server replaces distroless "no shell" OCI errors with guidance to try another interpreter or use Files.
+* **Container Inspector depth.** `ContainerInspector` displays the container's human name, status pill, and a one-click **Export Compose** modal (Copy YAML + Save & open in Stacks). Its four tabs cover **Overview** (image, restart policy, networks, mounts, labels, and environment variables with automatic masking + reveal/copy for sensitive keys), **Stats & CVE**, **Logs** (tail selector `100`–`2000`, Pause/Resume with buffered count, Auto-scroll, Clear, Copy, `.log` download, timestamps toggle, and ANSI SGR color rendering), and **Files** (auto-loads `/`, clickable path breadcrumbs, file upload via `PUT /api/containers/{id}/archive`, and inline UTF-8 text preview/editor up to 512 KB). Pressing `Escape` closes the inspector when no nested modal is open.
+* **Images clarity & streaming pull.** Show repository:tag or an explicit `untagged` badge, the short image ID, relative creation age, human size, and a used-by count derived from containers (Docker's `Containers` field is `-1`, so it is not trusted). Pull streams `POST /api/images/pull` via `fetch().body.getReader()` with a **Registry** selector, **Cancel pull**, and `activeHost` forwarding (`pruneImages`, `removeImage`, and `RunImageModal` also forward `activeHost`). Rows and cards are selectable (with a header select-all and a "Select unused" shortcut) and a bulk bar can delete the selection.
 * **Run image.** Every image has a **Run** action that opens a dialog for a container name,
   command/args, `KEY=VALUE` environment lines, `host:container[/proto]` port mappings and a
   restart policy, then creates and starts it (`POST /api/containers`) and jumps to Containers.
@@ -94,24 +91,37 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   scale-to-zero); see [Portal visibility & ordering](/project/portal.md).
 * **Containers at a glance.** The container table and cards show published/exposed ports, relative
   creation age and writable-layer size (`size=1` on the Docker list) alongside Inspect, Exec,
-  Restart, Start/Stop and two-step **Remove** actions. Both `ContainersView` and `ContainerInspector`
-  forward the selected `activeHost` (`hostId`) to stats, logs, files, exec and CVE scan calls.
+  Restart, Start/Stop and two-step **Remove** actions, plus status filter pills (`All`/`Running`/
+  `Stopped`/`Paused`), multi-select bulk actions (`Start`/`Stop`/`Restart`/`Remove`), clickable
+  container names to open `ContainerInspector`, and a **Run image** shortcut. Both `ContainersView`
+  and `ContainerInspector` forward the selected `activeHost` (`hostId`) to stats, logs, files, exec
+  and CVE scan calls.
 * **Step-up TOTP confirmation.** When the signed-in user has TOTP enabled and triggers a destructive
-  REST action (deleting stacks/containers/images/registries/hosts/clusters/portal apps/webhooks/users/
-  passkeys/MCP keys, pruning images, rotating keys, tearing down stacks or regenerating TLS certs),
-  `api.ts` intercepts `403 { requiresStepUp: true }`, opens a global `StepUpTotpModal`, and retries
-  with `X-EHDM-Totp`. Once confirmed, a 2-minute server window lets follow-up bulk items complete
-  without re-prompting.
+  REST action (deleting stacks/stack Vault secrets/containers/images/registries/hosts/clusters/portal
+  apps/webhooks/users/passkeys/MCP keys, pruning images, rotating keys, tearing down stacks or
+  regenerating TLS certs), `api.ts` intercepts `403 { requiresStepUp: true }`, opens a global
+  `StepUpTotpModal`, and retries with `X-EHDM-Totp`. Once confirmed, a 2-minute server window lets
+  follow-up bulk items complete without re-prompting.
 * **Security & SSO coverage.** Security & SSO includes a **Change password** card (requiring current
   password + TOTP code when 2FA is active), a current-code confirmation modal before disabling TOTP,
   provider tabs for Google and Microsoft OIDC (with a Microsoft **Tenant ID** field), an `Enabled`
   toggle for SAML 2.0 SP, and a **SAML 2.0 Identity Provider** card managing `allowedSps`
   (`EntityId` + `https://` `AcsUrl`).
-* **Kubernetes namespaces.** The namespace field is a picker populated from
-  `GET /api/clusters/{id}/namespaces` (with an **All namespaces** option), falling back to free text
-  only when the list cannot be loaded.
-* **Command palette, not help.** The top-bar button is labelled **Commands**; the palette header
-  states it is a keyboard way to move around and act (`Ctrl/⌘+K`), not the help system.
+* **Stacks `.env`, Vault secrets & unsaved guard.** `StacksView` forwards `activeHost` to stack
+  stats, deploy, and lifecycle actions, adds busy states, error toasts, and a two-step confirmation
+  on `down`, guards unsaved YAML/`.env` edits when switching stacks (`unsaved` badge + confirmation
+  modal), adds a **`.env` & Vault secrets** tab (round-tripping `/data/stacks/{name}/.env` and
+  managing names-only stack/global Vault secrets with `+ .env` / copy-ref / step-up-guarded delete),
+  adds Inspect & Exec quick buttons in `StackStatsPanel`, and adds Copy / Save-as-stack actions to
+  the 3-way converter.
+* **Kubernetes depth.** `KubernetesView` adds `RefreshControl`, workload search, **Workloads**
+  (Pods with ready/restart counts and a **Logs** modal using `GET /api/clusters/{id}/pods/{ns}/{name}/logs`,
+  plus Deployments whose Rollout/Scale actions use each deployment's own `metadata.namespace` even
+  under **All namespaces** `*`) and **Networking** (`Services` and Gateway API `HTTPRoutes`) tabs.
+* **Command palette & `/` search.** The top-bar button is labelled **Commands** (`Ctrl/⌘+K`); the
+  palette supports `↑`/`↓`/`Enter`/`Esc` keyboard navigation and searches views, actions, hosts,
+  portal apps, stacks, and containers (Inspect/Exec). Pressing `/` outside an input focuses the
+  active view's search box (`[data-search-input]`).
 * **MCP key editor.** Security → MCP API keys opens a dialog with per-service **list / read / write /
   delete** checkboxes (a searchable service list, an *All services* row with per-action toggles, presets and
   `Unrestricted (*:*)`), shows the resulting scope string as copyable text, and after creation

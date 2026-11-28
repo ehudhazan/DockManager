@@ -411,6 +411,46 @@ try
         Assert(negResp!["error"]!["code"]!.GetValue<int>() == -32602, "Negative hostId should return -32602");
     });
 
+    await TestAsync("16. Stack .env read/write & path containment", async () =>
+    {
+        await compose.SaveAsync("demo-env", "services:\n  web:\n    image: nginx:alpine\n");
+        Assert(await compose.ReadEnvAsync("demo-env") == "", "Missing .env should read as empty string");
+        await compose.SaveEnvAsync("demo-env", "TZ=UTC\nAPI_KEY=${VAULT:DEMO_KEY}\n");
+        var readBack = await compose.ReadEnvAsync("demo-env");
+        Assert(readBack.Contains("TZ=UTC", StringComparison.Ordinal) && readBack.Contains("${VAULT:DEMO_KEY}", StringComparison.Ordinal),
+            ".env should round-trip verbatim");
+        await AssertThrowsAsync<ArgumentException>(() => compose.SaveEnvAsync("../escape", "X=1"),
+            "SaveEnvAsync must reject path traversal");
+        await AssertThrowsAsync<ArgumentException>(() => compose.ReadEnvAsync("../escape"),
+            "ReadEnvAsync must reject path traversal");
+    });
+
+    await TestAsync("17. Vault secret metadata listing, scoping, validation & deletion", async () =>
+    {
+        await compose.SetSecretAsync("GLOBAL_TOKEN", "super-secret-global");
+        await compose.SetStackSecretAsync("alpha", "DB_PASS", "alpha-pass");
+        await compose.SetStackSecretAsync("beta", "DB_PASS", "beta-pass");
+
+        await AssertThrowsAsync<ArgumentException>(() => compose.SetSecretAsync("bad:name", "x"),
+            "Secret names containing ':' must be rejected");
+
+        var alphaList = await compose.ListSecretMetadataAsync("alpha");
+        Assert(alphaList.Any(s => s.Name == "DB_PASS" && s.Scope == "stack" && s.Stack == "alpha"),
+            "Alpha stack list should include alpha's DB_PASS");
+        Assert(alphaList.Any(s => s.Name == "GLOBAL_TOKEN" && s.Scope == "global" && s.Stack is null),
+            "Alpha stack list should include global secrets");
+        Assert(!alphaList.Any(s => s.Stack == "beta"), "Alpha stack list must not include beta secrets");
+        var serialized = JsonSerializer.Serialize(alphaList);
+        Assert(!serialized.Contains("super-secret-global", StringComparison.Ordinal) && !serialized.Contains("alpha-pass", StringComparison.Ordinal),
+            "Metadata list must never expose secret plaintext");
+
+        Assert(await compose.DeleteSecretAsync("DB_PASS", "alpha"), "Deleting alpha DB_PASS should succeed");
+        Assert(await compose.GetSecretAsync("DB_PASS", default, "alpha") is null, "Deleted alpha secret should be gone");
+        Assert(await compose.GetSecretAsync("DB_PASS", default, "beta") == "beta-pass", "Deleting alpha secret must not affect beta");
+        Assert(await compose.DeleteSecretAsync("GLOBAL_TOKEN", null), "Deleting global secret should succeed");
+        Assert(await compose.GetSecretAsync("GLOBAL_TOKEN") is null, "Deleted global secret should be gone");
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

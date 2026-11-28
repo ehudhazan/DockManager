@@ -23,6 +23,7 @@ import type {
   PortalCandidatesResponse,
   RegistryInfo,
   SessionUser,
+  StackSecretMeta,
   StackStats,
   StackSummary,
   SystemInfo,
@@ -32,6 +33,7 @@ import type {
   WebhookInfo
 } from './types';
 import type { YamlIssue } from './yaml';
+import { parseSseLines } from './utils';
 
 const jsonHeaders = { 'Content-Type': 'application/json', 'X-Requested-With': 'eh-dockmanager' };
 
@@ -167,19 +169,23 @@ export const api = {
 
   // ── Stacks ──────────────────────────────────────────────────────────────
   stacks: () => get<StackSummary[]>('/api/stacks'),
-  stack: (name: string) => get<{ name: string; yaml: string; meta: unknown }>(`/api/stacks/${name}`),
-  stackStats: (name: string) => get<StackStats>(`/api/stacks/${name}/stats`),
+  stack: (name: string) => get<{ name: string; yaml: string; env?: string; meta: unknown }>(`/api/stacks/${encodeURIComponent(name)}`),
+  stackStats: (name: string, hostId?: number) =>
+    get<StackStats>(`/api/stacks/${encodeURIComponent(name)}/stats${hostId ? `?hostId=${hostId}` : ''}`),
   validateStack: (yaml: string) =>
     post<{ valid: boolean; name?: string | null; serviceCount: number; issues: YamlIssue[] }>(
       '/api/stacks/validate',
       { yaml }
     ),
-  saveStack: (name: string, payload: Record<string, unknown>) => put<{ saved: boolean }>(`/api/stacks/${name}`, payload),
-  deleteStack: (name: string) => del<{ deleted: boolean }>(`/api/stacks/${name}`),
-  deployStack: (name: string) => post<unknown>(`/api/stacks/${name}/deploy`),
-  stackAction: (name: string, action: string) => post<unknown>(`/api/stacks/${name}/action`, { action }),
+  saveStack: (name: string, payload: Record<string, unknown>) =>
+    put<{ saved: boolean }>(`/api/stacks/${encodeURIComponent(name)}`, payload),
+  deleteStack: (name: string) => del<{ deleted: boolean }>(`/api/stacks/${encodeURIComponent(name)}`),
+  deployStack: (name: string, hostId?: number) =>
+    post<unknown>(`/api/stacks/${encodeURIComponent(name)}/deploy${hostId ? `?hostId=${hostId}` : ''}`),
+  stackAction: (name: string, action: string, hostId?: number) =>
+    post<unknown>(`/api/stacks/${encodeURIComponent(name)}/action${hostId ? `?hostId=${hostId}` : ''}`, { action }),
   setAutoUpdate: (name: string, payload: Record<string, unknown>) =>
-    put<{ saved: boolean }>(`/api/stacks/${name}/autoupdate`, payload),
+    put<{ saved: boolean }>(`/api/stacks/${encodeURIComponent(name)}/autoupdate`, payload),
   convertDockerRun: (command: string) => post<ConvertResult>('/api/stacks/convert/docker-run', { source: command }),
   convertToK8s: (payload: { source?: string; name?: string }) =>
     reqText('/api/stacks/convert/compose-to-k8s', {
@@ -188,7 +194,14 @@ export const api = {
       body: JSON.stringify(payload)
     }),
   importStack: (name: string, url: string) => post<{ imported: boolean }>('/api/stacks/import', { name, url }),
-  saveSecret: (name: string, value: string) => post<{ saved: boolean }>('/api/stacks/secrets', { name, value }),
+  stackSecrets: (stack?: string) =>
+    get<StackSecretMeta[]>(`/api/stacks/secrets${stack ? `?stack=${encodeURIComponent(stack)}` : ''}`),
+  saveSecret: (name: string, value: string, stack?: string) =>
+    post<{ saved: boolean }>('/api/stacks/secrets', { name, value, stack }),
+  deleteSecret: (name: string, stack?: string) =>
+    del<{ deleted: boolean }>(
+      `/api/stacks/secrets/${encodeURIComponent(name)}${stack ? `?stack=${encodeURIComponent(stack)}` : ''}`
+    ),
 
   // ── Containers ──────────────────────────────────────────────────────────
   containers: (hostId?: number) =>
@@ -213,6 +226,50 @@ export const api = {
     get<TarEntryInfo[]>(`/api/containers/${encodeURIComponent(id)}/archive?path=${encodeURIComponent(path)}${hostId ? `&hostId=${hostId}` : ''}`),
   archiveFileUrl: (id: string, path: string, hostId?: number) =>
     `/api/containers/${encodeURIComponent(id)}/archive/file?path=${encodeURIComponent(path)}${hostId ? `&hostId=${hostId}` : ''}`,
+  readArchiveFileText: async (
+    id: string,
+    path: string,
+    hostId?: number,
+    maxBytes = 512 * 1024
+  ): Promise<{ text?: string; binary: boolean; size: number; tooLarge?: boolean }> => {
+    const response = await fetch(
+      `/api/containers/${encodeURIComponent(id)}/archive/file?path=${encodeURIComponent(path)}${hostId ? `&hostId=${hostId}` : ''}`,
+      { credentials: 'same-origin', headers: { 'X-Requested-With': 'eh-dockmanager' } }
+    );
+    if (!response.ok) {
+      const msg = await response.text().catch(() => '');
+      throw new Error(msg || `${response.status} ${response.statusText}`);
+    }
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) return { binary: false, size: buf.byteLength, tooLarge: true };
+    const sample = buf.subarray(0, Math.min(buf.byteLength, 8192));
+    for (let i = 0; i < sample.length; i += 1) {
+      if (sample[i] === 0) return { binary: true, size: buf.byteLength };
+    }
+    return { text: new TextDecoder('utf-8', { fatal: false }).decode(buf), binary: false, size: buf.byteLength };
+  },
+  uploadArchiveFile: async (
+    id: string,
+    dirPath: string,
+    fileName: string,
+    content: Blob | string,
+    hostId?: number
+  ): Promise<{ uploaded: boolean }> => {
+    const query = `path=${encodeURIComponent(dirPath)}&fileName=${encodeURIComponent(fileName)}${hostId ? `&hostId=${hostId}` : ''}`;
+    const response = await fetch(`/api/containers/${encodeURIComponent(id)}/archive?${query}`, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'eh-dockmanager' },
+      body: content
+    });
+    const text = await response.text();
+    const body = text.length > 0 ? safeParse(text) : undefined;
+    if (!response.ok) {
+      const message = (body && (body.error || body.title)) || `${response.status} ${response.statusText}`;
+      throw new Error(typeof message === 'string' ? message : JSON.stringify(message));
+    }
+    return (body as { uploaded: boolean }) ?? { uploaded: true };
+  },
   exportCompose: (id: string, hostId?: number) =>
     post<ConvertResult>(`/api/containers/${encodeURIComponent(id)}/export-compose${hostId ? `?hostId=${hostId}` : ''}`),
   cveScan: (id: string, hostId?: number) =>
@@ -223,10 +280,40 @@ export const api = {
     get<DockerImageSummary[]>(`/api/images${hostId ? `?hostId=${hostId}` : ''}`),
   pruneImages: (dangling: boolean, hostId?: number) =>
     post<{ ImagesDeleted?: unknown[]; SpaceReclaimed?: number }>(`/api/images/prune?dangling=${dangling}${hostId ? `&hostId=${hostId}` : ''}`),
-  pullUrl: (image: string, tag = 'latest', registryId?: number, hostId?: number) =>
-    `/api/images/pull?image=${encodeURIComponent(image)}&tag=${encodeURIComponent(tag)}` +
-    (registryId ? `&registryId=${registryId}` : '') +
-    (hostId ? `&hostId=${hostId}` : ''),
+  pullImageStream: async (
+    payload: { image: string; tag?: string; registryId?: number },
+    hostId: number | undefined,
+    onEvent: (raw: string) => void,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const response = await fetch(`/api/images/pull${hostId ? `?hostId=${hostId}` : ''}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: jsonHeaders,
+      body: JSON.stringify(payload),
+      signal
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      const body = text ? safeParse(text) : undefined;
+      const msg = (body && (body.error || body.title)) || `${response.status} ${response.statusText}`;
+      throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+    }
+    const reader = response.body?.getReader();
+    if (!reader) return;
+    const decoder = new TextDecoder();
+    let carry = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      const parsed = parseSseLines(chunk, carry);
+      carry = parsed.carry;
+      for (const evt of parsed.events) onEvent(evt);
+    }
+    const tail = parseSseLines('\n\n', carry);
+    for (const evt of tail.events) onEvent(evt);
+  },
   pullImage: (image: string, tag: string, registryId?: number, hostId?: number) =>
     post<unknown>(`/api/images/pull${hostId ? `?hostId=${hostId}` : ''}`, { image, tag, registryId }),
   removeImage: (id: string, hostId?: number) =>
@@ -278,7 +365,13 @@ export const api = {
   restartDeployment: (id: number, ns: string, name: string) =>
     post<{ ok: boolean }>(`/api/clusters/${id}/deployments/${ns}/${name}/restart`),
   scaleDeployment: (id: number, ns: string, name: string, replicas: number) =>
-    post<{ ok: boolean }>(`/api/clusters/${id}/deployments/${ns}/${name}/scale`, { replicas }),
+    post<{ ok: boolean }>(`/api/clusters/${id}/deployments/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/scale`, { replicas }),
+  podLogs: (id: number, ns: string, pod: string, container?: string, timestamps = true) => {
+    const params = new URLSearchParams();
+    if (container) params.set('container', container);
+    params.set('timestamps', timestamps ? '1' : '0');
+    return reqText(`/api/clusters/${id}/pods/${encodeURIComponent(ns)}/${encodeURIComponent(pod)}/logs?${params.toString()}`);
+  },
 
   // ── Webhooks ────────────────────────────────────────────────────────────
   webhooks: () => get<WebhookInfo[]>('/api/webhooks'),

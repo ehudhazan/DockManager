@@ -4,7 +4,7 @@ title: Delivered implementation
 description: What was actually built and verified for eh.DockManager, the generated file set, runtime behaviours exercised, and the deviations from PROMPT.md discovered during the build.
 tags: [status, implementation, build, deviations]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T06:45:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-11-28T08:15:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -571,6 +571,34 @@ Verified: `dotnet build` (0 errors), `dotnet run --project tests/eh.DockManager.
 passed, adding step-up TOTP and MCP `hostId` checks), `npm run typecheck`, `npm run build`, and
 `npm test` (38/38 passed). No `verified` entry was added (self-run checks are not independent
 verification).
+
+# Eighteenth pass — four-pass usability upgrade (Passes A–D)
+
+Comprehensive usability upgrade across desktop and mobile without adding new NuGet or npm packages:
+
+* **Pass A (core UX fixes & keyboard navigation):** Fixed UI image pull to stream `POST /api/images/pull` via `fetch().body.getReader()` + new `src/utils.ts` (`parseSseLines`, `formatPullEvent`) with a Registry selector and Cancel button; wired `activeHost` across Images (`pull`, `prune`, `remove`, `RunImageModal`), Stacks (`stats`/`deploy`/`action`, plus server `GET /api/stacks/{name}/stats` reading `?hostId=`), and Dashboard CVE scans; fixed `TerminalDrawer` to keep all open tabs mounted (preserving WebSocket sessions across tab switches and drawer hide), added a TopBar **Terminals (N)** reopen pill, compact/expand height toggle, Reconnect button, and direct WebSocket writer for `MobileTouchBar`; added `↑`/`↓`/`Enter`/`Esc` keyboard navigation + dynamic fleet search (hosts, portal apps, stacks, containers) to `CommandPalette` and global `/` search focus.
+* **Pass B (Container Inspector upgrade):** Added human container name + status pill + **Export Compose** modal (Copy YAML + Save & open in Stacks), **Overview** tab (`GET /api/containers/{id}` with sensitive env masking + reveal/copy, networks, mounts, labels), upgraded **Logs** tab (tail selector `100`–`2000`, Pause/Resume with buffered count, Auto-scroll, Clear, Copy, `.log` download, ANSI SGR colors via `parseAnsiSegments`), and upgraded **Files** tab (auto-load `/`, clickable breadcrumbs, upload via `PUT /api/containers/{id}/archive`, inline UTF-8 text preview/editor up to 512 KB).
+* **Pass C (Stacks & Kubernetes depth):** Added `ReadEnvAsync`/`SaveEnvAsync` and `ListSecretMetadataAsync`/`DeleteSecretAsync` (`ComposeAndConverters.cs`, `SqliteWalStore.cs`), extended `GET`/`PUT /api/stacks/{name}` with `.env`, added `GET /api/stacks/secrets` (names/scopes only, never plaintext) and step-up-guarded `DELETE /api/stacks/secrets/{name}` (`Program.cs`); upgraded `StacksView` with `.env & Vault secrets` tab, unsaved-change confirmation guard, action busy/error states + `down` confirm, Inspect/Exec links in `StackStatsPanel`, and Copy/Save-as-stack in the 3-way converter; upgraded `KubernetesView` with `RefreshControl`, search filter, **Workloads** + **Networking** (`Services`/`HTTPRoutes`) tabs, `PodLogsModal` (`GET /api/clusters/{id}/pods/{ns}/{name}/logs`), and per-deployment `metadata.namespace` for Rollout/Scale under `*`.
+* **Pass D (Fleet & Portal polish):** Added cached `containerState` to `GET /api/portal/landing`, Portal status badges (`running`/`sleeping`), category filter chips, HTML5 drag-and-drop card reordering, explicit manual-conversion toast on hide, and copy-URL/copy-endpoint buttons; added status filter pills (`All`/`Running`/`Stopped`/`Paused`), multi-select bulk bar (`Start`/`Stop`/`Restart`/`Remove`), and clickable container names to `ContainersView`; added clickable container rows, CVE container picker + `Scan all`, and Provenance actor filters to `DashboardView`.
+* **Live bug caught & fixed during verification:** Playwright verification caught React error `#310` in `TerminalDrawer` (two `useCallback` hooks placed after an early `if (tabs.length === 0) return null;`). Moved the hooks above the guard, rebuilt (`2026.11.28.14`, `appVersion: 1.0.0+6c3384112e35`), redeployed, and re-verified.
+
+Verified: `dotnet build` (0 errors), `dotnet run --project tests/eh.DockManager.Server.Tests` (17/17 passed), `npm run typecheck`, `npm run build`, `npm test` (43/43 passed: 38 yaml + 5 utils checks), `./build.sh --no-push`, live API smoke suite (6/6 checks), and live Playwright desktop (`1280×820`) + mobile (`390×844`, `0px` horizontal overflow across all 7 touched views, zero React errors). No `verified` entry was added (self-run checks are not independent verification).
+
+# Nineteenth pass — Kubernetes quickstart manifests & deployment bundle
+
+Driven by the operator's request for out-of-the-box Docker Compose and Kubernetes quickstart manifests (`Deployment`, `Service`, `Ingress`, `ConfigMap`):
+
+* Verified `docker-compose.yml` and `.env.example` at repository root are complete and operational.
+* Added dedicated Kubernetes quickstart directory under `deploy/k8s/`:
+  * `01-configmap.yaml`: `ConfigMap` (`dockmanager-config`) and `Secret` (`dockmanager-secret`).
+  * `02-pvc.yaml`: `PersistentVolumeClaim` (`dockmanager-data`, 10Gi RWO) for `/data` persistence.
+  * `03-deployment.yaml`: `Deployment` (`dockmanager`, 1 replica, `Recreate` strategy, distroless non-root `64198:64198`, `fsGroup: 64198`, read-only rootfs, 32Mi tmpfs `/tmp`, exec health probes).
+  * `04-service.yaml`: `Service` (`dockmanager`, ClusterIP, ports 80, 443, 8443).
+  * `05-ingress.yaml`: `Ingress` (`dockmanager`, `dock.lan` rule to port 443 with HTTPS backend).
+  * `kustomization.yaml`: Kustomize composition file.
+  * `quickstart.yaml`: All-in-one concatenated manifest for single-command `kubectl apply -f deploy/k8s/quickstart.yaml`.
+* Updated `README.md` and [Host preparation](/project/deployment.md) with the Kubernetes quickstart documentation.
+* Updated [Project overview](/project/overview.md) repository layout table.
 
 # Notes
 

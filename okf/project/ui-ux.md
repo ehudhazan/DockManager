@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:06:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:22:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -151,8 +151,8 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   MCP client at `/mcp`, that users are manageable over MCP **except Admin accounts**, and that the key
   **name** is what appears in the audit log; see [MCP server permissions & audit](/project/mcp.md).
 * **Refresh control everywhere it matters.** A compact **Refresh** dropdown (Off / 1s / 5s / 10s / 30s /
-  1m / 5m / 10m / 30m) replaces the old Live checkbox on the Portal, Dashboard, Containers, Stacks and Images
-  views; the chosen interval is persisted per view (`ehdm.refresh.*`) and the defaults are editable in
+  1m / 5m / 10m / 30m) replaces the old Live checkbox on the Portal, Dashboard, Containers, Stacks, Kubernetes and Images
+  views; changing it applies immediately on input/selection (without waiting for blur, triggering an immediate refresh when set > 0, and syncing `usePersistentState` across mounted views), and the defaults are editable in
   Settings → **Display settings**. The legacy 5 s/12 s timers are gone.
 * **Expandable operational info.** `Expand` is a disclosure: an always-visible summary line plus details
   hidden until expanded. It is used everywhere operational depth exists — portal cards ("More info"),

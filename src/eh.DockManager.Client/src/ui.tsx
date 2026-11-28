@@ -835,6 +835,26 @@ export function usePersistentState<T>(key: string, initial: T): [T, (value: T) =
       return initial;
     }
   });
+  useEffect(() => {
+    const onSync = (event: Event) => {
+      const detail = (event as CustomEvent<{ key: string; value: T }>).detail;
+      if (detail?.key === key) setValue(detail.value);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== key) return;
+      try {
+        setValue(event.newValue === null ? initial : (JSON.parse(event.newValue) as T));
+      } catch {
+        setValue(initial);
+      }
+    };
+    window.addEventListener('ehdm-persistent-state', onSync);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('ehdm-persistent-state', onSync);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [key, initial]);
   const update = (next: T) => {
     setValue(next);
     try {
@@ -842,6 +862,7 @@ export function usePersistentState<T>(key: string, initial: T): [T, (value: T) =
     } catch {
       /* private mode: keep the in-memory value only */
     }
+    window.dispatchEvent(new CustomEvent('ehdm-persistent-state', { detail: { key, value: next } }));
   };
   return [value, update];
 }
@@ -862,6 +883,10 @@ export function RefreshControl({
   label?: string;
   presets?: readonly number[];
 }) {
+  const handleImmediateChange = (raw: string) => {
+    const next = Number(raw);
+    if (!Number.isNaN(next) && next !== value) onChange(next);
+  };
   return (
     <label className="flex items-center gap-1.5 text-xs text-slate-400">
       <Icon name="refreshCw" className="h-3.5 w-3.5" />
@@ -870,7 +895,8 @@ export function RefreshControl({
         className="input w-20 py-1 text-xs"
         value={value}
         aria-label={label}
-        onChange={(event) => onChange(Number(event.target.value))}
+        onInput={(event) => handleImmediateChange(event.currentTarget.value)}
+        onChange={(event) => handleImmediateChange(event.currentTarget.value)}
       >
         {presets.map((seconds) => (
           <option key={seconds} value={seconds}>{intervalLabel(seconds)}</option>

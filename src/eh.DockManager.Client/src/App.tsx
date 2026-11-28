@@ -1575,7 +1575,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
           </div>
           {controlsOpen && (
             <div className="flex flex-wrap items-center gap-2">
-              <RefreshControl value={refresh} onChange={setRefresh} />
+              <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
               <button className="btn-ghost" onClick={async () => { await api.refreshPortal(); load(); notify('Discovery refreshed', 'success'); }}>
                 <Icon name="refreshCw" className="h-4 w-4" /> Refresh
               </button>
@@ -2490,7 +2490,7 @@ function DashboardView({
   const [scanning, setScanning] = useState(false);
   const [scanLabel, setScanLabel] = useState('');
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.dashboard', 10);
-  const [sortKey, setSortKey] = useState<'cpu' | 'mem' | 'net' | 'size' | 'name'>('cpu');
+  const [sortKey, setSortKey] = useState<'cpu' | 'mem' | 'net' | 'size' | 'name'>('name');
   const [expandedContainer, setExpandedContainer] = useState<string | null>(null);
 
   const inFlight = useRef(false);
@@ -2646,7 +2646,7 @@ function DashboardView({
         info="Overall totals, a live per-container breakdown and one panel per Docker host. Polling uses the Refresh interval above; every tile links to the area it describes."
         actions={
           <>
-            <RefreshControl value={refresh} onChange={setRefresh} />
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(true, true); }} />
             <button className="btn-ghost" onClick={() => load(true)}>
               <Icon name="refreshCw" className="h-4 w-4" /> Refresh
             </button>
@@ -3340,7 +3340,7 @@ function StacksView({
         info="Each stack is a compose.yaml plus an optional .env and encrypted Vault secrets (${VAULT:NAME}). Deploy recreates only services whose image changed on the selected Docker host."
         actions={
           <>
-            <RefreshControl value={refresh} onChange={setRefresh} />
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button className="btn-ghost" onClick={() => setImportOpen(true)}><Icon name="download" className="h-4 w-4" /> <span className="hidden sm:inline">Import URL</span></button>
             <button className="btn-primary" onClick={() => { setNewName(''); setNewOpen(true); }}><Icon name="plus" className="h-4 w-4" /> New stack</button>
           </>
@@ -4376,7 +4376,7 @@ function ContainersView({
         info="Click any container name to open Overview, Stats, Logs and Files. Select multiple containers for bulk start/stop/restart/remove. On mobile, swipe a card right for start/stop & restart or left for exec & remove."
         actions={
           <>
-            <RefreshControl value={refresh} onChange={setRefresh} />
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
             <button className="btn-primary" onClick={() => setView('images')} title="Pick an image to run a new container">
               <Icon name="plus" className="h-4 w-4" /> <span className="hidden sm:inline">Run image</span>
@@ -5722,7 +5722,7 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
         info="Import a kubeconfig to manage a cluster. The workload list is scoped to the namespace picker; pods support Logs and Exec, deployments support Rollout and Scale."
         actions={
           <>
-            <RefreshControl value={refresh} onChange={setRefresh} />
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) loadWorkloads(); }} />
             <button className="btn-ghost" onClick={loadWorkloads}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
           </>
         }
@@ -6277,7 +6277,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
         info="An image is a read-only template; containers are created from it. 'Untagged' (dangling) images have no repository name — they are usually replaced builds and safe to prune. Pull by name:tag or add private registry credentials below."
         actions={
           <>
-            <RefreshControl value={refresh} onChange={setRefresh} />
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
           </>
         }
@@ -8253,8 +8253,21 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
           />
         )}
         {status?.imageName && <span className="min-w-0">Image <code className="break-all font-mono text-slate-200">{status.imageName}</code></span>}
-        {status?.lastCheckedAt && <span className="text-slate-400">Checked {formatRelative(status.lastCheckedAt)}</span>}
-        {status?.lastUpdatedAt && <span className="text-slate-400">Updated {formatRelative(status.lastUpdatedAt)}</span>}
+        <span className="text-slate-400">
+          Last check:{' '}
+          {status?.lastCheckedAt ? (
+            <span className="text-slate-300" title={new Date(status.lastCheckedAt).toLocaleString()}>
+              {formatRelative(status.lastCheckedAt)} ({new Date(status.lastCheckedAt).toLocaleString()})
+            </span>
+          ) : (
+            'Never'
+          )}
+        </span>
+        {status?.lastUpdatedAt && (
+          <span className="text-slate-400" title={new Date(status.lastUpdatedAt).toLocaleString()}>
+            Last updated: <span className="text-slate-300">{formatRelative(status.lastUpdatedAt)}</span>
+          </span>
+        )}
       </div>
 
       <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">

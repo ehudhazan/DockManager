@@ -31,6 +31,7 @@ services:
         # Build number for the date-based version; export BUILD_NUMBER, or use ./build.sh
         # which sets it to the git commit count. Empty falls back to a build-time clock value.
         BUILD_NUMBER: ${BUILD_NUMBER:-}
+        APP_VERSION: ${VERSION:-}
     # Published on Docker Hub as ehudhazan/dockmanager. `./build.sh` builds from source, tags
     # this name `latest` plus the date-based version, and pushes both; `docker compose pull`
     # fetches the published `latest`.

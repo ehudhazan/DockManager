@@ -8116,10 +8116,52 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
             status={!status.supported ? 'unavailable' : status.updateAvailable ? 'update available' : 'up to date'}
           />
         )}
-        <span>Version <code className="break-all font-mono text-slate-200">{status ? `v${status.currentVersion}` : '—'}</code></span>
         {status?.imageName && <span className="min-w-0">Image <code className="break-all font-mono text-slate-200">{status.imageName}</code></span>}
         {status?.lastCheckedAt && <span className="text-slate-400">Checked {formatRelative(status.lastCheckedAt)}</span>}
         {status?.lastUpdatedAt && <span className="text-slate-400">Updated {formatRelative(status.lastUpdatedAt)}</span>}
+      </div>
+
+      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div className="rounded-lg border border-ink-800 bg-ink-900/60 px-3 py-2">
+          <div className="text-[10px] uppercase tracking-wide text-slate-400">Current version</div>
+          <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
+            <code className="break-all font-mono text-sm font-semibold text-slate-100">
+              {status ? `v${status.currentVersion}` : '—'}
+            </code>
+            {status?.currentImageId && (
+              <span className="font-mono text-[11px] text-slate-400">
+                {status.currentImageId.replace(/^sha256:/, '').slice(0, 12)}
+              </span>
+            )}
+          </div>
+        </div>
+        <div className={classNames(
+          'rounded-lg border px-3 py-2',
+          status?.updateAvailable ? 'border-emerald-700/60 bg-emerald-950/30' : 'border-ink-800 bg-ink-900/60'
+        )}>
+          <div className="text-[10px] uppercase tracking-wide text-slate-400">
+            {status?.updateAvailable ? 'New version available' : 'Latest checked version'}
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
+            <code className={classNames(
+              'break-all font-mono text-sm font-semibold',
+              status?.updateAvailable ? 'text-emerald-300' : 'text-slate-200'
+            )}>
+              {!status
+                ? '—'
+                : status.updateAvailable
+                  ? (status.latestVersion ? `v${status.latestVersion}` : (status.latestImageId ? status.latestImageId.replace(/^sha256:/, '').slice(0, 12) : 'new image'))
+                  : status.lastCheckedAt
+                    ? `v${status.latestVersion ?? status.currentVersion}`
+                    : 'Not checked yet'}
+            </code>
+            {status?.latestImageId && (status.updateAvailable || status.lastCheckedAt) && (
+              <span className="font-mono text-[11px] text-slate-400">
+                {status.latestImageId.replace(/^sha256:/, '').slice(0, 12)}
+              </span>
+            )}
+          </div>
+        </div>
       </div>
 
       {status && !status.supported && status.unsupportedReason && (

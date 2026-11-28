@@ -99,6 +99,7 @@ export interface SelfUpdateStatus {
   imageName?: string | null;
   currentImageId?: string | null;
   latestImageId?: string | null;
+  latestVersion?: string | null;
   updateAvailable: boolean;
   enabled: boolean;
   intervalMinutes: number;

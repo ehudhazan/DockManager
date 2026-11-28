@@ -24,6 +24,7 @@ if [ -n "$BUILD_NUMBER" ]; then
 else
   VERSION="$(date -u +%Y.%m.%d | sed 's/\.0/./g').$(date -u +%H%M)"
 fi
+export VERSION
 echo "eh.DockManager build: BUILD_NUMBER=${BUILD_NUMBER:-<fallback>} VERSION=${VERSION}"
 
 # Split our own flags from the arguments forwarded to `docker compose build`.

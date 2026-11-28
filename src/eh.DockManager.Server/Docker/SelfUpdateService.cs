@@ -17,6 +17,7 @@ public sealed record SelfUpdateStatus(
     string? ImageName,
     string? CurrentImageId,
     string? LatestImageId,
+    string? LatestVersion,
     bool UpdateAvailable,
     bool Enabled,
     int IntervalMinutes,
@@ -65,6 +66,12 @@ public sealed class SelfUpdateService
         var (supported, reason, _, selfName, imageName, currentImageId, _) =
             await TryInspectSelfAsync(ct).ConfigureAwait(false);
 
+        var updateAvailable = supported && cfg.UpdateAvailable &&
+                              !string.Equals(currentImageId, cfg.LatestImageId, StringComparison.OrdinalIgnoreCase);
+        var latestVersion = updateAvailable
+            ? cfg.LatestVersion
+            : (cfg.LastCheckedAt is not null ? (cfg.LatestVersion ?? currentVersion) : null);
+
         return new SelfUpdateStatus(
             supported,
             reason,
@@ -73,7 +80,8 @@ public sealed class SelfUpdateService
             imageName ?? cfg.ImageName,
             currentImageId ?? cfg.CurrentImageId,
             cfg.LatestImageId,
-            supported && cfg.UpdateAvailable && !string.Equals(currentImageId, cfg.LatestImageId, StringComparison.OrdinalIgnoreCase),
+            latestVersion,
+            updateAvailable,
             cfg.Enabled,
             cfg.IntervalMinutes,
             cfg.DailyTime,
@@ -127,12 +135,15 @@ public sealed class SelfUpdateService
                                imgDoc.RootElement.TryGetProperty("Id", out var idProp)
                     ? idProp.GetString()
                     : null;
+                var updateAvailable = !string.IsNullOrWhiteSpace(latestId) &&
+                                      !string.Equals(currentImageId, latestId, StringComparison.OrdinalIgnoreCase);
+                var latestVersion = ExtractImageVersion(imgDoc.RootElement) ?? (updateAvailable ? null : currentVersion);
 
                 cfg.ImageName = imageName;
                 cfg.CurrentImageId = currentImageId;
                 cfg.LatestImageId = latestId ?? currentImageId;
-                cfg.UpdateAvailable = !string.IsNullOrWhiteSpace(latestId) &&
-                                      !string.Equals(currentImageId, latestId, StringComparison.OrdinalIgnoreCase);
+                cfg.LatestVersion = latestVersion;
+                cfg.UpdateAvailable = updateAvailable;
                 cfg.LastCheckedAt = DateTimeOffset.UtcNow;
                 cfg.LastError = null;
                 await SaveConfigAsync(cfg, ct).ConfigureAwait(false);
@@ -343,6 +354,37 @@ public sealed class SelfUpdateService
         if (lastColon > lastSlash)
             return (image[..lastColon], image[(lastColon + 1)..]);
         return (image, "latest");
+    }
+
+    private static string? ExtractImageVersion(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+
+        if (root.TryGetProperty("Config", out var cfg) &&
+            cfg.ValueKind == JsonValueKind.Object &&
+            cfg.TryGetProperty("Labels", out var labels) &&
+            labels.ValueKind == JsonValueKind.Object &&
+            labels.TryGetProperty("org.opencontainers.image.version", out var verProp))
+        {
+            var ver = verProp.GetString()?.Trim();
+            if (!string.IsNullOrWhiteSpace(ver)) return ver.TrimStart('v');
+        }
+
+        if (root.TryGetProperty("RepoTags", out var tags) && tags.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var tagEl in tags.EnumerateArray())
+            {
+                var tag = tagEl.GetString();
+                if (string.IsNullOrWhiteSpace(tag)) continue;
+                var colon = tag.LastIndexOf(':');
+                if (colon <= 0 || colon >= tag.Length - 1) continue;
+                var ver = tag[(colon + 1)..].Trim();
+                if (!string.Equals(ver, "latest", StringComparison.OrdinalIgnoreCase))
+                    return ver.TrimStart('v');
+            }
+        }
+
+        return null;
     }
 
     private static string ShortId(string? id)

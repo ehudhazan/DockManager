@@ -241,6 +241,7 @@ public sealed class SelfUpdateConfig
     public bool UpdateAvailable { get; set; }
     public string? CurrentImageId { get; set; }
     public string? LatestImageId { get; set; }
+    public string? LatestVersion { get; set; }
     public string? ImageName { get; set; }
 }
 

@@ -201,7 +201,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   **Let's Encrypt** section configures automatic HTTPS — see
   [Let's Encrypt (ACME v2)](/project/lets-encrypt.md). App version checking and self-update
   scheduling live on their own admin-only **Updates** view (`#updates`, under `Configure` in `NAV`),
-  where admins check for a new DockManager image, trigger a step-up-guarded **Update now**, and
+  where admins see **Current version** vs **Latest checked / New version** (populated from `org.opencontainers.image.version` or image tags), check for a new DockManager image, trigger a step-up-guarded **Update now**, and
   configure an automatic daily (`HH:mm`), weekly (day + `HH:mm`), or interval schedule.
 * **Installable app (PWA).** `public/manifest.webmanifest` (name, `standalone`, **raster PNG icons**
   at 192/512 plus maskable variants and an SVG extra), a pass-through `public/sw.js` registered from

@@ -379,7 +379,7 @@ certificateManager.SetPortalDomain(portalConfigurator.PortalDomain);
         var lanIp = await store.GetConfigAsync("portal.lanIp");
         var ips = new List<string> { "127.0.0.1", "::1" };
         if (!string.IsNullOrWhiteSpace(lanIp)) ips.Add(lanIp);
-        certificateManager.RegenerateServerCertificate(new[] { portalDomain, "*." + portalDomain, "localhost" }, ips);
+        certificateManager.RegenerateServerCertificate(PortalHostHelper.DefaultDnsSans(portalDomain), ips);
         startupLog.LogInformation("Server certificate re-issued for portal domain {Domain}.", portalDomain);
     }
 }
@@ -388,7 +388,8 @@ certificateManager.SetPortalDomain(portalConfigurator.PortalDomain);
 app.Use(async (ctx, next) =>
 {
     var reqHost = ctx.Request.Host.Host;
-    var isProxiedSubdomain = reqHost.EndsWith("." + portalConfigurator.PortalDomain, StringComparison.OrdinalIgnoreCase);
+    var isProxiedSubdomain = PortalHostHelper.TryExtractSubdomain(reqHost, portalConfigurator.PortalDomain, out _)
+        || !PortalHostHelper.IsDockManagerOwnPath(ctx.Request.Path.Value);
     ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
     ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
     // Private control plane: keep it out of search indexes even if robots.txt is ignored.
@@ -1299,7 +1300,12 @@ system.MapPost("/ssl/regenerate", async (HttpContext ctx) =>
 }).RequireAuthorization("eh-admin");
 
 system.MapGet("/ssl/download", () =>
-    Results.Text(certificateManager.CaCertificatePem, "application/x-pem-file", Encoding.UTF8)).RequireAuthorization("eh-admin");
+{
+    var rawDomain = (portalConfigurator.PortalDomain ?? string.Empty).Trim().ToLowerInvariant();
+    var safeDomain = new string(rawDomain.Select(c => char.IsLetterOrDigit(c) || c is '.' or '-' ? c : '-').ToArray()).Trim('.', '-');
+    if (string.IsNullOrEmpty(safeDomain)) safeDomain = "dock.lan";
+    return Results.File(Encoding.UTF8.GetBytes(certificateManager.CaCertificatePem), "application/x-pem-file", $"{safeDomain}-ca.crt");
+}).RequireAuthorization("eh-admin");
 
 // ── System settings (server identity, portal domain, certificate) ─────────────
 system.MapGet("/settings", async (CancellationToken ct) =>
@@ -1344,7 +1350,7 @@ system.MapPut("/settings", async (HttpContext ctx) =>
 
     if (body.RegenerateCertificate && !string.IsNullOrWhiteSpace(domain))
     {
-        var dns = new List<string> { domain, "*." + domain, "localhost" };
+        var dns = PortalHostHelper.DefaultDnsSans(domain);
         var ips = new List<string> { "127.0.0.1", "::1" };
         if (!string.IsNullOrWhiteSpace(lanIp)) ips.Add(lanIp);
         certificateManager.RegenerateServerCertificate(dns, ips);
@@ -1555,6 +1561,7 @@ stacks.MapGet("/", async (CancellationToken ct) =>
             state = (meta?.State ?? StackState.Unknown).ToString(),
             autoUpdateEnabled = meta?.AutoUpdateEnabled ?? false,
             autoUpdateIntervalMinutes = meta?.AutoUpdateIntervalMinutes ?? 1440,
+            autoUpdateSchedule = meta?.AutoUpdateSchedule,
             pruneOldImages = meta?.PruneOldImages ?? true,
             rollbackOnFailure = meta?.RollbackOnFailure ?? true,
             lastDeployedAt = meta?.LastDeployedAt,
@@ -1729,6 +1736,7 @@ stacks.MapGet("/{name}/stats", async (string name, HttpContext ctx, Cancellation
         {
             enabled = meta?.AutoUpdateEnabled ?? false,
             intervalMinutes = meta?.AutoUpdateIntervalMinutes ?? 1440,
+            schedule = meta?.AutoUpdateSchedule,
             pruneOldImages = meta?.PruneOldImages ?? true,
             rollbackOnFailure = meta?.RollbackOnFailure ?? true,
             lastDeployedAt = meta?.LastDeployedAt,
@@ -1753,6 +1761,7 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
         var meta = await store.GetStackAsync(name, ctx.RequestAborted) ?? new StackMeta { Name = name };
         meta.AutoUpdateEnabled = body.AutoUpdateEnabled.Value;
         if (body.AutoUpdateIntervalMinutes is not null) meta.AutoUpdateIntervalMinutes = body.AutoUpdateIntervalMinutes.Value;
+        if (body.AutoUpdateSchedule is not null) meta.AutoUpdateSchedule = body.AutoUpdateSchedule;
         if (body.PruneOldImages is not null) meta.PruneOldImages = body.PruneOldImages.Value;
         if (body.RollbackOnFailure is not null) meta.RollbackOnFailure = body.RollbackOnFailure.Value;
         await store.UpsertStackAsync(meta, ctx.RequestAborted);
@@ -1805,6 +1814,13 @@ stacks.MapPut("/{name}/autoupdate", async (string name, HttpContext ctx) =>
     var meta = await store.GetStackAsync(name, ctx.RequestAborted) ?? new StackMeta { Name = name };
     meta.AutoUpdateEnabled = body.Enabled;
     meta.AutoUpdateIntervalMinutes = body.IntervalMinutes;
+    meta.AutoUpdateSchedule = body.IntervalMinutes == 10080
+        ? (body.Schedule is { Count: > 0 }
+            ? body.Schedule
+            : new List<WeeklyScheduleSlot> { new() { Day = (int)DayOfWeek.Friday, Time = "04:00" } })
+        : body.Schedule;
+    if (body.Enabled && body.IntervalMinutes == 10080 && meta.LastUpdateCheckAt is null)
+        meta.LastUpdateCheckAt = DateTimeOffset.UtcNow;
     meta.PruneOldImages = body.PruneOldImages;
     meta.RollbackOnFailure = body.RollbackOnFailure;
     await store.UpsertStackAsync(meta, ctx.RequestAborted);
@@ -2446,7 +2462,7 @@ portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
             ? app.ExternalUrl
             : PortalSelf.IsSelf(app)
                 ? $"https://{portalConfigurator.PortalDomain}"
-                : $"https://{app.Subdomain}.{portalConfigurator.PortalDomain}";
+                : $"https://{portalConfigurator.PortalDomain}/{app.Subdomain}/";
     return Results.Json(new
     {
         domain = portalConfigurator.PortalDomain,
@@ -2698,11 +2714,13 @@ internal sealed record SaveStackRequest
     public string? Env { get; init; }
     public bool? AutoUpdateEnabled { get; init; }
     public int? AutoUpdateIntervalMinutes { get; init; }
+    public List<WeeklyScheduleSlot>? AutoUpdateSchedule { get; init; }
     public bool? PruneOldImages { get; init; }
     public bool? RollbackOnFailure { get; init; }
 }
 internal sealed record StackActionRequest(string Action);
-internal sealed record AutoUpdateRequest(bool Enabled, int IntervalMinutes, bool PruneOldImages, bool RollbackOnFailure);
+internal sealed record AutoUpdateRequest(bool Enabled, int IntervalMinutes, bool PruneOldImages, bool RollbackOnFailure,
+    List<WeeklyScheduleSlot>? Schedule = null);
 internal sealed record ContainerActionRequest(string Action);
 internal sealed record RunContainerRequest(string Image, string? Name, string? Command, string[]? Env, string[]? Ports, string? RestartPolicy, bool? Start);
 internal sealed record PullRequest(string Image, string? Tag, long? RegistryId);
@@ -2991,7 +3009,7 @@ internal static class DashboardAggregator
     private static readonly SemaphoreSlim Gate = new(8, 8);
     private static readonly object CacheLock = new();
     private static readonly Dictionary<string, (DateTimeOffset At, string Payload)> Cache = new();
-    private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(1);
     private static readonly DashboardOverall EmptyOverall =
         new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 

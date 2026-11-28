@@ -451,6 +451,75 @@ try
         Assert(await compose.GetSecretAsync("GLOBAL_TOKEN") is null, "Deleted global secret should be gone");
     });
 
+    await TestAsync("18. ComposeSchemaValidator accepts variable interpolation and protocol on ports", async () =>
+    {
+        var validator = new ComposeSchemaValidator();
+        var valid = validator.Validate("""
+            services:
+              gateway:
+                image: ghcr.io/example/gateway:latest
+                ports:
+                  - "${GATEWAY_PORT:-8642}:8642"
+                  - "${HOST_IP:-127.0.0.1}:${PORT:-8080}:80/tcp"
+                  - "$PORT:8080"
+                  - "8080:80/udp"
+            """);
+        Assert(valid.Valid && valid.Issues.Count == 0,
+            $"Expected interpolated ports to be valid, got: {string.Join("; ", valid.Issues.Select(i => i.Message))}");
+
+        var invalid = validator.Validate("""
+            services:
+              gateway:
+                image: ghcr.io/example/gateway:latest
+                ports:
+                  - "not-a-port"
+                  - "${GATEWAY_PORT:-8642}:not-a-port"
+            """);
+        Assert(!invalid.Valid && invalid.Issues.Count == 2,
+            $"Expected 2 invalid port errors, got {invalid.Issues.Count}");
+        await Task.CompletedTask;
+    });
+
+    await TestAsync("19. PortalHostHelper formats hyphenated hosts for subdomain portals and extracts subdomains", async () =>
+    {
+        Assert(PortalHostHelper.AppHost("grafana", "ehapdm.duckdns.org") == "grafana-ehapdm.duckdns.org",
+            "3-label portal domain should produce hyphenated app host");
+        Assert(PortalHostHelper.AppHost("grafana", "dock.lan") == "grafana.dock.lan",
+            "2-label portal domain should produce dotted app host");
+        Assert(PortalHostHelper.TryExtractSubdomain("grafana-ehapdm.duckdns.org", "ehapdm.duckdns.org", out var sub1) && sub1 == "grafana",
+            "Should extract subdomain from hyphenated host");
+        Assert(PortalHostHelper.TryExtractSubdomain("grafana.ehapdm.duckdns.org", "ehapdm.duckdns.org", out var sub2) && sub2 == "grafana",
+            "Should still extract subdomain from legacy dotted host");
+        Assert(!PortalHostHelper.TryExtractSubdomain("ehapdm.duckdns.org", "ehapdm.duckdns.org", out _),
+            "Portal root domain should not match as app subdomain");
+        var sans = PortalHostHelper.DefaultDnsSans("ehapdm.duckdns.org");
+        Assert(sans.Contains("*.duckdns.org") && sans.Contains("ehapdm.duckdns.org"),
+            "DefaultDnsSans should include parent wildcard for 3-label domain");
+        Assert(PortalHostHelper.ExtractPathSubdomain("/myapp/dashboard") == "myapp",
+            "Should extract app slug from path-based route");
+        Assert(PortalHostHelper.ExtractPathSubdomain("/api/system/health") is null,
+            "Reserved /api path should not be treated as app route");
+        await Task.CompletedTask;
+    });
+
+    await TestAsync("20. StackAutoUpdateWorker.IsDue evaluates weekly day/time schedules (default Friday 04:00)", async () =>
+    {
+        var fridayBefore4 = new DateTimeOffset(2026, 11, 27, 3, 55, 0, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 11, 27, 3, 55, 0)));
+        var fridayAfter4 = new DateTimeOffset(2026, 11, 27, 4, 5, 0, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 11, 27, 4, 5, 0)));
+        var meta = new StackMeta
+        {
+            Name = "weekly-test",
+            AutoUpdateEnabled = true,
+            AutoUpdateIntervalMinutes = 10080,
+            LastUpdateCheckAt = new DateTimeOffset(2026, 11, 20, 4, 5, 0, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 11, 20, 4, 5, 0)))
+        };
+        Assert(!StackAutoUpdateWorker.IsDue(meta, fridayBefore4), "Should not be due before Friday 04:00");
+        Assert(StackAutoUpdateWorker.IsDue(meta, fridayAfter4), "Should be due after Friday 04:00");
+        meta.LastUpdateCheckAt = fridayAfter4;
+        Assert(!StackAutoUpdateWorker.IsDue(meta, fridayAfter4.AddMinutes(5)), "Should not re-run in the same scheduled window");
+        await Task.CompletedTask;
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

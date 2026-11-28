@@ -54,8 +54,12 @@ public sealed class ComposeSchemaValidator
     };
 
     private static readonly Regex PortSpec = new(
-        @"^(?:(?<ip>[0-9a-fA-F:.]+):)?(?<host>\d{1,5}(?:-\d{1,5})?):(?<container>\d{1,5}(?:-\d{1,5})?)$|^(?<exposed>\d{1,5}(?:-\d{1,5})?)(?:/(?<proto>tcp|udp|sctp))?$",
+        @"^(?:(?<ip>[0-9a-fA-F:.]+):)?(?<host>\d{1,5}(?:-\d{1,5})?):(?<container>\d{1,5}(?:-\d{1,5})?)(?:/(?<proto>tcp|udp|sctp))?$|^(?<exposed>\d{1,5}(?:-\d{1,5})?)(?:/(?<proto2>tcp|udp|sctp))?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ComposeVarInterpolation = new(
+        @"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*",
+        RegexOptions.Compiled);
 
     private const string RestartPattern = @"^(no|always|unless-stopped|on-failure(?::\d+)?)$";
 
@@ -310,7 +314,8 @@ public sealed class ComposeSchemaValidator
                 : entry?.ToString() ?? "";
             if (text.Length == 0) continue;
             if (map_hasTarget(entry)) continue; // long syntax validated loosely
-            if (!PortSpec.IsMatch(text))
+            var normalized = ComposeVarInterpolation.Replace(text, "8080");
+            if (!PortSpec.IsMatch(normalized))
                 Error(issues,
                     $"'{text}' is not a valid port mapping. Use [host:]container[/tcp|udp|sctp], e.g. \"8080:80\".",
                     path);

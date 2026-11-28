@@ -116,14 +116,44 @@ public sealed class PortalProxyConfigurator
                 }
             });
 
+            if (!PortalSelf.IsSelf(app))
+            {
+                routes.Add(new RouteConfig
+                {
+                    RouteId = "portal-path-" + app.Subdomain,
+                    ClusterId = clusterId,
+                    Order = 100,
+                    Match = new RouteMatch
+                    {
+                        Path = $"/{app.Subdomain}/{{**catch-all}}"
+                    },
+                    Transforms = new[]
+                    {
+                        new Dictionary<string, string> { ["PathRemovePrefix"] = "/" + app.Subdomain },
+                        new Dictionary<string, string> { ["X-Forwarded-Prefix"] = "/" + app.Subdomain }
+                    },
+                    AuthorizationPolicy = app.Auth switch
+                    {
+                        PortalAuthMode.Admin => "eh-admin",
+                        PortalAuthMode.Sso => "eh-authenticated",
+                        _ => null
+                    },
+                    Metadata = new Dictionary<string, string>
+                    {
+                        ["portal.auth"] = app.Auth.ToString(),
+                        ["portal.subdomain"] = app.Subdomain
+                    }
+                });
+            }
+
             routes.Add(new RouteConfig
             {
                 RouteId = "portal-route-" + app.Subdomain,
                 ClusterId = clusterId,
-                Order = 100,
+                Order = 110,
                 Match = new RouteMatch
                 {
-                    Hosts = new[] { app.Subdomain + "." + _portalDomain },
+                    Hosts = PortalHostHelper.MatchHosts(app.Subdomain, _portalDomain),
                     Path = "/{**catch-all}"
                 },
                 AuthorizationPolicy = app.Auth switch
@@ -231,14 +261,14 @@ public sealed class ServerlessWakeMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         var host = context.Request.Host.Host;
-        var suffix = "." + _configurator.PortalDomain;
-        if (!host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+        var subdomain = PortalHostHelper.TryExtractSubdomain(host, _configurator.PortalDomain, out var hostSub)
+            ? hostSub
+            : PortalHostHelper.ExtractPathSubdomain(context.Request.Path.Value);
+        if (string.IsNullOrWhiteSpace(subdomain))
         {
             await _next(context).ConfigureAwait(false);
             return;
         }
-
-        var subdomain = host[..^suffix.Length];
         var app = await _store.GetPortalAppBySubdomainAsync(subdomain, context.RequestAborted).ConfigureAwait(false);
         if (app is null || app.Autoscale == AutoscaleMode.None || string.IsNullOrEmpty(app.ContainerName))
         {

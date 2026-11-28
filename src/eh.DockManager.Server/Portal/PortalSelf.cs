@@ -1,4 +1,5 @@
 // File: src/eh.DockManager.Server/Portal/PortalSelf.cs
+using System.Net;
 using eh.DockManager.Server.Models;
 
 namespace eh.DockManager.Server.Portal;
@@ -27,5 +28,104 @@ public static class PortalSelf
             (!string.IsNullOrWhiteSpace(app.ContainerId) &&
              app.ContainerId.StartsWith(selfHost, StringComparison.OrdinalIgnoreCase)) ||
             string.Equals(app.ContainerName, selfHost, StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+/// <summary>
+/// Resolves and parses hostnames for proxied portal applications. When the portal domain is
+/// itself a subdomain (3+ DNS labels, e.g. <c>ehapdm.duckdns.org</c>), apps are addressed as
+/// <c>&lt;app&gt;-&lt;portalDomain&gt;</c> (<c>app-ehapdm.duckdns.org</c>) instead of a nested
+/// sub-subdomain (<c>app.ehapdm.duckdns.org</c>).
+/// </summary>
+public static class PortalHostHelper
+{
+    public static bool UsesHyphenHost(string? portalDomain)
+    {
+        if (string.IsNullOrWhiteSpace(portalDomain)) return false;
+        var clean = portalDomain.Trim().Trim('.');
+        if (IPAddress.TryParse(clean, out _)) return false;
+        return clean.Split('.', StringSplitOptions.RemoveEmptyEntries).Length >= 3;
+    }
+
+    public static string AppHost(string subdomain, string portalDomain)
+    {
+        var clean = (portalDomain ?? string.Empty).Trim().Trim('.');
+        return UsesHyphenHost(clean) ? $"{subdomain}-{clean}" : $"{subdomain}.{clean}";
+    }
+
+    public static string[] MatchHosts(string subdomain, string portalDomain)
+    {
+        var clean = (portalDomain ?? string.Empty).Trim().Trim('.');
+        var primary = AppHost(subdomain, clean);
+        var dotHost = $"{subdomain}.{clean}";
+        return string.Equals(primary, dotHost, StringComparison.OrdinalIgnoreCase)
+            ? new[] { primary }
+            : new[] { primary, dotHost };
+    }
+
+    public static bool TryExtractSubdomain(string? requestHost, string? portalDomain, out string subdomain)
+    {
+        subdomain = string.Empty;
+        if (string.IsNullOrWhiteSpace(requestHost) || string.IsNullOrWhiteSpace(portalDomain)) return false;
+        var host = requestHost.Trim().Trim('.');
+        var domain = portalDomain.Trim().Trim('.');
+
+        var hyphenSuffix = "-" + domain;
+        if (host.EndsWith(hyphenSuffix, StringComparison.OrdinalIgnoreCase) && host.Length > hyphenSuffix.Length)
+        {
+            var prefix = host[..^hyphenSuffix.Length];
+            if (!prefix.Contains('.'))
+            {
+                subdomain = prefix;
+                return true;
+            }
+        }
+
+        var dotSuffix = "." + domain;
+        if (host.EndsWith(dotSuffix, StringComparison.OrdinalIgnoreCase) && host.Length > dotSuffix.Length)
+        {
+            subdomain = host[..^dotSuffix.Length];
+            return true;
+        }
+
+        return false;
+    }
+
+    public static string[] DefaultDnsSans(string portalDomain)
+    {
+        var clean = (portalDomain ?? string.Empty).Trim().Trim('.');
+        var sans = new List<string> { "localhost", "*." + clean, clean };
+        if (UsesHyphenHost(clean))
+        {
+            var dotIdx = clean.IndexOf('.');
+            if (dotIdx > 0 && dotIdx < clean.Length - 1)
+                sans.Add("*." + clean[(dotIdx + 1)..]);
+        }
+        return sans.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private static readonly string[] ReservedPrefixes =
+    {
+        "api", "ws", "mcp", "assets", ".well-known"
+    };
+
+    public static bool IsDockManagerOwnPath(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || path == "/") return true;
+        var trimmed = path.TrimStart('/');
+        if (trimmed.Length == 0) return true;
+        var firstSeg = trimmed.Split('/', 2)[0];
+        if (ReservedPrefixes.Any(p => string.Equals(firstSeg, p, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return firstSeg is "index.html" or "manifest.webmanifest" or "sw.js" or "robots.txt"
+            or "favicon.ico" or "apple-touch-icon.png"
+            || firstSeg.StartsWith("icon", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string? ExtractPathSubdomain(string? path)
+    {
+        if (IsDockManagerOwnPath(path)) return null;
+        var seg = path!.TrimStart('/').Split('/', 2)[0];
+        return string.IsNullOrWhiteSpace(seg) ? null : seg;
     }
 }

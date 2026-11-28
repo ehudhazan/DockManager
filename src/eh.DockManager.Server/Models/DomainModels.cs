@@ -222,12 +222,19 @@ public sealed class KubeCluster
     public string? LastError { get; set; }
 }
 
+public sealed class WeeklyScheduleSlot
+{
+    public int Day { get; set; } // 0 = Sunday .. 5 = Friday .. 6 = Saturday
+    public string Time { get; set; } = "04:00"; // HH:mm (24h local time)
+}
+
 public sealed class StackMeta
 {
     public string Name { get; set; } = string.Empty;
     public StackState State { get; set; } = StackState.Unknown;
     public bool AutoUpdateEnabled { get; set; }
     public int AutoUpdateIntervalMinutes { get; set; } = 1440;
+    public List<WeeklyScheduleSlot>? AutoUpdateSchedule { get; set; }
     public bool PruneOldImages { get; set; } = true;
     public bool RollbackOnFailure { get; set; } = true;
     public string? ConfigHash { get; set; }

@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T07:50:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T09:58:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -26,8 +26,8 @@ mobile. This concept records the conventions so later changes stay consistent.[^
 |------|------|
 | `src/App.tsx` | App shell (sidebar, top bar, bottom nav, command palette) plus every view and the terminal drawer |
 | `src/yaml.ts` | Compose schema tree, completion engine, smart Enter/Tab indentation and the local enum lint behind `YamlEditor` |
-| `src/utils.ts` | Pure client helpers: incremental SSE parser (`parseSseLines`) for `POST /api/images/pull`, pull-progress formatter (`formatPullEvent`), ANSI SGR log tokenizer (`parseAnsiSegments`), sensitive env key matcher (`isSensitiveEnvKey`), and text download helper (`downloadTextFile`) |
-| `src/ui.tsx` | Shared atoms: `InfoTip`, `StatusPill`, `RoleBadge`, `PageHeader`, `Section`, `StatTile`, `EmptyState`, `Sparkline`, `TrafficChart`, `MiniMetric`, `Tabs`, `Toggle`, `Field`, `ConfirmButton`, `Modal`, `Callout`, `Skeleton`, `Expand`, `MetricRow`, `RefreshControl`, `counterRate`, `usePersistentState`, `classNames`, `formatBytes`, `formatNumber`, `formatPercent`, `formatRate`, `formatDuration`, `intervalLabel`, `roleBlurb`, and the `Notify`/`OpenTerminal` prop types |
+| `src/utils.ts` | Pure client helpers: incremental SSE parser (`parseSseLines`) for `POST /api/images/pull`, pull-progress formatter (`formatPullEvent`), ANSI SGR log tokenizer (`parseAnsiSegments`), sensitive env key matcher (`isSensitiveEnvKey`), text download helper (`downloadTextFile`), and chart hover/summary helpers (`chartHoverIndex`, `summarizeSeries`, `formatChartTimestamp`) |
+| `src/ui.tsx` | Shared atoms: `InfoTip`, `StatusPill`, `RoleBadge`, `PageHeader`, `Section`, `StatTile`, `EmptyState`, `InteractiveChart`, `Sparkline`, `TrafficChart`, `MiniMetric`, `Tabs`, `Toggle`, `Field`, `ConfirmButton`, `Modal`, `Callout`, `Skeleton`, `Expand`, `MetricRow`, `RefreshControl`, `counterRate`, `usePersistentState`, `classNames`, `formatBytes`, `formatNumber`, `formatPercent`, `formatRate`, `formatDuration`, `intervalLabel`, `roleBlurb`, and the `Notify`/`OpenTerminal`/`ChartSeries` prop types |
 | `src/icons.tsx` | Dependency-free 24x24 line-icon set (`Icon` + `IconName`), replacing the original emoji |
 | `src/index.css` | Tailwind layers plus focus rings, background gradient, thin mobile scrollbars, and min touch heights |
 | `src/api.ts`, `src/types.ts` | Typed REST client; `ViewKey` includes the new `users` and `settings` views |
@@ -58,9 +58,11 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   `motion-reduce` opt-out. The lifetime defaults to 3.6 s (5.2 s for errors) and is overridable per
   call; the **Install app (PWA)** instructions pass `0` for a **sticky** toast that stays until
   dismissed, because they are long. It stays at `z-[70]`.
-* **Clickable surfaces.** Dashboard `StatTile`s navigate to the area they describe
-  (Containers, Images, Proxy routes, Docker hosts, K8s clusters, Uptime/Settings); portal cards
-  keep their Open / Terminal / Edit actions always visible instead of hover-only.
+* **Clickable surfaces & Portal row layout.** Dashboard `StatTile`s navigate to the area they describe
+  (Containers, Images, Proxy routes, Docker hosts, K8s clusters, Uptime/Settings); the Portal renders each
+  app as its own full-width horizontal panel (not a multi-column card grid) showing the icon, name/URL,
+  status/access pills, inline live sparklines on large screens, always-visible Open / Terminal / Edit /
+  reorder / hide / Delete actions, and an **Info** expand button for full metadata and `ContainerStatsPanel`.
 * **Role clarity.** `RoleBadge` + `roleBlurb` describe Admin/Viewer/Pending; the top-bar user
   menu shows the role label and the desktop sidebar footer shows it as an icon-only badge inline
   with the username (its tooltip carries the `roleBlurb`). Non-admins see only Portal + Dashboard
@@ -112,7 +114,8 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   on `down`, guards unsaved YAML/`.env` edits when switching stacks (`unsaved` badge + confirmation
   modal), adds a **`.env` & Vault secrets** tab (round-tripping `/data/stacks/{name}/.env` and
   managing names-only stack/global Vault secrets with `+ .env` / copy-ref / step-up-guarded delete),
-  adds Inspect & Exec quick buttons in `StackStatsPanel`, and adds Copy / Save-as-stack actions to
+  adds Inspect/Logs, Exec, Start/Stop, and Restart quick buttons right-aligned on each service container
+  header line in `StackStatsPanel` (so they stay visible without expanding), and adds Copy / Save-as-stack actions to
   the 3-way converter.
 * **Kubernetes depth.** `KubernetesView` adds `RefreshControl`, workload search, **Workloads**
   (Pods with ready/restart counts and a **Logs** modal using `GET /api/clusters/{id}/pods/{ns}/{name}/logs`,
@@ -150,6 +153,12 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   load and process counters. Two shared atoms keep them consistent — `MiniMetric` (label + value +
   `Sparkline`) and `counterRate` (cumulative counter → per-second rate, 0 on a counter reset). The same
   pattern is the default for any new operational surface.
+* **Interactive chart hover tooltips.** Every `Sparkline`, `MiniMetric`, and `TrafficChart` delegates to
+  the shared `InteractiveChart` atom: hovering moves a vertical pointing line and circular series markers
+  across the samples and opens a portalled (`document.body`, `z-[65]`, viewport-clamped) tooltip showing
+  the sample timestamp (or sample index) plus the formatted value, `min`, `avg`, and `peak` for **every**
+  series in the chart. Pointing lines and dots use HTML overlays so `preserveAspectRatio="none"` SVGs
+  never stretch circular markers into ovals.
 * **Log timestamps.** The container-inspector log view has a **Show timestamps** checkbox (persisted as
   `ehdm.logs.timestamps`, default on) that maps to Docker's `timestamps` flag; stack/pod logs honour the
   same preference.

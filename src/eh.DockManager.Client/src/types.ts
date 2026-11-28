@@ -86,11 +86,17 @@ export interface StackSecretMeta {
   stack?: string | null;
 }
 
+export interface WeeklyScheduleSlot {
+  day: number; // 0 = Sunday .. 5 = Friday .. 6 = Saturday
+  time: string; // HH:mm
+}
+
 export interface StackSummary {
   name: string;
   state: string;
   autoUpdateEnabled: boolean;
   autoUpdateIntervalMinutes: number;
+  autoUpdateSchedule?: WeeklyScheduleSlot[] | null;
   pruneOldImages: boolean;
   rollbackOnFailure: boolean;
   lastDeployedAt?: string | null;
@@ -517,6 +523,7 @@ export interface StackStats {
   autoUpdate: {
     enabled: boolean;
     intervalMinutes: number;
+    schedule?: WeeklyScheduleSlot[] | null;
     pruneOldImages: boolean;
     rollbackOnFailure: boolean;
     lastDeployedAt?: string | null;

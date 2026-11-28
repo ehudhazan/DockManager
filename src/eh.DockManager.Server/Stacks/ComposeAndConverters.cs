@@ -1383,15 +1383,58 @@ public sealed class StackAutoUpdateWorker : BackgroundService
         }
     }
 
+    public static bool IsDue(StackMeta meta, DateTimeOffset nowLocal)
+    {
+        if (!meta.AutoUpdateEnabled) return false;
+        if (meta.AutoUpdateIntervalMinutes == 10080)
+        {
+            var slots = meta.AutoUpdateSchedule is { Count: > 0 }
+                ? meta.AutoUpdateSchedule
+                : new List<WeeklyScheduleSlot> { new() { Day = (int)DayOfWeek.Friday, Time = "04:00" } };
+
+            DateTimeOffset? latestScheduled = null;
+            foreach (var slot in slots)
+            {
+                if (slot.Day < 0 || slot.Day > 6) continue;
+                var time = TimeOnly.TryParseExact(slot.Time, "HH:mm",
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var parsed)
+                    ? parsed
+                    : new TimeOnly(4, 0);
+
+                var targetDow = (DayOfWeek)slot.Day;
+                var daysBack = ((int)nowLocal.DayOfWeek - (int)targetDow + 7) % 7;
+                var candidateDate = nowLocal.Date.AddDays(-daysBack);
+                var candidateLocal = new DateTime(candidateDate.Year, candidateDate.Month, candidateDate.Day,
+                    time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
+                var offset = TimeZoneInfo.Local.GetUtcOffset(candidateLocal);
+                var candidate = new DateTimeOffset(candidateLocal, offset);
+                if (candidate > nowLocal)
+                {
+                    candidateDate = candidateDate.AddDays(-7);
+                    candidateLocal = new DateTime(candidateDate.Year, candidateDate.Month, candidateDate.Day,
+                        time.Hour, time.Minute, 0, DateTimeKind.Unspecified);
+                    candidate = new DateTimeOffset(candidateLocal, TimeZoneInfo.Local.GetUtcOffset(candidateLocal));
+                }
+                if (latestScheduled is null || candidate > latestScheduled.Value)
+                    latestScheduled = candidate;
+            }
+
+            return latestScheduled is not null
+                && (meta.LastUpdateCheckAt is null || meta.LastUpdateCheckAt.Value < latestScheduled.Value);
+        }
+
+        return meta.LastUpdateCheckAt is null
+            || (nowLocal - meta.LastUpdateCheckAt.Value).TotalMinutes >= Math.Max(1, meta.AutoUpdateIntervalMinutes);
+    }
+
     private async Task RunCycleAsync(CancellationToken ct)
     {
         var stacks = await _store.GetStacksAsync(ct).ConfigureAwait(false);
-        var now = DateTimeOffset.UtcNow;
+        var now = DateTimeOffset.Now;
         foreach (var meta in stacks.Where(s => s.AutoUpdateEnabled))
         {
-            var due = meta.LastUpdateCheckAt is null
-                      || (now - meta.LastUpdateCheckAt.Value).TotalMinutes >= Math.Max(1, meta.AutoUpdateIntervalMinutes);
-            if (!due) continue;
+            if (!IsDue(meta, now)) continue;
 
             _log.LogInformation("Auto-update check for stack {Stack}.", meta.Name);
             var result = await _compose.AutoUpdateAsync(meta.Name, ct).ConfigureAwait(false);

@@ -4,7 +4,7 @@ title: Server identity & hostname settings
 description: How the portal hostname is configured and how it drives the TLS certificate and portal app URLs, including the settings and user-update API endpoints.
 tags: [settings, hostname, portal-domain, tls, certificate, users, api]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-13T19:45:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:01:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -23,8 +23,12 @@ sources:
 
 # Portal hostname
 
-The portal domain is the base hostname for every published app: an app with subdomain
-`nextcloud` is served at `https://nextcloud.<domain>`. Resolution order:[^yarp]
+The portal domain is the base hostname for every published app. Every proxied app is addressed
+by a path-based route on the portal domain (`https://<domain>/<app>/`, e.g.
+`https://ehapdm.duckdns.org/nextcloud/`) with `PathRemovePrefix` and `X-Forwarded-Prefix`
+transforms in YARP, so no per-app DNS records or wildcard certificates are required. Legacy
+host-based routes (`<app>.<domain>` / `<app>-<domain>`) remain active as fallbacks. Resolution
+order:[^yarp]
 
 1. the value saved in the config store (`portal.domain`, key `database`),
 2. otherwise `EHDM_PORTAL_DOMAIN` (default `dock.lan`),
@@ -36,8 +40,9 @@ as an environment variable, which is why the Settings view now surfaces it expli
 
 # Certificate SANs
 
-`CertificateManager` derives its default SANs from the portal domain
-(`localhost`, `*.<domain>`, `<domain>`, `127.0.0.1`, `::1`) instead of the hard-coded
+`CertificateManager` derives its default SANs from the portal domain via `PortalHostHelper.DefaultDnsSans`
+(`localhost`, `*.<domain>`, `<domain>`, plus `*.<parentDomain>` when `<domain>` has 3+ labels so
+hyphenated app hosts like `app-ehapdm.duckdns.org` are covered, `127.0.0.1`, `::1`) instead of the hard-coded
 `dock.lan`.[^cert] Regenerating the leaf adds the domain, its wildcard, and the configured LAN IP,
 and hot-swaps it into Kestrel. `GET /api/system/settings` reports the active certificate's subject,
 thumbprint, expiry, DNS and IP SANs so the UI can warn when the domain is not covered.
@@ -84,6 +89,7 @@ certificate is active it replaces the internal leaf and the startup re-issue ste
 | `GET` | `/api/system/health` | Anonymous liveness probe; also returns `appVersion` and `bootId` for client reconnect/redeploy detection (see [Client/server version negotiation & asset freshness](/project/client-server-versioning.md)) |
 | `GET` | `/api/system/settings` | Portal domain, its source, LAN IP, data directory, version, certificate SANs |
 | `PUT` | `/api/system/settings` | Set `portalDomain` / `lanIp`; optionally `regenerateCertificate`; audits as `settings.update` |
+| `GET` | `/api/system/ssl/download` | Download the internal root CA PEM (`ca.crt`) with `Content-Disposition: attachment; filename="<portalDomain>-ca.crt"` |
 | `PUT` | `/api/users/{id}` | Set `role` and/or `disabled`; refuses self-demotion and self-disable |
 | `POST` | `/api/users` | Create a local user (username, password, optional email/role); PBKDF2-hashed, audited |
 | `GET`/`PUT` | `/api/system/acme` | Read/save the Let's Encrypt config (domain, email, staging) |

@@ -4,7 +4,7 @@ title: Dashboard metrics & aggregation
 description: What the Dashboard shows, where each metric comes from, and how the server keeps the per-container stats fan-out cheap for the host and the browser.
 tags: [dashboard, metrics, docker, stats, api, performance]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T07:50:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:04:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -39,8 +39,10 @@ needs:[^program-cs]
 
 # Efficiency
 
-* The whole aggregate is cached server-side for 6 seconds, keyed by `hostId`; `fresh=1` bypasses
-  the cache (the Refresh button). A poll or a second viewer does not multiply the Docker work.
+* The whole aggregate is cached server-side for 1 second, keyed by `hostId`; `fresh=1` bypasses
+  the cache (used by the Refresh button and by `DashboardView` when the refresh interval is ≤ 5 s,
+  with an in-flight guard so slow hosts never stack overlapping requests). A poll or a second viewer
+  within the same second does not multiply the Docker work.
 * The stats calls fan out through a `SemaphoreSlim` capped at **8 concurrent** requests, so a
   busy or remote host is never flooded; a single container's failure is skipped, not fatal.
 * Ports and sizes come from the single list call, not per-container requests; the port list is ordered by

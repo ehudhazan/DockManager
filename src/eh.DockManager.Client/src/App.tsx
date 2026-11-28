@@ -1554,7 +1554,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
       {categories.map(([category, apps]) => (
         <section key={category} className="space-y-2">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">{category}</h2>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="flex flex-col gap-2.5">
             {apps.map((app, index) => (
               <PortalCard
                 key={app.id}
@@ -1660,7 +1660,9 @@ function PortalCard({
 }) {
   const [cpu, setCpu] = useState<number[]>([]);
   const [ram, setRam] = useState<number[]>([]);
+  const [timestamps, setTimestamps] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
 
   useEffect(() => {
     if (!live || !app.containerName) return undefined;
@@ -1671,6 +1673,7 @@ function PortalCard({
         if (sample.error) return;
         setCpu((p) => [...p, sample.cpuPercent ?? 0].slice(-30));
         setRam((p) => [...p, sample.memoryMb ?? 0].slice(-30));
+        setTimestamps((p) => [...p, sample.timestamp].slice(-30));
       } catch {
         /* ignore malformed frames */
       }
@@ -1692,21 +1695,22 @@ function PortalCard({
       onDragLeave={canEdit ? () => setDragOver(false) : undefined}
       onDrop={canEdit ? (e) => { e.preventDefault(); setDragOver(false); onDropOn?.(); } : undefined}
       className={classNames(
-        'card group flex flex-col gap-3 p-4 outline outline-1 transition-colors',
+        'card group flex flex-col gap-3 p-3.5 outline outline-1 transition-colors',
         dragOver ? 'outline-accent' : 'outline-transparent hover:outline-accent-soft/40',
         app.hidden && 'opacity-60',
         dragging && 'opacity-40'
       )}
     >
-      <div className="flex items-start gap-3">
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-lg">
-          {app.icon ? <img src={app.icon} alt="" className="h-6 w-6 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
+          {app.icon ? <img src={app.icon} alt="" className="h-5 w-5 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
         </div>
-        <button type="button" className="min-w-0 flex-1 text-left" onClick={onOpen}>
+        <button type="button" className="min-w-[10rem] flex-1 text-left" onClick={onOpen}>
           <div className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</div>
-          <div className="truncate text-[11px] text-slate-400">{app.subdomain}</div>
+          <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
         </button>
-        <div className="flex shrink-0 flex-col items-end gap-1">
+
+        <div className="flex flex-wrap items-center gap-1.5">
           {stateBadge && <StatusPill status={stateBadge} />}
           {app.autoscale !== 'None' && (
             <span className="badge border border-cyan-800/60 bg-cyan-950/60 text-cyan-300" title="Stops when idle and wakes on first request">
@@ -1718,68 +1722,24 @@ function PortalCard({
               hidden
             </span>
           )}
-        </div>
-      </div>
-
-      {live && app.containerName && (
-        <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400">
-          <div>
-            <div className="flex items-center justify-between"><span>CPU</span><span>{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
-            <Sparkline data={cpu} stroke="#38bdf8" />
-          </div>
-          <div>
-            <div className="flex items-center justify-between"><span>RAM</span><span>{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
-            <Sparkline data={ram} stroke="#34d399" />
-          </div>
-        </div>
-      )}
-
-      <div className="mt-auto space-y-2">
-        <Expand title="More info" hint={app.auth === 'Public' ? 'public' : app.auth === 'Sso' ? 'signed-in' : 'admins'}>
-          <MetricRow label="Name" value={app.name} />
-          <MetricRow
-            label="URL"
-            value={
-              <span className="inline-flex items-center gap-1">
-                <span className="break-all font-mono text-[11px]">{app.url ?? app.subdomain}</span>
-                {app.url && onCopyUrl && (
-                  <button type="button" className="btn-ghost px-1 py-0.5 text-[10px]" onClick={onCopyUrl} aria-label="Copy app URL" title="Copy URL">
-                    <Icon name="copy" className="h-3 w-3" />
-                  </button>
-                )}
-              </span>
-            }
-          />
-          <MetricRow label="Category" value={app.category} />
-          <MetricRow label="Access" value={app.auth === 'Public' ? 'Public (anyone)' : app.auth === 'Sso' ? 'Signed-in users' : 'Administrators only'} />
-          <MetricRow label="Scale to zero" value={app.autoscale === 'None' ? 'Never' : app.autoscale === 'Idle15m' ? 'After 15 min idle' : 'After 1 hour idle'} />
-          <MetricRow label="Target port" value={app.targetPort ?? 'default (80)'} />
-          <MetricRow label="Container" value={app.containerName ?? (app.externalUrl ? 'external link' : 'not linked')} />
-          {app.externalUrl && <MetricRow label="External URL" value={<span className="font-mono text-[11px]">{app.externalUrl}</span>} />}
-          <MetricRow label="Discovered" value={app.autoDiscovered ? 'automatically' : 'manually added'} />
-          {app.hidden && <MetricRow label="Visibility" value="hidden from the portal" />}
-          {live && app.containerName && (
-            <div className="mt-3">
-              <ContainerStatsPanel id={app.containerName} />
-            </div>
-          )}
-        </Expand>
-        <div className="flex min-w-0 items-center gap-2">
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
-          <span className={classNames('truncate text-[10px]', app.auth === 'Admin' ? 'text-red-300' : app.auth === 'Sso' ? 'text-amber-300' : 'text-emerald-300')}>
-            {accessLabel}
-          </span>
-          <span className="ml-auto shrink-0">
-            <InfoTip label="Access">
-              <strong>Public</strong> is open to anyone who can reach the host. <strong>Signed-in users</strong>{' '}
-              requires any DockManager account. <strong>Administrators</strong> restricts it to admins.
-            </InfoTip>
-          </span>
         </div>
-        {/* flex-wrap: with the card in a 3–4 column grid the action row is wider than the
-            card, so the icon buttons wrap to a second line instead of drawing outside it. */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button type="button" className="btn-primary flex-1 px-3 py-1.5 text-xs" onClick={onOpen}>
+
+        {live && app.containerName && (
+          <div className="hidden w-52 shrink-0 grid-cols-2 gap-2 text-[10px] text-slate-400 lg:grid">
+            <div>
+              <div className="flex items-center justify-between"><span>CPU</span><span>{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
+              <Sparkline data={cpu} stroke="#38bdf8" height={22} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
+            </div>
+            <div>
+              <div className="flex items-center justify-between"><span>RAM</span><span>{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
+              <Sparkline data={ram} stroke="#34d399" height={22} label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
+            </div>
+          </div>
+        )}
+
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <button type="button" className="btn-primary px-3 py-1.5 text-xs" onClick={onOpen}>
             <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
           </button>
           {app.containerName && (
@@ -1835,8 +1795,64 @@ function PortalCard({
               onConfirm={onDelete}
             />
           )}
+          <button
+            type="button"
+            className="btn-ghost px-2.5 py-1.5 text-xs"
+            onClick={() => setMoreOpen((v) => !v)}
+            aria-expanded={moreOpen}
+            title="Show additional info"
+          >
+            <Icon name="chevronDown" className={classNames('h-3.5 w-3.5 transition-transform', moreOpen && 'rotate-180')} />
+            <span className="hidden sm:inline">Info</span>
+          </button>
         </div>
       </div>
+
+      {moreOpen && (
+        <div className="space-y-2 border-t border-ink-800/80 pt-3">
+          {live && app.containerName && (
+            <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400 lg:hidden">
+              <div>
+                <div className="flex items-center justify-between"><span>CPU</span><span>{cpu.length ? `${(cpu[cpu.length - 1] ?? 0).toFixed(1)}%` : '—'}</span></div>
+                <Sparkline data={cpu} stroke="#38bdf8" label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
+              </div>
+              <div>
+                <div className="flex items-center justify-between"><span>RAM</span><span>{ram.length ? `${(ram[ram.length - 1] ?? 0).toFixed(0)} MB` : '—'}</span></div>
+                <Sparkline data={ram} stroke="#34d399" label="RAM" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
+              </div>
+            </div>
+          )}
+          <div className="grid gap-x-6 gap-y-0.5 sm:grid-cols-2 lg:grid-cols-3">
+            <MetricRow label="Name" value={app.name} />
+            <MetricRow
+              label="URL"
+              value={
+                <span className="inline-flex items-center gap-1">
+                  <span className="break-all font-mono text-[11px]">{app.url ?? app.subdomain}</span>
+                  {app.url && onCopyUrl && (
+                    <button type="button" className="btn-ghost px-1 py-0.5 text-[10px]" onClick={onCopyUrl} aria-label="Copy app URL" title="Copy URL">
+                      <Icon name="copy" className="h-3 w-3" />
+                    </button>
+                  )}
+                </span>
+              }
+            />
+            <MetricRow label="Category" value={app.category} />
+            <MetricRow label="Access" value={`${app.auth === 'Public' ? 'Public (anyone)' : app.auth === 'Sso' ? 'Signed-in users' : 'Administrators only'} (${accessLabel})`} />
+            <MetricRow label="Scale to zero" value={app.autoscale === 'None' ? 'Never' : app.autoscale === 'Idle15m' ? 'After 15 min idle' : 'After 1 hour idle'} />
+            <MetricRow label="Target port" value={app.targetPort ?? 'default (80)'} />
+            <MetricRow label="Container" value={app.containerName ?? (app.externalUrl ? 'external link' : 'not linked')} />
+            {app.externalUrl && <MetricRow label="External URL" value={<span className="font-mono text-[11px]">{app.externalUrl}</span>} />}
+            <MetricRow label="Discovered" value={app.autoDiscovered ? 'automatically' : 'manually added'} />
+            {app.hidden && <MetricRow label="Visibility" value="hidden from the portal" />}
+          </div>
+          {live && app.containerName && (
+            <div className="mt-2">
+              <ContainerStatsPanel id={app.containerName} />
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -2261,23 +2277,30 @@ function DashboardView({
   const [sortKey, setSortKey] = useState<'cpu' | 'mem' | 'net' | 'size' | 'name'>('cpu');
   const [expandedContainer, setExpandedContainer] = useState<string | null>(null);
 
+  const inFlight = useRef(false);
+
   const load = useCallback(
-    (fresh = false) => {
+    (fresh = false, force = false) => {
       api.systemInfo().then(setInfo).catch(() => undefined);
       if (!isAdmin) return;
-      api.dashboard(activeHost, fresh).then(setData).catch((e) => notify((e as Error).message, 'error'));
+      if (!force && inFlight.current) return;
+      inFlight.current = true;
+      api.dashboard(activeHost, fresh)
+        .then(setData)
+        .catch((e) => notify((e as Error).message, 'error'))
+        .finally(() => { inFlight.current = false; });
       api.audit(50).then(setEvents).catch(() => undefined);
     },
     [activeHost, isAdmin, notify]
   );
 
   useEffect(() => {
-    load();
+    load(false, true);
   }, [load]);
 
   useEffect(() => {
     if (!isAdmin || refresh <= 0) return undefined;
-    const timer = window.setInterval(() => load(), refresh * 1000);
+    const timer = window.setInterval(() => load(refresh <= 5, false), refresh * 1000);
     return () => window.clearInterval(timer);
   }, [isAdmin, refresh, load]);
 
@@ -2803,6 +2826,7 @@ function NetworkSection({ network, onConfigure }: { network?: NetworkSummary; on
 
   const inRates = network.history.map((point) => point.rxBytesPerSec);
   const outRates = network.history.map((point) => point.txBytesPerSec);
+  const netTimestamps = network.history.map((point) => point.timestamp);
   const last = network.history[network.history.length - 1];
   const tcp = network.hostTcp;
   const tracking = network.trackingMinutes > 0 ? `tracking ${formatDuration(network.trackingMinutes * 60)}` : 'starting…';
@@ -2840,7 +2864,7 @@ function NetworkSection({ network, onConfigure }: { network?: NetworkSummary; on
             ↓ {last ? formatRate(last.rxBytesPerSec) : '—'} · ↑ {last ? formatRate(last.txBytesPerSec) : '—'}
           </span>
         </div>
-        <TrafficChart inData={inRates} outData={outRates} />
+        <TrafficChart inData={inRates} outData={outRates} timestamps={netTimestamps} />
       </div>
 
       {network.system && (
@@ -3077,7 +3101,10 @@ function StacksView({
   const runStackOp = async (label: string, fn: () => Promise<unknown>, successMsg: string) => {
     setBusyAction(label);
     try {
-      await fn();
+      const res = await fn();
+      if (res && typeof res === 'object' && 'success' in res && (res as { success?: boolean; error?: string }).success === false) {
+        throw new Error((res as { error?: string }).error || 'Operation failed.');
+      }
       load();
       if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
       notify(successMsg, 'success');
@@ -3137,7 +3164,14 @@ function StacksView({
                   <button
                     className="btn-primary px-2 py-1 text-xs"
                     disabled={busyAction !== null}
-                    onClick={() => void runStackOp('deploy', () => api.deployStack(selected, activeHost), `Deployed ${selected}`)}
+                    onClick={() => void runStackOp('deploy', async () => {
+                      if (dirty) {
+                        await api.saveStack(selected, { yaml, env: envText });
+                        setOriginal(yaml);
+                        setOriginalEnv(envText);
+                      }
+                      return api.deployStack(selected, activeHost);
+                    }, `Deployed & started ${selected}`)}
                   >
                     <Icon name="rocket" className="h-3.5 w-3.5" /> {busyAction === 'deploy' ? 'Deploying…' : 'Deploy'}
                   </button>
@@ -3413,6 +3447,7 @@ function StacksView({
                 activeHost={activeHost}
                 inspect={inspect}
                 openTerminal={openTerminal}
+                notify={notify}
                 refresh={() => { if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => undefined); }}
               />
 
@@ -3631,17 +3666,34 @@ function StackStatsPanel({
   activeHost,
   inspect,
   openTerminal,
+  notify,
   refresh
 }: {
   stats: StackStats | null;
   activeHost?: number;
   inspect: (id: string, name?: string) => void;
   openTerminal: OpenTerminal;
+  notify: Notify;
   refresh: () => void;
 }) {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   if (!stats) return null;
   const t = stats.totals;
   const issues = stats.services.reduce((sum, svc) => sum + svc.networkRxErrors + svc.networkTxErrors + svc.networkRxDropped + svc.networkTxDropped, 0);
+
+  const runContainerAction = async (container: string, action: 'start' | 'stop' | 'restart') => {
+    const key = `${container}:${action}`;
+    setBusyKey(key);
+    try {
+      await api.containerAction(container, action, activeHost);
+      refresh();
+      notify(`${container}: ${action} completed`, 'success');
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   return (
     <div className="mt-4 rounded-lg border border-ink-700 bg-ink-900/50 p-3">
@@ -3685,19 +3737,61 @@ function StackStatsPanel({
             key={svc.name}
             title={<span className="flex items-center gap-2">{svc.name} <StatusPill status={svc.state} /></span>}
             hint={svc.image ?? undefined}
-          >
-            {svc.state !== 'missing' && (
-              <div className="mb-2 flex flex-wrap gap-1.5">
-                <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => inspect(svc.container, svc.container)}>
-                  <Icon name="panels" className="h-3.5 w-3.5" /> Inspect &amp; logs
-                </button>
-                {svc.state === 'running' && (
-                  <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(svc.container, api.execUrl(svc.container, '/bin/sh', activeHost))}>
-                    <Icon name="terminal" className="h-3.5 w-3.5" /> Exec shell
+            actions={
+              svc.state !== 'missing' ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-ghost px-2 py-1 text-xs"
+                    onClick={() => inspect(svc.container, svc.container)}
+                    title="Inspect & logs"
+                  >
+                    <Icon name="panels" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Logs</span>
                   </button>
-                )}
-              </div>
-            )}
+                  {svc.state === 'running' && (
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs"
+                      onClick={() => openTerminal(svc.container, api.execUrl(svc.container, '/bin/sh', activeHost))}
+                      title="Exec shell"
+                    >
+                      <Icon name="terminal" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Exec</span>
+                    </button>
+                  )}
+                  {svc.state === 'running' ? (
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs"
+                      disabled={busyKey !== null}
+                      onClick={() => void runContainerAction(svc.container, 'stop')}
+                      title="Stop container"
+                    >
+                      <Icon name="stopCircle" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{busyKey === `${svc.container}:stop` ? 'Stopping…' : 'Stop'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs"
+                      disabled={busyKey !== null}
+                      onClick={() => void runContainerAction(svc.container, 'start')}
+                      title="Start container"
+                    >
+                      <Icon name="play" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{busyKey === `${svc.container}:start` ? 'Starting…' : 'Start'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-ghost px-2 py-1 text-xs"
+                    disabled={busyKey !== null}
+                    onClick={() => void runContainerAction(svc.container, 'restart')}
+                    title="Restart container"
+                  >
+                    <Icon name="refreshCw" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{busyKey === `${svc.container}:restart` ? 'Restarting…' : 'Restart'}</span>
+                  </button>
+                </>
+              ) : undefined
+            }
+          >
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <MetricRow label="Container" value={<span className="font-mono text-[11px]">{svc.container}</span>} />
@@ -3744,18 +3838,49 @@ function StackStatsPanel({
   );
 }
 
+const WEEK_DAYS: { day: number; short: string; name: string }[] = [
+  { day: 0, short: 'Sun', name: 'Sunday' },
+  { day: 1, short: 'Mon', name: 'Monday' },
+  { day: 2, short: 'Tue', name: 'Tuesday' },
+  { day: 3, short: 'Wed', name: 'Wednesday' },
+  { day: 4, short: 'Thu', name: 'Thursday' },
+  { day: 5, short: 'Fri', name: 'Friday' },
+  { day: 6, short: 'Sat', name: 'Saturday' }
+];
+
+const DEFAULT_WEEKLY_SCHEDULE: { day: number; time: string }[] = [{ day: 5, time: '04:00' }];
+
 function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (payload: Record<string, unknown>) => void }) {
   const [enabled, setEnabled] = useState(stack?.autoUpdateEnabled ?? false);
   const [interval, setInterval] = useState(stack?.autoUpdateIntervalMinutes ?? 1440);
+  const [schedule, setSchedule] = useState<{ day: number; time: string }[]>(
+    stack?.autoUpdateSchedule && stack.autoUpdateSchedule.length > 0 ? stack.autoUpdateSchedule : DEFAULT_WEEKLY_SCHEDULE
+  );
   const [prune, setPrune] = useState(stack?.pruneOldImages ?? true);
   const [rollback, setRollback] = useState(stack?.rollbackOnFailure ?? true);
 
   useEffect(() => {
     setEnabled(stack?.autoUpdateEnabled ?? false);
     setInterval(stack?.autoUpdateIntervalMinutes ?? 1440);
+    setSchedule(stack?.autoUpdateSchedule && stack.autoUpdateSchedule.length > 0 ? stack.autoUpdateSchedule : DEFAULT_WEEKLY_SCHEDULE);
     setPrune(stack?.pruneOldImages ?? true);
     setRollback(stack?.rollbackOnFailure ?? true);
   }, [stack]);
+
+  const toggleDay = (day: number) => {
+    setSchedule((prev) => {
+      const exists = prev.some((slot) => slot.day === day);
+      if (exists) {
+        if (prev.length <= 1) return prev; // keep at least one selected day
+        return prev.filter((slot) => slot.day !== day);
+      }
+      return [...prev, { day, time: '04:00' }].sort((a, b) => a.day - b.day);
+    });
+  };
+
+  const updateDayTime = (day: number, time: string) => {
+    setSchedule((prev) => prev.map((slot) => (slot.day === day ? { ...slot, time: time || '04:00' } : slot)));
+  };
 
   return (
     <div className="mt-4 rounded-lg border border-ink-700 bg-ink-900/50 p-3">
@@ -3799,10 +3924,63 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
         <label className="flex items-center gap-2">
           <Toggle checked={rollback} onChange={setRollback} label="Rollback on failure" /> Rollback on failure
         </label>
-        <button className="btn-primary px-3 py-1.5 text-xs" onClick={() => onSave({ enabled, intervalMinutes: interval, pruneOldImages: prune, rollbackOnFailure: rollback })}>
+        <button
+          className="btn-primary px-3 py-1.5 text-xs"
+          onClick={() => onSave({
+            enabled,
+            intervalMinutes: interval,
+            schedule: interval === 10080 ? schedule : null,
+            pruneOldImages: prune,
+            rollbackOnFailure: rollback
+          })}
+        >
           Save
         </button>
       </div>
+
+      {interval === 10080 && (
+        <div className="mt-3 space-y-2 border-t border-ink-800/80 pt-3">
+          <div className="text-xs text-slate-400">Weekly schedule (days and local run time):</div>
+          <div className="flex flex-wrap gap-1.5">
+            {WEEK_DAYS.map((d) => {
+              const active = schedule.some((s) => s.day === d.day);
+              return (
+                <button
+                  key={d.day}
+                  type="button"
+                  onClick={() => toggleDay(d.day)}
+                  aria-pressed={active}
+                  className={classNames(
+                    'rounded-full border px-2.5 py-1 text-xs transition-colors',
+                    active
+                      ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
+                      : 'border-ink-700 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+                  )}
+                >
+                  {d.short}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {schedule.map((slot) => {
+              const info = WEEK_DAYS.find((d) => d.day === slot.day);
+              return (
+                <label key={slot.day} className="flex items-center gap-2 rounded-lg border border-ink-800 bg-ink-950/60 px-2.5 py-1 text-xs">
+                  <span className="text-slate-300">{info?.name ?? slot.day}</span>
+                  <input
+                    type="time"
+                    className="input w-28 py-0.5 text-xs"
+                    value={slot.time}
+                    aria-label={`${info?.name ?? slot.day} update time`}
+                    onChange={(e) => updateDayTime(slot.day, e.target.value)}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -4485,6 +4663,7 @@ function ContainerStatsPanel({
   const [netOut, setNetOut] = useState<number[]>([]);
   const [ioRead, setIoRead] = useState<number[]>([]);
   const [ioWrite, setIoWrite] = useState<number[]>([]);
+  const [timestamps, setTimestamps] = useState<string[]>([]);
   const [netHistory, setNetHistory] = useState<ContainerNetworkHistory | null>(null);
   const previous = useRef<MetricSample | null>(null);
 
@@ -4520,6 +4699,7 @@ function ContainerStatsPanel({
         setNetOut((p) => [...p, counterRate(prev?.networkTxBytes, sample.networkTxBytes ?? 0, seconds)].slice(-60));
         setIoRead((p) => [...p, counterRate(prev?.blockReadBytes, sample.blockReadBytes ?? 0, seconds)].slice(-60));
         setIoWrite((p) => [...p, counterRate(prev?.blockWriteBytes, sample.blockWriteBytes ?? 0, seconds)].slice(-60));
+        setTimestamps((p) => [...p, sample.timestamp].slice(-60));
       } catch {
         /* ignore malformed frames */
       }
@@ -4534,11 +4714,11 @@ function ContainerStatsPanel({
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="card p-3">
           <div className="flex items-baseline justify-between text-xs text-slate-400"><span>CPU</span><span>{formatPercent(cpu[cpu.length - 1] ?? 0)}</span></div>
-          <Sparkline data={cpu} stroke="#38bdf8" height={70} />
+          <Sparkline data={cpu} stroke="#38bdf8" height={70} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
         </div>
         <div className="card p-3">
           <div className="flex items-baseline justify-between text-xs text-slate-400"><span>Memory</span><span>{formatBytes((ram[ram.length - 1] ?? 0) * 1024 * 1024)}</span></div>
-          <Sparkline data={ram} stroke="#34d399" height={70} />
+          <Sparkline data={ram} stroke="#34d399" height={70} label="Memory" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
         </div>
       </div>
 
@@ -4547,7 +4727,7 @@ function ContainerStatsPanel({
           <span>Network throughput</span>
           <span>↓ {formatRate(last(netIn))} · ↑ {formatRate(last(netOut))}</span>
         </div>
-        <TrafficChart inData={netIn} outData={netOut} />
+        <TrafficChart inData={netIn} outData={netOut} timestamps={timestamps} />
         {netHistory && netHistory.history.length > 0 && (
           <div className="mt-2 grid grid-cols-2 gap-1 text-[11px] text-slate-400">
             <span>In 1h <span className="text-slate-200">{formatBytes(netHistory.rxLast1hBytes)}</span></span>
@@ -4563,7 +4743,7 @@ function ContainerStatsPanel({
           <span>Disk throughput</span>
           <span>read {formatRate(last(ioRead))} · write {formatRate(last(ioWrite))}</span>
         </div>
-        <TrafficChart inData={ioRead} outData={ioWrite} inLabel="Read" outLabel="Write" />
+        <TrafficChart inData={ioRead} outData={ioWrite} inLabel="Read" outLabel="Write" timestamps={timestamps} />
       </div>
 
       <ContainerExtendedCounters id={id} hostId={hostId} ports={ports} created={created} sizeRwBytes={sizeRwBytes} />
@@ -7813,6 +7993,8 @@ function SettingsView({ notify }: { notify: Notify }) {
   };
 
   const covered = certCovers(settings?.certificate, domain);
+  const caDomain = (settings?.portalDomain || domain || 'dock.lan').trim().toLowerCase().replace(/[^a-z0-9.-]+/g, '-').replace(/^[.-]+|[.-]+$/g, '') || 'dock.lan';
+  const caFileName = `${caDomain}-ca.crt`;
   const uptimeHours = Math.floor((info?.uptimeSeconds ?? 0) / 3600);
   const sourceLabel = settings?.portalDomainSource === 'EHDM_PORTAL_DOMAIN'
     ? 'EHDM_PORTAL_DOMAIN (environment)'
@@ -7896,7 +8078,7 @@ function SettingsView({ notify }: { notify: Notify }) {
               <button className="btn-ghost" onClick={async () => { const result = await api.sslRegenerate([domain, `*.${domain}`, 'localhost'], [lanIp, '127.0.0.1', '::1'].filter(Boolean)); notify(`New certificate ${result.thumbprint.slice(0, 12)}… (hot-swapped)`, 'success'); load(); }}>
                 <Icon name="refreshCw" className="h-4 w-4" /> Regenerate now
               </button>
-              <a className="btn-ghost" href={api.sslDownloadUrl}><Icon name="download" className="h-4 w-4" /> Download ca.crt</a>
+              <a className="btn-ghost" href={api.sslDownloadUrl} download={caFileName}><Icon name="download" className="h-4 w-4" /> Download {caFileName}</a>
             </div>
           </div>
         </div>
@@ -7905,7 +8087,7 @@ function SettingsView({ notify }: { notify: Notify }) {
           <p className="mb-2">
             Browsers warn until the internal root CA is trusted, and passkeys are blocked outright on a
             certificate-error origin. Download{' '}
-            <a className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent" href={api.sslDownloadUrl}>ca.crt</a>, then:
+            <a className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent" href={api.sslDownloadUrl} download={caFileName}>{caFileName}</a>, then:
           </p>
           <ul className="grid gap-1.5 sm:grid-cols-2">
             <li><strong className="text-slate-300">Windows</strong> — double-click the file → Install Certificate → Local Machine → Trusted Root Certification Authorities. (Firefox keeps its own store: Settings → Certificates → Authorities → Import.)</li>

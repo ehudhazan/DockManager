@@ -4,7 +4,7 @@ title: Stack YAML editor
 description: How the Stacks view YAML editor validates a compose document, offers keyboard-driven key and value completions, and indents lists and mappings intelligently, and the schema validator endpoint behind it.
 tags: [stacks, compose, yaml, editor, validation, ux, api, mcp]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-13T21:05:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T09:33:00Z }
 sources:
   - id: validator
     resource: ../../src/eh.DockManager.Server/Stacks/ComposeSchemaValidator.cs
@@ -48,7 +48,7 @@ Admin-only. Body `{ "yaml": "…" }`; the response is
 | invalid `depends_on.*.condition`, `logging.driver`, `networks.*.driver`, `deploy.*.condition/mode` | error | |
 | invalid `volumes.*.type` / `consistency` | error | long syntax only |
 | invalid `healthcheck.test` verb | error | `CMD`, `CMD-SHELL`, `NONE` |
-| invalid port mapping | error | `[host:]container[/tcp\|udp\|sctp]` |
+| invalid port mapping | error | `[host:]container[/tcp\|udp\|sctp]`, accepting Compose variable interpolation (`${VAR:-default}`, `$VAR`) |
 | obsolete top-level `version` | warning | ignored by the Compose Specification |
 
 Because the YAML object model loses source positions, the validator **re-attaches a line** for any finding

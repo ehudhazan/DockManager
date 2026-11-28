@@ -299,7 +299,7 @@ public sealed class CertificateManager
     // ──────────────────────────────────────────────────────────────────────
 
     public (List<string> Dns, List<string> Ips) DefaultSans() => (
-        new List<string> { "localhost", "*." + _portalDomain, _portalDomain },
+        [.. Portal.PortalHostHelper.DefaultDnsSans(_portalDomain)],
         new List<string> { "127.0.0.1", "::1" });
 
     private (List<string> Dns, List<string> Ips) ReadSanManifest()

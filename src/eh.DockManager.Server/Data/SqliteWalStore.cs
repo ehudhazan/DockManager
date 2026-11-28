@@ -68,6 +68,24 @@ public sealed class SqliteWalStore
         var ddl = conn.CreateCommand();
         ddl.CommandText = Schema;
         await ddl.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+        await EnsureColumnAsync(conn, "StacksMeta", "AutoUpdateSchedule", "TEXT", ct).ConfigureAwait(false);
+    }
+
+    private static async Task EnsureColumnAsync(SqliteConnection conn, string table, string column, string type, CancellationToken ct)
+    {
+        await using var check = conn.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({table});";
+        await using var reader = await check.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        await reader.CloseAsync().ConfigureAwait(false);
+        await using var alter = conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {type};";
+        await alter.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     private const string Schema = """
@@ -172,6 +190,7 @@ public sealed class SqliteWalStore
             State                   INTEGER NOT NULL DEFAULT 0,
             AutoUpdateEnabled       INTEGER NOT NULL DEFAULT 0,
             AutoUpdateIntervalMinutes INTEGER NOT NULL DEFAULT 1440,
+            AutoUpdateSchedule      TEXT,
             PruneOldImages          INTEGER NOT NULL DEFAULT 1,
             RollbackOnFailure       INTEGER NOT NULL DEFAULT 1,
             ConfigHash              TEXT,
@@ -721,6 +740,7 @@ public sealed class SqliteWalStore
         State = (StackState)I32(r, "State"),
         AutoUpdateEnabled = B(r, "AutoUpdateEnabled"),
         AutoUpdateIntervalMinutes = I32(r, "AutoUpdateIntervalMinutes"),
+        AutoUpdateSchedule = ParseSchedule(S(r, "AutoUpdateSchedule")),
         PruneOldImages = B(r, "PruneOldImages"),
         RollbackOnFailure = B(r, "RollbackOnFailure"),
         ConfigHash = S(r, "ConfigHash"),
@@ -733,6 +753,13 @@ public sealed class SqliteWalStore
         RollbackCount = I32(r, "RollbackCount")
     };
 
+    private static List<WeeklyScheduleSlot>? ParseSchedule(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return System.Text.Json.JsonSerializer.Deserialize<List<WeeklyScheduleSlot>>(json); }
+        catch { return null; }
+    }
+
     public async Task<List<StackMeta>> GetStacksAsync(CancellationToken ct = default)
         => await QueryAsync("SELECT * FROM StacksMeta ORDER BY Name", MapStack, ct).ConfigureAwait(false);
 
@@ -741,14 +768,16 @@ public sealed class SqliteWalStore
 
     public async Task UpsertStackAsync(StackMeta s, CancellationToken ct = default)
         => await ExecAsync(
-            "INSERT INTO StacksMeta(Name, State, AutoUpdateEnabled, AutoUpdateIntervalMinutes, PruneOldImages, " +
+            "INSERT INTO StacksMeta(Name, State, AutoUpdateEnabled, AutoUpdateIntervalMinutes, AutoUpdateSchedule, PruneOldImages, " +
             "RollbackOnFailure, ConfigHash, LastError, CreatedAt, LastDeployedAt, LastUpdateCheckAt, LastUpdatedAt, " +
-            "UpdateCount, RollbackCount) VALUES($n,$st,$ae,$ai,$po,$rb,$ch,$le,$cr,$ld,$lu,$lup,$uc,$rc) " +
+            "UpdateCount, RollbackCount) VALUES($n,$st,$ae,$ai,$as,$po,$rb,$ch,$le,$cr,$ld,$lu,$lup,$uc,$rc) " +
             "ON CONFLICT(Name) DO UPDATE SET State=$st, AutoUpdateEnabled=$ae, AutoUpdateIntervalMinutes=$ai, " +
-            "PruneOldImages=$po, RollbackOnFailure=$rb, ConfigHash=$ch, LastError=$le, LastDeployedAt=$ld, " +
+            "AutoUpdateSchedule=$as, PruneOldImages=$po, RollbackOnFailure=$rb, ConfigHash=$ch, LastError=$le, LastDeployedAt=$ld, " +
             "LastUpdateCheckAt=$lu, LastUpdatedAt=$lup, UpdateCount=$uc, RollbackCount=$rc", ct,
             ("$n", s.Name), ("$st", (int)s.State), ("$ae", s.AutoUpdateEnabled ? 1 : 0),
-            ("$ai", s.AutoUpdateIntervalMinutes), ("$po", s.PruneOldImages ? 1 : 0),
+            ("$ai", s.AutoUpdateIntervalMinutes),
+            ("$as", s.AutoUpdateSchedule is { Count: > 0 } ? System.Text.Json.JsonSerializer.Serialize(s.AutoUpdateSchedule) : null),
+            ("$po", s.PruneOldImages ? 1 : 0),
             ("$rb", s.RollbackOnFailure ? 1 : 0), ("$ch", s.ConfigHash), ("$le", s.LastError),
             ("$cr", Iso(s.CreatedAt)), ("$ld", s.LastDeployedAt.HasValue ? Iso(s.LastDeployedAt.Value) : null),
             ("$lu", s.LastUpdateCheckAt.HasValue ? Iso(s.LastUpdateCheckAt.Value) : null),

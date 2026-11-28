@@ -3,6 +3,7 @@ import { cloneElement, isValidElement, useCallback, useEffect, useId, useLayoutE
 import { createPortal } from 'react-dom';
 import type { ReactElement, ReactNode } from 'react';
 import { Icon, type IconName } from './icons';
+import { chartHoverIndex, formatChartTimestamp, summarizeSeries } from './utils';
 import {
   INDENT,
   enterInsertion,
@@ -369,24 +370,190 @@ export function EmptyState({ icon = 'sparkles', title, hint, action }: { icon?: 
   );
 }
 
-export function Sparkline({ data, stroke = '#38bdf8', height = 30 }: { data: number[]; stroke?: string; height?: number }) {
-  if (data.length < 2) return <div style={{ height }} className="text-[10px] text-slate-400">awaiting samples…</div>;
-  const max = Math.max(...data, 1);
-  const min = Math.min(...data, 0);
+export interface ChartSeries {
+  label: string;
+  data: number[];
+  stroke: string;
+  fill?: string;
+  formatValue?: (value: number) => string;
+}
+
+/** Shared interactive SVG line chart with pointing line, series markers, and portalled hover tooltip. */
+export function InteractiveChart({
+  series,
+  height = 30,
+  timestamps,
+  strokeWidth = 1.6
+}: {
+  series: ChartSeries[];
+  height?: number;
+  timestamps?: string[];
+  strokeWidth?: number;
+}) {
+  const length = Math.max(0, ...series.map((s) => s.data.length));
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const tipRef = useRef<HTMLDivElement | null>(null);
+
+  const activeIndex = hoverIndex !== null && length >= 2 ? Math.min(hoverIndex, length - 1) : null;
+
+  const place = useCallback(() => {
+    const wrap = wrapRef.current;
+    const tip = tipRef.current;
+    if (!wrap || !tip || activeIndex === null || length < 2) return;
+    const rect = wrap.getBoundingClientRect();
+    const tipWidth = tip.offsetWidth;
+    const tipHeight = tip.offsetHeight;
+    const margin = 8;
+    const vw = document.documentElement.clientWidth;
+    const vh = document.documentElement.clientHeight;
+    const anchorX = rect.left + (activeIndex / (length - 1)) * rect.width;
+    const left = Math.max(margin, Math.min(anchorX - tipWidth / 2, vw - tipWidth - margin));
+    let top = rect.top - tipHeight - margin;
+    if (top < margin) {
+      const below = rect.bottom + margin;
+      top = below + tipHeight <= vh - margin ? below : Math.max(margin, vh - tipHeight - margin);
+    }
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }, [activeIndex, length]);
+
+  useLayoutEffect(() => {
+    if (activeIndex !== null) place();
+  }, [activeIndex, place, series]);
+
+  useEffect(() => {
+    if (activeIndex === null) return undefined;
+    const clear = () => setHoverIndex(null);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', clear, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', clear, true);
+    };
+  }, [activeIndex, place]);
+
+  if (length < 2) return null;
+
+  const allValues = series.flatMap((s) => s.data);
+  const min = Math.min(...allValues, 0);
+  const max = Math.max(...allValues, 1);
   const range = max - min || 1;
-  const width = 120;
-  const points = data
-    .map((value, index) => {
-      const x = (index / (data.length - 1)) * width;
-      const y = height - ((value - min) / range) * (height - 3) - 1.5;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
+  const width = 600;
+  const padY = Math.min(3, height * 0.1);
+  const plotHeight = Math.max(1, height - padY * 2);
+
+  const xFor = (index: number, len: number) => (len <= 1 ? 0 : (index / (len - 1)) * width);
+  const yFor = (value: number) => height - padY - ((value - min) / range) * plotHeight;
+  const toPoints = (data: number[]) =>
+    data.map((value, index) => `${xFor(index, data.length).toFixed(1)},${yFor(value).toFixed(1)}`).join(' ');
+  const toArea = (data: number[]) => `${toPoints(data)} ${xFor(data.length - 1, data.length).toFixed(1)},${height} 0,${height}`;
+
+  const xPct = activeIndex !== null ? (activeIndex / (length - 1)) * 100 : 0;
+  const tsLabel = activeIndex !== null ? formatChartTimestamp(timestamps?.[activeIndex]) : null;
+
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} className="w-full" style={{ height }} preserveAspectRatio="none">
-      <polyline points={points} fill="none" stroke={stroke} strokeWidth="1.6" vectorEffect="non-scaling-stroke" />
-    </svg>
+    <div
+      ref={wrapRef}
+      className="relative select-none"
+      style={{ height }}
+      onMouseMove={(event) => {
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const ratioX = (event.clientX - rect.left) / rect.width;
+        setHoverIndex(chartHoverIndex(ratioX, length));
+      }}
+      onMouseLeave={() => setHoverIndex(null)}
+    >
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" preserveAspectRatio="none">
+        {series.map((s) =>
+          s.fill && s.data.length >= 2 ? <polygon key={`${s.label}-fill`} points={toArea(s.data)} fill={s.fill} /> : null
+        )}
+        {series.map((s) =>
+          s.data.length >= 2 ? (
+            <polyline
+              key={s.label}
+              points={toPoints(s.data)}
+              fill="none"
+              stroke={s.stroke}
+              strokeWidth={strokeWidth}
+              vectorEffect="non-scaling-stroke"
+            />
+          ) : null
+        )}
+      </svg>
+
+      {activeIndex !== null && (
+        <>
+          <div className="pointer-events-none absolute inset-y-0 w-px bg-slate-300/60" style={{ left: `${xPct}%` }} />
+          {series.map((s) => {
+            if (activeIndex >= s.data.length) return null;
+            const yPct = (yFor(s.data[activeIndex]) / height) * 100;
+            return (
+              <span
+                key={`${s.label}-dot`}
+                className="pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-ink-950 shadow-sm"
+                style={{ left: `${xPct}%`, top: `${yPct}%`, backgroundColor: s.stroke }}
+              />
+            );
+          })}
+          {createPortal(
+            <div
+              ref={tipRef}
+              role="tooltip"
+              className="pointer-events-none fixed z-[65] min-w-[200px] max-w-[280px] rounded-xl border border-ink-700 bg-ink-850/95 p-2.5 text-left text-xs text-slate-200 shadow-2xl backdrop-blur-sm"
+            >
+              <div className="mb-1.5 flex items-center justify-between gap-3 border-b border-ink-700/80 pb-1 text-[10px] text-slate-400">
+                <span className="font-medium text-slate-300">{tsLabel ?? `Sample #${activeIndex + 1}`}</span>
+                <span className="tabular-nums">{activeIndex + 1} / {length}</span>
+              </div>
+              <div className="space-y-1.5">
+                {series.map((s) => {
+                  const fmt = s.formatValue ?? ((v: number) => v.toFixed(1));
+                  const val = activeIndex < s.data.length ? s.data[activeIndex] : undefined;
+                  const stats = summarizeSeries(s.data);
+                  return (
+                    <div key={s.label} className="space-y-0.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="flex items-center gap-1.5 text-slate-300">
+                          <span className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: s.stroke }} />
+                          <span>{s.label}</span>
+                        </span>
+                        <span className="font-semibold tabular-nums text-white">{val !== undefined ? fmt(val) : '—'}</span>
+                      </div>
+                      <div className="pl-3.5 text-[10px] tabular-nums text-slate-400">
+                        min {fmt(stats.min)} · avg {fmt(stats.avg)} · peak {fmt(stats.max)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>,
+            document.body
+          )}
+        </>
+      )}
+    </div>
   );
+}
+
+export function Sparkline({
+  data,
+  stroke = '#38bdf8',
+  height = 30,
+  label = 'Value',
+  timestamps,
+  formatValue
+}: {
+  data: number[];
+  stroke?: string;
+  height?: number;
+  label?: string;
+  timestamps?: string[];
+  formatValue?: (value: number) => string;
+}) {
+  if (data.length < 2) return <div style={{ height }} className="text-[10px] text-slate-400">awaiting samples…</div>;
+  return <InteractiveChart series={[{ label, data, stroke, formatValue }]} height={height} timestamps={timestamps} strokeWidth={1.6} />;
 }
 
 /** A labelled sparkline row for dense operational panels (portal cards, stacks, inspectors). */
@@ -396,7 +563,9 @@ export function MiniMetric({
   data,
   stroke = '#38bdf8',
   height = 26,
-  hint
+  hint,
+  timestamps,
+  formatValue
 }: {
   label: string;
   value: ReactNode;
@@ -404,6 +573,8 @@ export function MiniMetric({
   stroke?: string;
   height?: number;
   hint?: string;
+  timestamps?: string[];
+  formatValue?: (value: number) => string;
 }) {
   return (
     <div>
@@ -411,7 +582,7 @@ export function MiniMetric({
         <span className="truncate">{label}</span>
         <span className="shrink-0 tabular-nums text-slate-200" title={hint}>{value}</span>
       </div>
-      <Sparkline data={data} stroke={stroke} height={height} />
+      <Sparkline data={data} stroke={stroke} height={height} label={label} timestamps={timestamps} formatValue={formatValue} />
     </div>
   );
 }
@@ -693,6 +864,7 @@ export function RefreshControl({
 export function Expand({
   title,
   hint,
+  actions,
   icon = 'chevronRight',
   defaultOpen = false,
   children,
@@ -700,6 +872,7 @@ export function Expand({
 }: {
   title: ReactNode;
   hint?: ReactNode;
+  actions?: ReactNode;
   icon?: IconName;
   defaultOpen?: boolean;
   children: ReactNode;
@@ -708,16 +881,19 @@ export function Expand({
   const [open, setOpen] = useState(defaultOpen);
   return (
     <div className={classNames('rounded-xl border border-ink-800 bg-ink-900/40', className)}>
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800/50"
-      >
-        <Icon name={open ? 'chevronDown' : icon} className="h-4 w-4 shrink-0 text-slate-400" />
-        <span className="min-w-0 flex-1 truncate">{title}</span>
-        {hint && <span className="shrink-0 text-[11px] text-slate-400">{hint}</span>}
-      </button>
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2 hover:bg-ink-800/50">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm text-slate-300"
+        >
+          <Icon name={open ? 'chevronDown' : icon} className="h-4 w-4 shrink-0 text-slate-400" />
+          <span className="min-w-0 flex-1 truncate">{title}</span>
+          {hint && <span className="shrink-0 text-[11px] text-slate-400">{hint}</span>}
+        </button>
+        {actions && <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1">{actions}</div>}
+      </div>
       {open && <div className="border-t border-ink-800 px-3 py-2">{children}</div>}
     </div>
   );
@@ -744,13 +920,17 @@ export function TrafficChart({
   outData,
   height = 120,
   inLabel = 'In',
-  outLabel = 'Out'
+  outLabel = 'Out',
+  timestamps,
+  formatValue = formatRate
 }: {
   inData: number[];
   outData: number[];
   height?: number;
   inLabel?: string;
   outLabel?: string;
+  timestamps?: string[];
+  formatValue?: (value: number) => string;
 }) {
   const length = Math.max(inData.length, outData.length);
   if (length < 2) {
@@ -761,28 +941,21 @@ export function TrafficChart({
     );
   }
   const max = Math.max(...inData, ...outData, 1);
-  const width = 600;
-  const toPoints = (data: number[]) =>
-    data
-      .map((value, index) => {
-        const x = (index / (data.length - 1)) * width;
-        const y = height - (value / max) * (height - 6) - 3;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
-  const area = (data: number[]) => `${toPoints(data)} ${width},${height} 0,${height}`;
   return (
     <div>
-      <svg viewBox={`0 0 ${width} ${height}`} className="w-full" style={{ height }} preserveAspectRatio="none">
-        <polygon points={area(inData)} fill="rgba(56,189,248,0.12)" />
-        <polygon points={area(outData)} fill="rgba(52,211,153,0.12)" />
-        <polyline points={toPoints(inData)} fill="none" stroke="#38bdf8" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
-        <polyline points={toPoints(outData)} fill="none" stroke="#34d399" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
-      </svg>
+      <InteractiveChart
+        series={[
+          { label: inLabel, data: inData, stroke: '#38bdf8', fill: 'rgba(56,189,248,0.12)', formatValue },
+          { label: outLabel, data: outData, stroke: '#34d399', fill: 'rgba(52,211,153,0.12)', formatValue }
+        ]}
+        height={height}
+        timestamps={timestamps}
+        strokeWidth={1.8}
+      />
       <div className="mt-1 flex items-center justify-end gap-3 text-[10px] text-slate-400">
         <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-sky-400" /> {inLabel}</span>
         <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" /> {outLabel}</span>
-        <span className="ml-auto">peak {formatBytes(max)}/s</span>
+        <span className="ml-auto">peak {formatValue(max)}</span>
       </div>
     </div>
   );

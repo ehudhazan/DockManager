@@ -136,3 +136,41 @@ export function downloadTextFile(filename: string, content: string): void {
   anchor.remove();
   URL.revokeObjectURL(url);
 }
+
+/** Maps a normalized horizontal pointer ratio [0..1] to the nearest sample index. */
+export function chartHoverIndex(ratioX: number, length: number): number {
+  if (length <= 1 || !Number.isFinite(ratioX)) return 0;
+  const clamped = Math.max(0, Math.min(1, ratioX));
+  return Math.round(clamped * (length - 1));
+}
+
+/** Computes min, max, and arithmetic mean for a chart series. */
+export function summarizeSeries(data: number[]): { min: number; max: number; avg: number } {
+  if (data.length === 0) return { min: 0, max: 0, avg: 0 };
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  for (const value of data) {
+    const n = Number.isFinite(value) ? value : 0;
+    if (n < min) min = n;
+    if (n > max) max = n;
+    sum += n;
+  }
+  return { min, max, avg: sum / data.length };
+}
+
+/** Formats an ISO timestamp for chart hover tooltips; returns null when invalid/absent. */
+export function formatChartTimestamp(input: string | undefined): string | null {
+  if (!input) return null;
+  const date = new Date(input);
+  if (Number.isNaN(date.getTime())) return null;
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  if (sameDay) return time;
+  const day = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return `${day}, ${time}`;
+}

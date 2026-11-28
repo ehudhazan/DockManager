@@ -1235,6 +1235,8 @@ function LoginView({ onAuthenticated, notify }: { onAuthenticated: () => void; n
   const [needsTotp, setNeedsTotp] = useState(false);
   const [busy, setBusy] = useState(false);
   const [providers, setProviders] = useState({ google: false, microsoft: false });
+  const passwordRef = useRef<HTMLInputElement | null>(null);
+  const totpRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     api.oidcProviders().then(setProviders).catch(() => setProviders({ google: false, microsoft: false }));
@@ -1287,8 +1289,17 @@ function LoginView({ onAuthenticated, notify }: { onAuthenticated: () => void; n
           <Field label="Username">
             <input
               className="input"
+              type="text"
+              name="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  passwordRef.current?.focus();
+                }
+              }}
+              enterKeyHint="next"
               autoComplete="username"
               autoCapitalize="none"
               autoCorrect="off"
@@ -1297,11 +1308,35 @@ function LoginView({ onAuthenticated, notify }: { onAuthenticated: () => void; n
             />
           </Field>
           <Field label="Password">
-            <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
+            <input
+              ref={passwordRef}
+              className="input"
+              type="password"
+              name="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && needsTotp) {
+                  e.preventDefault();
+                  totpRef.current?.focus();
+                }
+              }}
+              enterKeyHint={needsTotp ? 'next' : 'go'}
+              autoComplete="current-password"
+            />
           </Field>
           {needsTotp && (
             <Field label="Authenticator code" hint="6 digits, refreshes every 30 seconds.">
-              <input className="input tracking-[0.4em]" value={totp} onChange={(e) => setTotp(e.target.value)} inputMode="numeric" autoComplete="one-time-code" />
+              <input
+                ref={totpRef}
+                className="input tracking-[0.4em]"
+                name="totp"
+                value={totp}
+                onChange={(e) => setTotp(e.target.value)}
+                enterKeyHint="go"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+              />
             </Field>
           )}
 

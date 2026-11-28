@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T09:58:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:10:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -175,7 +175,8 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   TOTP setup QR lives in a scrollable modal (no sideways drift, and a real close button); host rows use
   icon-only actions with wrapping endpoints; the agent-enrollment dialog replaces `window.prompt` on
   mobile; and username/email fields set `autoCapitalize="none"`/`inputMode` so mobile keyboards do not
-  capitalise them.
+  capitalise them, while the login form sets `enterKeyHint="next"` / `"go"` and moves focus on Enter
+  from Username → Password (→ TOTP) so mobile keyboards offer Next instead of submitting early.
 * **Stack YAML editor.** The Stacks editor is a compose-aware `YamlEditor`: schema/value validation
   (server `POST /api/stacks/validate` plus a local enum lint) with a clickable issue list and line-accurate
   findings, keyboard-driven key/value completions (`Ctrl/⌘+Space`, `↑`/`↓`, `Enter`/`Tab`, `Esc`) that show

@@ -2350,7 +2350,9 @@ portal.MapGet("/apps", async (CancellationToken ct) => Results.Json(await store.
 portal.MapPut("/apps", async (HttpContext ctx) =>
 {
     var app = await ctx.Request.ReadFromJsonAsync<PortalApp>(cancellationToken: ctx.RequestAborted);
-    if (app is null || string.IsNullOrWhiteSpace(app.Subdomain)) return Results.BadRequest();
+    if (app is null) return Results.BadRequest();
+    app.Subdomain = app.Subdomain.Trim().Trim('/');
+    if (string.IsNullOrWhiteSpace(app.Subdomain)) return Results.BadRequest();
     if (!string.IsNullOrWhiteSpace(app.ExternalUrl) && !UrlSecurity.IsSafeHttpUrl(app.ExternalUrl))
         return Results.BadRequest(new { error = "External URL must use http:// or https://." });
     if (!string.IsNullOrWhiteSpace(app.Icon) && !UrlSecurity.IsSafeHttpUrl(app.Icon) && !app.Icon.Trim().StartsWith('/'))

@@ -1654,6 +1654,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
       {editing && (
         <PortalAppEditor
           app={editing}
+          domain={landing?.domain ?? 'dock.lan'}
           onClose={() => setEditing(null)}
           onSaved={() => { setEditing(null); load(); }}
           notify={notify}
@@ -1662,6 +1663,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
 
       {addingAvailable && (
         <PortalAvailableDialog
+          domain={landing?.domain ?? 'dock.lan'}
           notify={notify}
           onClose={() => setAddingAvailable(false)}
           onAdded={() => { setAddingAvailable(false); load(); }}
@@ -1939,11 +1941,13 @@ function PortalCard({
 
 function PortalAppEditor({
   app,
+  domain,
   onClose,
   onSaved,
   notify
 }: {
   app: PortalApp;
+  domain: string;
   onClose: () => void;
   onSaved: () => void;
   notify: Notify;
@@ -1951,15 +1955,19 @@ function PortalAppEditor({
   const [draft, setDraft] = useState<PortalApp>(app);
   const [busy, setBusy] = useState(false);
   const isNew = app.id === 0;
+  const normalizedRoute = draft.subdomain.trim().replace(/^\/+|\/+$/g, '');
+  const fullRouteUrl = draft.self
+    ? `https://${domain}`
+    : `https://${domain}/${normalizedRoute || 'approutename'}`;
 
   const save = async () => {
-    if (!draft.name.trim() || !draft.subdomain.trim()) {
-      notify('Name and subdomain are required', 'error');
+    if (!draft.name.trim() || !normalizedRoute) {
+      notify('Name and route are required', 'error');
       return;
     }
     setBusy(true);
     try {
-      await api.savePortalApp(draft);
+      await api.savePortalApp({ ...draft, subdomain: normalizedRoute });
       notify(isNew ? 'Application added' : 'Application saved', 'success');
       onSaved();
     } catch (error) {
@@ -1976,8 +1984,17 @@ function PortalAppEditor({
           <Field label="Name">
             <input className="input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Nextcloud" />
           </Field>
-          <Field label="Subdomain" hint={`Reachable at https://${draft.subdomain || 'sub'}.${'dock.lan'}`}>
-            <input className="input" value={draft.subdomain} onChange={(e) => setDraft({ ...draft, subdomain: e.target.value })} placeholder="nextcloud" />
+          <Field label="Route" hint={<>Reachable at <span className="font-mono text-slate-300">{fullRouteUrl}</span></>}>
+            <div className="flex items-center">
+              <span className="rounded-l-lg border border-r-0 border-ink-700 bg-ink-800/70 px-2.5 py-2 font-mono text-xs text-slate-400">/</span>
+              <input
+                aria-label="Route"
+                className="input rounded-l-none font-mono"
+                value={draft.subdomain}
+                onChange={(e) => setDraft({ ...draft, subdomain: e.target.value.replace(/^\/+/, '') })}
+                placeholder="nextcloud"
+              />
+            </div>
           </Field>
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -2056,10 +2073,12 @@ function PortalAppEditor({
 // Portal — bulk add from one host's available apps
 // ────────────────────────────────────────────────────────────────────────────
 function PortalAvailableDialog({
+  domain,
   notify,
   onClose,
   onAdded
 }: {
+  domain: string;
   notify: Notify;
   onClose: () => void;
   onAdded: () => void;
@@ -2234,8 +2253,16 @@ function PortalAvailableDialog({
                     <Field label="Name">
                       <input className="input" value={draft.name} onChange={(event) => update(candidate.key, { name: event.target.value })} />
                     </Field>
-                    <Field label="Subdomain" hint="The address under the portal domain; must be unique.">
-                      <input className="input" value={draft.subdomain} onChange={(event) => update(candidate.key, { subdomain: event.target.value })} />
+                    <Field label="Route" hint={<>Reachable at <span className="font-mono text-slate-300">https://{domain}/{draft.subdomain.trim().replace(/^\/+|\/+$/g, '') || 'approutename'}</span></>}>
+                      <div className="flex items-center">
+                        <span className="rounded-l-lg border border-r-0 border-ink-700 bg-ink-800/70 px-2.5 py-2 font-mono text-xs text-slate-400">/</span>
+                        <input
+                          aria-label="Route"
+                          className="input rounded-l-none font-mono"
+                          value={draft.subdomain}
+                          onChange={(event) => update(candidate.key, { subdomain: event.target.value.replace(/^\/+/, '') })}
+                        />
+                      </div>
                     </Field>
                     <Field label="Category">
                       <input className="input" value={draft.category} onChange={(event) => update(candidate.key, { category: event.target.value })} />
@@ -8442,7 +8469,7 @@ function SettingsView({ notify }: { notify: Notify }) {
 
       <Section
         title="Server identity & hostname"
-        info="The portal domain is the base hostname for every published app: an app with subdomain nextcloud is served at https://nextcloud.<domain>. It must resolve in DNS (a wildcard A record) and be covered by the TLS certificate."
+        info="The portal domain is the base hostname for every published app: an app with route /nextcloud is served at https://<domain>/nextcloud/. It must resolve in DNS (an A record) and be covered by the TLS certificate."
       >
         <div className="grid gap-4 lg:grid-cols-[1fr_1fr]">
           <div className="space-y-3">

@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:01:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T11:51:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -107,7 +107,9 @@ manual apps.[^candidates][^client]
   a Kubernetes cluster's **public** Services (LoadBalancer, or NodePort with an external address),
   Ingresses and Gateway API HTTPRoutes.[^kube] Each candidate carries a suggested name, subdomain,
   category and target (`targetPort` for containers, `externalUrl` for Kubernetes) plus a `present`
-  flag when that container, URL or subdomain is already in the catalogue.
+  flag when that container, URL or subdomain is already in the catalogue. Both the app editor and
+  bulk-add dialog present this slug as a `/route` field showing the live `https://<portalDomain>/<route>`
+  URL, and `PUT /api/portal/apps` strips leading/trailing `/` characters.
 * `POST /api/portal/apps/bulk` creates a batch in one call: every entry is written as a `Manual`
   app (`AutoDiscovered = false`), the proxy config is rebuilt once, and the batch is audited as
   `portal.bulk_add`. If any subdomain is empty/invalid or already taken — by the catalogue or by an

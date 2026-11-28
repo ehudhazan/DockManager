@@ -3418,19 +3418,59 @@ function StacksView({
 
       <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
         <div className="card divide-y divide-ink-800/70 p-0">
-          {stacks.map((stack) => (
-            <button
-              key={stack.name}
-              type="button"
-              onClick={() => requestOpen(stack.name)}
-              className={classNames('flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm', selected === stack.name ? 'bg-accent-muted/40' : 'hover:bg-ink-800/60')}
-            >
-              <Icon name="layers" className="h-4 w-4 shrink-0 text-slate-400" />
-              <span className="min-w-0 flex-1 truncate">{stack.name}</span>
-              <StatusPill status={stack.state} />
-              {stack.autoUpdateEnabled && <span className="badge border border-cyan-800/60 bg-cyan-950/60 text-cyan-300">auto</span>}
-            </button>
-          ))}
+          {stacks.map((stack) => {
+            const stateMeta = stackStateMeta(stack.state);
+            return (
+              <button
+                key={stack.name}
+                type="button"
+                onClick={() => requestOpen(stack.name)}
+                className={classNames('w-full px-3 py-2.5 text-left text-sm transition-colors', selected === stack.name ? 'bg-accent-muted/40' : 'hover:bg-ink-800/60')}
+              >
+                <div className="flex items-center gap-2">
+                  <Icon name="layers" className="h-4 w-4 shrink-0 text-slate-400" />
+                  <span className="min-w-0 flex-1 truncate font-medium text-slate-100">{stack.name}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {stack.lastError && (
+                      <span title={stack.lastError} aria-label={`Error: ${stack.lastError}`} className="inline-flex text-red-400">
+                        <Icon name="alertTriangle" className="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                    {stack.autoUpdateEnabled && (
+                      <span
+                        title={`Auto-update: ${intervalHuman(stack.autoUpdateIntervalMinutes)}`}
+                        aria-label={`Auto-update enabled (${intervalHuman(stack.autoUpdateIntervalMinutes)})`}
+                        className="inline-flex text-cyan-400"
+                      >
+                        <Icon name="refreshCw" className="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                    <span title={`Status: ${stack.state}`} aria-label={`Status: ${stack.state}`} className={classNames('inline-flex', stateMeta.className)}>
+                      <Icon name={stateMeta.icon} className="h-4 w-4" />
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-6 text-[11px] text-slate-400">
+                  <span>{stack.state}</span>
+                  {typeof stack.serviceCount === 'number' && stack.serviceCount > 0 && (
+                    <span>· {stack.serviceCount} {stack.serviceCount === 1 ? 'service' : 'services'}</span>
+                  )}
+                  <span>· {stack.lastDeployedAt ? `deployed ${formatRelative(stack.lastDeployedAt)}` : 'not deployed'}</span>
+                  {stack.updateCount > 0 && (
+                    <span>· {stack.updateCount} {stack.updateCount === 1 ? 'update' : 'updates'}</span>
+                  )}
+                  {stack.rollbackCount > 0 && (
+                    <span className="text-amber-400">· {stack.rollbackCount} {stack.rollbackCount === 1 ? 'rollback' : 'rollbacks'}</span>
+                  )}
+                </div>
+                {stack.lastError && (
+                  <div className="mt-0.5 truncate pl-6 text-[11px] text-red-400" title={stack.lastError}>
+                    {stack.lastError}
+                  </div>
+                )}
+              </button>
+            );
+          })}
           {stacks.length === 0 && <div className="p-4 text-sm text-slate-400">No stacks yet. Create one or import a compose file.</div>}
         </div>
 
@@ -3943,6 +3983,22 @@ function intervalHuman(minutes: number): string {
   if (minutes < 60) return `every ${minutes} minutes`;
   if (minutes < 1440) return `every ${Math.round(minutes / 60)} hours`;
   return `every ${Math.round(minutes / 1440)} days`;
+}
+
+function stackStateMeta(state: string): { icon: IconName; className: string } {
+  switch (state.toLowerCase()) {
+    case 'running':
+      return { icon: 'circleCheck', className: 'text-emerald-400' };
+    case 'partial':
+    case 'degraded':
+      return { icon: 'alertTriangle', className: 'text-amber-400' };
+    case 'stopped':
+      return { icon: 'stopCircle', className: 'text-amber-400' };
+    case 'unknown':
+      return { icon: 'circleHelp', className: 'text-slate-400' };
+    default:
+      return { icon: 'circleAlert', className: 'text-red-400' };
+  }
 }
 
 /** Per-stack operational stats: state, counters and a per-service container breakdown (expandable). */

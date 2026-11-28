@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:55:27Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T18:47:48Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -125,7 +125,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   provider tabs for Google and Microsoft OIDC (with a Microsoft **Tenant ID** field), an `Enabled`
   toggle for SAML 2.0 SP, and a **SAML 2.0 Identity Provider** card managing `allowedSps`
   (`EntityId` + `https://` `AcsUrl`).
-* **Stacks `.env`, Vault secrets & unsaved guard.** `StacksView` forwards `activeHost` to stack
+* **Stacks `.env`, Vault secrets, stack list & unsaved guard.** `StacksView` forwards `activeHost` to stack
   stats, deploy, and lifecycle actions, adds busy states, error toasts, and a two-step confirmation
   on `down`, guards unsaved YAML/`.env` edits when switching stacks (`unsaved` badge + confirmation
   modal), adds a **`.env` & Vault secrets** tab (round-tripping `/data/stacks/{name}/.env` and
@@ -135,7 +135,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   `StackStatsPanel` (so they stay visible without expanding), uses `NetworkPair` (`whitespace-nowrap` on
   each `↓`/`↑` reading) across `StackStatsPanel`, Dashboard traffic/table cells, `NetworkSection`, and
   container stats/interfaces so arrows, values, and units stay together when narrow tiles wrap, and adds Copy / Save-as-stack actions to
-  the 3-way converter.
+  the 3-way converter. In the stack list sidebar, each stack row replaces the wide state/auto-update pills with compact status, auto-update, and error icons (`stackStateMeta`) and adds a secondary summary line showing state, `serviceCount`, relative `lastDeployedAt`, update/rollback counts, and any `lastError`.
 * **Kubernetes depth.** `KubernetesView` adds `RefreshControl`, workload search, **Workloads**
   (Pods with ready/restart counts and a **Logs** modal using `GET /api/clusters/{id}/pods/{ns}/{name}/logs`,
   plus Deployments whose Rollout/Scale actions use each deployment's own `metadata.namespace` even
@@ -262,10 +262,10 @@ Mobile invariants, checked at 390×844 on the live portal:
   Only deliberate containers scroll sideways: table wrappers, tab strips, the terminal log block
   and the terminal `MobileTouchBar`.
 * **Every balloon stays inside the viewport** — see the `i` affordance convention above.
-* **Section headers wrap instead of squeezing the title.** The `Section` title column keeps
-  `min-w-[10rem]` and the `h2` is `min-w-0 break-words`, so a wide actions row drops to its own
-  line and a long unbreakable title (a host name, say) breaks rather than pushing the info tip or a
-  badge out through the card edge.
+* **Section & PageHeader headers wrap instead of squeezing the title.** Both `PageHeader` (`min-w-[12rem]`)
+  and `Section` (`min-w-[10rem]`) keep a minimum width on the title column and `min-w-0 break-words` on the
+  heading, so a wide actions row drops to its own line on mobile instead of crushing the title/subtitle into a
+  narrow sliver or pushing the info tip or a badge out through the card edge.
 * **A grid or flex item that holds a badge or chip needs `min-w-0`**, with `truncate` on the
   flexible text. Grid items default to `min-width: auto`, so a large `min-content` width pushes the
   card past its track — the Dashboard **Provenance event feed** card used to be ~45 px wider than

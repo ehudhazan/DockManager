@@ -263,9 +263,10 @@ export function PageHeader({
           <Icon name={icon} className="h-5 w-5" />
         </span>
       )}
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <h1 className="truncate text-lg font-semibold sm:text-xl">{title}</h1>
+      {/* `min-w-[12rem]`: keep the title and subtitle from being squeezed into a narrow column by actions on mobile */}
+      <div className="min-w-[12rem] flex-1">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <h1 className="min-w-0 break-words text-lg font-semibold sm:text-xl">{title}</h1>
           {info && <InfoTip label={title}>{info}</InfoTip>}
         </div>
         {subtitle && <p className="mt-0.5 text-xs text-slate-400 sm:text-sm">{subtitle}</p>}

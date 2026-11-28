@@ -1645,13 +1645,23 @@ stacks.MapDelete("/secrets/{name}", async (string name, HttpContext ctx, Cancell
 stacks.MapGet("/", async (CancellationToken ct) =>
 {
     var metas = (await store.GetStacksAsync(ct)).ToDictionary(m => m.Name);
-    var result = compose.ListStackNames().Select(name =>
+    var result = new List<object>();
+    foreach (var name in compose.ListStackNames())
     {
         metas.TryGetValue(name, out var meta);
-        return new
+        int serviceCount = 0;
+        try
+        {
+            var doc = await compose.LoadAsync(name, ct);
+            serviceCount = doc.Services.Count;
+        }
+        catch { /* ignore malformed compose when listing */ }
+
+        result.Add(new
         {
             name,
             state = (meta?.State ?? StackState.Unknown).ToString(),
+            serviceCount,
             autoUpdateEnabled = meta?.AutoUpdateEnabled ?? false,
             autoUpdateIntervalMinutes = meta?.AutoUpdateIntervalMinutes ?? 1440,
             autoUpdateSchedule = meta?.AutoUpdateSchedule,
@@ -1662,8 +1672,8 @@ stacks.MapGet("/", async (CancellationToken ct) =>
             updateCount = meta?.UpdateCount ?? 0,
             rollbackCount = meta?.RollbackCount ?? 0,
             lastError = meta?.LastError
-        };
-    });
+        });
+    }
     return Results.Json(result);
 });
 

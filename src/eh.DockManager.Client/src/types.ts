@@ -118,6 +118,7 @@ export interface SelfUpdateStatus {
 export interface StackSummary {
   name: string;
   state: string;
+  serviceCount?: number;
   autoUpdateEnabled: boolean;
   autoUpdateIntervalMinutes: number;
   autoUpdateSchedule?: WeeklyScheduleSlot[] | null;

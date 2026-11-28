@@ -106,7 +106,7 @@ public static class PortalHostHelper
 
     private static readonly string[] ReservedPrefixes =
     {
-        "api", "ws", "mcp", "assets", ".well-known"
+        "api", "ws", "mcp", "assets", ".well-known", "_dm"
     };
 
     public static bool IsDockManagerOwnPath(string? path)
@@ -127,5 +127,24 @@ public static class PortalHostHelper
         if (IsDockManagerOwnPath(path)) return null;
         var seg = path!.TrimStart('/').Split('/', 2)[0];
         return string.IsNullOrWhiteSpace(seg) ? null : seg;
+    }
+
+    public static bool ShouldBypassStaticFiles(string? requestHost, string? requestPath,
+        string? portalDomain, IReadOnlyList<Yarp.ReverseProxy.Configuration.RouteConfig> routes)
+    {
+        if (TryExtractSubdomain(requestHost, portalDomain, out _))
+            return true;
+
+        var pathSub = ExtractPathSubdomain(requestPath);
+        if (pathSub is null)
+            return false;
+
+        var expectedRouteId = "portal-path-" + pathSub;
+        for (int i = 0; i < routes.Count; i++)
+        {
+            if (string.Equals(routes[i].RouteId, expectedRouteId, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 }

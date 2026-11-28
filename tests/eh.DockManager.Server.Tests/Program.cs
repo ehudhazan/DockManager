@@ -604,6 +604,60 @@ try
         }
     });
 
+    await TestAsync("24. PortalHostHelper.ShouldBypassStaticFiles passes portal app routes to YARP and keeps /_dm/ for SPA", async () =>
+    {
+        var provider = new DynamicProxyConfigProvider();
+        var cfg = new PortalProxyConfigurator(store, provider,
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        await cfg.SetPortalDomainAsync("ehapdm.duckdns.org");
+        var routes = provider.GetConfig().Routes;
+
+        Assert(PortalHostHelper.IsDockManagerOwnPath("/_dm/"), "/_dm/ should be treated as DockManager own path");
+        Assert(!PortalHostHelper.ShouldBypassStaticFiles("ehapdm.duckdns.org", "/", cfg.PortalDomain, routes),
+            "Root portal path should serve DockManager SPA");
+        Assert(!PortalHostHelper.ShouldBypassStaticFiles("ehapdm.duckdns.org", "/_dm/", cfg.PortalDomain, routes),
+            "PWA scope /_dm/ should serve DockManager SPA");
+        Assert(PortalHostHelper.ShouldBypassStaticFiles("ehapdm.duckdns.org", "/nextcloud/", cfg.PortalDomain, routes),
+            "Path-based portal app route should bypass static SPA fallback");
+        Assert(PortalHostHelper.ShouldBypassStaticFiles("ehapdm.duckdns.org", "/nextcloud/assets/app.js", cfg.PortalDomain, routes),
+            "Nested path under portal app route should bypass static SPA fallback");
+        Assert(PortalHostHelper.ShouldBypassStaticFiles("nextcloud-ehapdm.duckdns.org", "/", cfg.PortalDomain, routes),
+            "Hyphenated host route should bypass static SPA fallback");
+        Assert(!PortalHostHelper.ShouldBypassStaticFiles("ehapdm.duckdns.org", "/unknown-path/", cfg.PortalDomain, routes),
+            "Non-portal paths should not bypass static middleware");
+    });
+
+    await TestAsync("25. DynamicProxyConfigProvider hot-updates on route rename and accepts self-signed upstream TLS", async () =>
+    {
+        var provider = new DynamicProxyConfigProvider();
+        var initialToken = provider.GetConfig().ChangeToken;
+        var cfg = new PortalProxyConfigurator(store, provider,
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+
+        var app = new PortalApp
+        {
+            Name = "RenameMe",
+            Subdomain = "oldapp",
+            ExternalUrl = "https://10.10.1.50:9443",
+            Auth = PortalAuthMode.Public,
+            Manual = true
+        };
+        await store.UpsertPortalAppAsync(app);
+        await cfg.RebuildAsync();
+        Assert(initialToken.HasChanged, "Initial ChangeToken should fire when RebuildAsync updates YARP");
+        Assert(provider.GetConfig().Clusters.Any(c => c.ClusterId == "portal-oldapp" && c.HttpClient?.DangerousAcceptAnyServerCertificate == true),
+            "Cluster should accept self-signed upstream HTTPS certificates");
+
+        var secondToken = provider.GetConfig().ChangeToken;
+        app.Subdomain = "newapp";
+        await store.UpsertPortalAppAsync(app);
+        await cfg.RebuildAsync();
+        Assert(secondToken.HasChanged, "ChangeToken should fire on hot update");
+        var routes = provider.GetConfig().Routes;
+        Assert(routes.Any(r => r.RouteId == "portal-path-newapp"), "Renamed path route should be present");
+        Assert(!routes.Any(r => r.RouteId == "portal-path-oldapp"), "Old path route should be removed on rename");
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

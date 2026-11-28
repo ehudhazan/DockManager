@@ -1625,10 +1625,6 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
                   }
                 }}
                 onEdit={() => setEditing(app)}
-                onOpen={() => {
-                  const target = app.url ?? '';
-                  if (/^https?:\/\//i.test(target)) window.open(target, '_blank', 'noopener,noreferrer');
-                }}
                 onTerminal={() => app.containerName && openTerminal(app.name, api.execUrl(app.containerName, '/bin/sh'))}
                 onToggleHidden={() => toggleHidden(app)}
                 onDelete={() => deleteApp(app)}
@@ -1747,7 +1743,6 @@ function PortalCard({
   onDropOn,
   onCopyUrl,
   onEdit,
-  onOpen,
   onTerminal,
   onToggleHidden,
   onDelete,
@@ -1765,7 +1760,6 @@ function PortalCard({
   onDropOn?: () => void;
   onCopyUrl?: () => void;
   onEdit: () => void;
-  onOpen: () => void;
   onTerminal: () => void;
   onToggleHidden: () => void;
   onDelete: () => void;
@@ -1781,6 +1775,7 @@ function PortalCard({
   const stateBadge = app.containerState
     ? (app.containerState.toLowerCase() === 'exited' && app.autoscale !== 'None' ? 'sleeping' : app.containerState)
     : null;
+  const openHref = app.url && /^https?:\/\//i.test(app.url) ? app.url : undefined;
 
   return (
     <div
@@ -1807,10 +1802,17 @@ function PortalCard({
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
             {app.icon ? <img src={app.icon} alt="" className="h-5 w-5 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
           </div>
-          <button type="button" className="min-w-0 flex-1 text-left" onClick={onOpen}>
-            <div className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</div>
-            <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
-          </button>
+          {openHref ? (
+            <a href={openHref} target="_blank" rel="noopener noreferrer" className="min-w-0 flex-1 text-left">
+              <div className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</div>
+              <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
+            </a>
+          ) : (
+            <div className="min-w-0 flex-1 text-left">
+              <div className="truncate text-sm font-semibold">{app.name}</div>
+              <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-start gap-1.5">
@@ -1833,9 +1835,15 @@ function PortalCard({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 lg:ml-0 lg:w-full">
-          <button type="button" className="btn-primary px-3 py-1.5 text-xs" onClick={onOpen}>
-            <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
-          </button>
+          {openHref ? (
+            <a href={openHref} target="_blank" rel="noopener noreferrer" className="btn-primary px-3 py-1.5 text-xs">
+              <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
+            </a>
+          ) : (
+            <button type="button" className="btn-primary px-3 py-1.5 text-xs" disabled>
+              <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
+            </button>
+          )}
           {app.containerName && (
             <button type="button" className="btn-ghost px-2.5 py-1.5 text-xs" onClick={onTerminal} title="Open a shell" aria-label="Open a shell">
               <Icon name="terminal" className="h-3.5 w-3.5" />

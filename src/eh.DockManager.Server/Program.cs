@@ -28,6 +28,7 @@ using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.ResponseCompression;
+using Yarp.ReverseProxy.Transforms;
 using Microsoft.Extensions.Logging;
 using Yarp.ReverseProxy;
 using Yarp.ReverseProxy.Configuration;
@@ -194,7 +195,45 @@ builder.Services.AddHsts(o =>
 });
 
 // ── YARP reverse proxy backed by our dynamic provider ────────────────────────
-builder.Services.AddReverseProxy();
+builder.Services.AddReverseProxy()
+    .AddTransforms(transformCtx =>
+    {
+        if (transformCtx.Route.RouteId.StartsWith("portal-path-", StringComparison.OrdinalIgnoreCase)
+            && transformCtx.Route.Metadata is not null
+            && transformCtx.Route.Metadata.TryGetValue("portal.subdomain", out var sub)
+            && !string.IsNullOrWhiteSpace(sub))
+        {
+            var prefix = "/" + sub.Trim('/');
+            transformCtx.AddResponseTransform(rc =>
+            {
+                if (rc.ProxyResponse is not null && rc.HttpContext.Response.Headers.TryGetValue("Location", out var locVals))
+                {
+                    var loc = locVals.ToString();
+                    if (!string.IsNullOrEmpty(loc))
+                    {
+                        if (loc.StartsWith('/') && !loc.StartsWith("//")
+                            && !loc.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(loc, prefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            rc.HttpContext.Response.Headers["Location"] = prefix + loc;
+                        }
+                        else if (Uri.TryCreate(loc, UriKind.Absolute, out var locUri))
+                        {
+                            var reqHost = rc.HttpContext.Request.Host.Host;
+                            if (string.Equals(locUri.Host, reqHost, StringComparison.OrdinalIgnoreCase)
+                                && !locUri.AbsolutePath.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase)
+                                && !string.Equals(locUri.AbsolutePath, prefix, StringComparison.OrdinalIgnoreCase))
+                            {
+                                var uriBuilder = new UriBuilder(locUri) { Path = prefix + locUri.AbsolutePath };
+                                rc.HttpContext.Response.Headers["Location"] = uriBuilder.Uri.ToString();
+                            }
+                        }
+                    }
+                }
+                return ValueTask.CompletedTask;
+            });
+        }
+    });
 builder.Services.AddSingleton<IProxyConfigProvider>(sp => sp.GetRequiredService<DynamicProxyConfigProvider>());
 
 // ── Authentication & authorization ───────────────────────────────────────────
@@ -449,7 +488,6 @@ app.UseResponseCompression();
 
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
 
-app.UseDefaultFiles();
 app.UseMiddleware<PrecompressedStaticMiddleware>();
 
 app.UseRateLimiter();
@@ -1836,6 +1874,7 @@ stacks.MapPost("/{name}/deploy", async (string name, HttpContext ctx) =>
     var hostId = long.TryParse(ctx.Request.Query["hostId"], out var h) ? h : (long?)null;
     var result = await compose.DeployAsync(name, ActorKind.WebUi,
         ctx.User.FindFirst(EhClaims.Username)?.Value, hostId: hostId, ct: ctx.RequestAborted);
+    services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
     await notifier.NotifyAsync("stack.deploy", $"Stack '{name}' deployed", result.Success ? "Deploy succeeded." : result.Error!,
         result, ctx.RequestAborted);
     return Results.Json(result);
@@ -1856,9 +1895,11 @@ stacks.MapPost("/{name}/action", async (string name, HttpContext ctx) =>
         case "down": await compose.DownStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
         case "update":
             var updated = await compose.AutoUpdateAsync(name, ctx.RequestAborted, hostId);
+            services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
             return Results.Json(updated);
         default: return Results.BadRequest(new { error = "Unknown action." });
     }
+    services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
     return Results.Ok(new { ok = true });
 });
 
@@ -1966,6 +2007,7 @@ containers.MapPost("/", async (HttpContext ctx, CancellationToken ct) =>
             Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
             Action = "container.create", Target = name, Detail = body.Image, Timestamp = DateTimeOffset.UtcNow
         }, ct);
+        services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
         return Results.Json(new { id, name });
     }
     catch (DockerApiException ex)
@@ -2012,6 +2054,7 @@ containers.MapPost("/{id}/action", async (string id, HttpContext ctx, Cancellati
         Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
         Action = "container." + body!.Action, Target = id, Timestamp = DateTimeOffset.UtcNow
     }, ct);
+    services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
     return Results.Ok(new { ok = true });
 });
 
@@ -3367,13 +3410,18 @@ internal sealed class PrecompressedStaticMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly string _webRoot;
+    private readonly PortalProxyConfigurator _portalConfigurator;
+    private readonly DynamicProxyConfigProvider _proxyConfig;
     private readonly ILogger<PrecompressedStaticMiddleware> _log;
 
     public PrecompressedStaticMiddleware(RequestDelegate next, IWebHostEnvironment env,
+        PortalProxyConfigurator portalConfigurator, DynamicProxyConfigProvider proxyConfig,
         ILogger<PrecompressedStaticMiddleware> log)
     {
         _next = next;
         _webRoot = env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot");
+        _portalConfigurator = portalConfigurator;
+        _proxyConfig = proxyConfig;
         _log = log;
     }
 
@@ -3388,6 +3436,15 @@ internal sealed class PrecompressedStaticMiddleware
             || ctx.Request.Path.StartsWithSegments("/mcp")
             || ctx.Request.Path.StartsWithSegments("/ws")
             || ctx.Request.Path.StartsWithSegments("/signin-"))
+        {
+            await _next(ctx).ConfigureAwait(false);
+            return;
+        }
+        if (PortalHostHelper.ShouldBypassStaticFiles(
+            ctx.Request.Host.Host,
+            ctx.Request.Path.Value,
+            _portalConfigurator.PortalDomain,
+            _proxyConfig.GetConfig().Routes))
         {
             await _next(ctx).ConfigureAwait(false);
             return;

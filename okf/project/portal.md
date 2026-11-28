@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T11:51:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T12:14:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -48,6 +48,13 @@ portal" and is the opposite of the first implementation, which also dropped the 
   callers cannot wake protected containers or trigger Wake-on-LAN broadcasts.
 * The Portal view has a **Show hidden** toggle (admins). Hidden cards render dimmed with a
   `hidden` badge, and each card has a hide/unhide (eye) button plus the editor toggle.
+* `PrecompressedStaticMiddleware` consults `PortalHostHelper.ShouldBypassStaticFiles` so requests
+  matching a subdomain/hyphenated host route or an active `portal-path-<app>` YARP route bypass
+  the SPA `index.html` fallback and reach `ServerlessWakeMiddleware` and `MapReverseProxy()`.
+* `PortalProxyConfigurator` serializes YARP rebuilds, resolves container upstreams via shared
+  Docker network DNS, published host `PublicPort` (remote host IP or local Docker gateway), or
+  container IP, accepts self-signed HTTPS upstreams, and rewrites root-relative `Location`
+  redirects on `portal-path-*` routes to preserve `/<app>`.
 * The editor toggle reads "Hide from the portal" with an explanatory hint.
 * Hiding is not a pure visibility toggle at the data layer: `PUT /api/portal/apps` forces
   `Manual = true`, so using the card's hide button on an auto-discovered app converts it to a

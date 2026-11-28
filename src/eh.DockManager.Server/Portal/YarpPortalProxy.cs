@@ -17,15 +17,27 @@ namespace eh.DockManager.Server.Portal;
 /// </summary>
 public sealed class DynamicProxyConfigProvider : IProxyConfigProvider
 {
-    private volatile Snapshot _snapshot = Snapshot.Empty;
-    private CancellationTokenSource _changeToken = new();
+    private readonly object _sync = new();
+    private CancellationTokenSource _changeToken;
+    private volatile Snapshot _snapshot;
+
+    public DynamicProxyConfigProvider()
+    {
+        _changeToken = new CancellationTokenSource();
+        _snapshot = new Snapshot(Array.Empty<RouteConfig>(), Array.Empty<ClusterConfig>(), _changeToken.Token);
+    }
 
     public IProxyConfig GetConfig() => _snapshot;
 
     public void Update(IReadOnlyList<RouteConfig> routes, IReadOnlyList<ClusterConfig> clusters)
     {
-        var previous = Interlocked.Exchange(ref _changeToken, new CancellationTokenSource());
-        _snapshot = new Snapshot(routes, clusters, _changeToken.Token);
+        CancellationTokenSource previous;
+        lock (_sync)
+        {
+            previous = _changeToken;
+            _changeToken = new CancellationTokenSource();
+            _snapshot = new Snapshot(routes, clusters, _changeToken.Token);
+        }
         try { previous.Cancel(); } catch (ObjectDisposedException) { /* already gone */ }
         previous.Dispose();
     }
@@ -45,9 +57,6 @@ public sealed class DynamicProxyConfigProvider : IProxyConfigProvider
         public IReadOnlyList<RouteConfig> Routes { get; }
         public IReadOnlyList<ClusterConfig> Clusters { get; }
         public IChangeToken ChangeToken { get; }
-
-        public static readonly Snapshot Empty = new(Array.Empty<RouteConfig>(), Array.Empty<ClusterConfig>(),
-            CancellationToken.None);
     }
 }
 
@@ -56,14 +65,17 @@ public sealed class PortalProxyConfigurator
 {
     private readonly SqliteWalStore _store;
     private readonly DynamicProxyConfigProvider _provider;
+    private readonly DockerClientFactory? _docker;
     private readonly ILogger<PortalProxyConfigurator> _log;
+    private readonly SemaphoreSlim _rebuildLock = new(1, 1);
     private volatile string _portalDomain;
 
     public PortalProxyConfigurator(SqliteWalStore store, DynamicProxyConfigProvider provider,
-        IConfiguration configuration, ILogger<PortalProxyConfigurator> log)
+        IConfiguration configuration, ILogger<PortalProxyConfigurator> log, DockerClientFactory? docker = null)
     {
         _store = store;
         _provider = provider;
+        _docker = docker;
         _log = log;
         _portalDomain = configuration["EHDM_PORTAL_DOMAIN"] ?? EhConstants.DefaultPortalDomain;
     }
@@ -82,59 +94,91 @@ public sealed class PortalProxyConfigurator
 
     public async Task RebuildAsync(CancellationToken ct = default)
     {
-        var persistedDomain = await _store.GetConfigAsync("portal.domain", ct).ConfigureAwait(false);
-        if (!string.IsNullOrWhiteSpace(persistedDomain)) _portalDomain = persistedDomain.Trim();
-        var apps = await _store.GetPortalAppsAsync(ct).ConfigureAwait(false);
-        var clusters = new List<ClusterConfig>();
-        var routes = new List<RouteConfig>();
-
-        // Hidden apps are only removed from the landing page; their route is kept so the
-        // published URL keeps working (an admin unhides them again from the Portal view).
-        foreach (var app in apps)
+        await _rebuildLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            var address = ResolveAddress(app);
-            if (address is null)
-            {
-                // Manual external link with no proxy target; intentionally not proxied.
-                continue;
-            }
+            var persistedDomain = await _store.GetConfigAsync("portal.domain", ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(persistedDomain)) _portalDomain = persistedDomain.Trim();
+            var apps = await _store.GetPortalAppsAsync(ct).ConfigureAwait(false);
+            var hostSnapshots = await LoadHostSnapshotsAsync(apps, ct).ConfigureAwait(false);
+            var clusters = new List<ClusterConfig>();
+            var routes = new List<RouteConfig>();
 
-            var clusterId = "portal-" + app.Subdomain;
-            clusters.Add(new ClusterConfig
+            // Hidden apps are only removed from the landing page; their route is kept so the
+            // published URL keeps working (an admin unhides them again from the Portal view).
+            foreach (var app in apps)
             {
-                ClusterId = clusterId,
-                LoadBalancingPolicy = "RoundRobin",
-                Destinations = new Dictionary<string, DestinationConfig>
+                var address = ResolveAddress(app, hostSnapshots);
+                if (address is null)
                 {
-                    ["primary"] = new DestinationConfig { Address = address }
-                },
-                Metadata = new Dictionary<string, string>
-                {
-                    ["portal.subdomain"] = app.Subdomain,
-                    ["portal.container"] = app.ContainerName ?? string.Empty,
-                    ["portal.autoscale"] = app.Autoscale.ToString()
+                    // Manual external link with no proxy target; intentionally not proxied.
+                    continue;
                 }
-            });
 
-            if (!PortalSelf.IsSelf(app))
-            {
+                var clusterId = "portal-" + app.Subdomain;
+                clusters.Add(new ClusterConfig
+                {
+                    ClusterId = clusterId,
+                    LoadBalancingPolicy = "RoundRobin",
+                    HttpClient = new HttpClientConfig
+                    {
+                        DangerousAcceptAnyServerCertificate = true
+                    },
+                    Destinations = new Dictionary<string, DestinationConfig>
+                    {
+                        ["primary"] = new DestinationConfig { Address = address }
+                    },
+                    Metadata = new Dictionary<string, string>
+                    {
+                        ["portal.subdomain"] = app.Subdomain,
+                        ["portal.container"] = app.ContainerName ?? string.Empty,
+                        ["portal.autoscale"] = app.Autoscale.ToString()
+                    }
+                });
+
+                if (!PortalSelf.IsSelf(app))
+                {
+                    routes.Add(new RouteConfig
+                    {
+                        RouteId = "portal-path-" + app.Subdomain,
+                        ClusterId = clusterId,
+                        Order = 100,
+                        Match = new RouteMatch
+                        {
+                            Path = $"/{app.Subdomain}/{{**catch-all}}"
+                        },
+                        Transforms = new[]
+                        {
+                            new Dictionary<string, string> { ["PathRemovePrefix"] = "/" + app.Subdomain },
+                            new Dictionary<string, string>
+                            {
+                                ["RequestHeader"] = "X-Forwarded-Prefix",
+                                ["Set"] = "/" + app.Subdomain
+                            }
+                        },
+                        AuthorizationPolicy = app.Auth switch
+                        {
+                            PortalAuthMode.Admin => "eh-admin",
+                            PortalAuthMode.Sso => "eh-authenticated",
+                            _ => null
+                        },
+                        Metadata = new Dictionary<string, string>
+                        {
+                            ["portal.auth"] = app.Auth.ToString(),
+                            ["portal.subdomain"] = app.Subdomain
+                        }
+                    });
+                }
+
                 routes.Add(new RouteConfig
                 {
-                    RouteId = "portal-path-" + app.Subdomain,
+                    RouteId = "portal-route-" + app.Subdomain,
                     ClusterId = clusterId,
-                    Order = 100,
+                    Order = 110,
                     Match = new RouteMatch
                     {
-                        Path = $"/{app.Subdomain}/{{**catch-all}}"
-                    },
-                    Transforms = new[]
-                    {
-                        new Dictionary<string, string> { ["PathRemovePrefix"] = "/" + app.Subdomain },
-                        new Dictionary<string, string>
-                        {
-                            ["RequestHeader"] = "X-Forwarded-Prefix",
-                            ["Set"] = "/" + app.Subdomain
-                        }
+                        Hosts = PortalHostHelper.MatchHosts(app.Subdomain, _portalDomain),
+                        Path = "/{**catch-all}"
                     },
                     AuthorizationPolicy = app.Auth switch
                     {
@@ -150,42 +194,175 @@ public sealed class PortalProxyConfigurator
                 });
             }
 
-            routes.Add(new RouteConfig
-            {
-                RouteId = "portal-route-" + app.Subdomain,
-                ClusterId = clusterId,
-                Order = 110,
-                Match = new RouteMatch
-                {
-                    Hosts = PortalHostHelper.MatchHosts(app.Subdomain, _portalDomain),
-                    Path = "/{**catch-all}"
-                },
-                AuthorizationPolicy = app.Auth switch
-                {
-                    PortalAuthMode.Admin => "eh-admin",
-                    PortalAuthMode.Sso => "eh-authenticated",
-                    _ => null
-                },
-                Metadata = new Dictionary<string, string>
-                {
-                    ["portal.auth"] = app.Auth.ToString(),
-                    ["portal.subdomain"] = app.Subdomain
-                }
-            });
+            _provider.Update(routes, clusters);
+            _log.LogInformation("Portal proxy reconfigured: {Routes} routes, {Clusters} clusters.",
+                routes.Count, clusters.Count);
         }
-
-        _provider.Update(routes, clusters);
-        _log.LogInformation("Portal proxy reconfigured: {Routes} routes, {Clusters} clusters.",
-            routes.Count, clusters.Count);
+        finally
+        {
+            _rebuildLock.Release();
+        }
     }
 
-    private static string? ResolveAddress(PortalApp app)
+    private sealed record ContainerNetInfo(
+        string Id,
+        string Name,
+        HashSet<string> Networks,
+        string? FirstIp,
+        List<(int PrivatePort, int PublicPort, string? HostIp)> Ports);
+
+    private sealed record HostSnapshot(
+        DockerHost Host,
+        HashSet<string> SelfNetworks,
+        string? SelfGateway,
+        List<ContainerNetInfo> Containers);
+
+    private async Task<Dictionary<long, HostSnapshot>> LoadHostSnapshotsAsync(List<PortalApp> apps, CancellationToken ct)
+    {
+        var result = new Dictionary<long, HostSnapshot>();
+        if (_docker is null) return result;
+        if (!apps.Any(a => string.IsNullOrWhiteSpace(a.ExternalUrl) && (!string.IsNullOrWhiteSpace(a.ContainerName) || !string.IsNullOrWhiteSpace(a.ContainerId))))
+            return result;
+
+        List<DockerHost> hosts;
+        try { hosts = await _store.GetDockerHostsAsync(ct).ConfigureAwait(false); }
+        catch { return result; }
+
+        var selfHost = Environment.MachineName;
+        var selfOverride = Environment.GetEnvironmentVariable("EHDM_SELF_CONTAINER");
+
+        foreach (var host in hosts.Where(h => h.Enabled))
+        {
+            try
+            {
+                var client = await _docker.GetAsync(host.Id, ct).ConfigureAwait(false);
+                using var list = await client.ListContainersAsync(true, ct).ConfigureAwait(false);
+                var containers = new List<ContainerNetInfo>();
+                var selfNetworks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string? selfGateway = null;
+
+                foreach (var c in list.RootElement.EnumerateArray())
+                {
+                    var id = c.TryGetProperty("Id", out var idEl) ? idEl.GetString() ?? "" : "";
+                    var name = c.TryGetProperty("Names", out var namesEl) && namesEl.ValueKind == JsonValueKind.Array
+                        ? namesEl.EnumerateArray().FirstOrDefault().GetString()?.TrimStart('/') ?? ""
+                        : "";
+                    var nets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    string? firstIp = null;
+                    string? firstGw = null;
+
+                    if (c.TryGetProperty("NetworkSettings", out var ns)
+                        && ns.TryGetProperty("Networks", out var netMap)
+                        && netMap.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in netMap.EnumerateObject())
+                        {
+                            nets.Add(prop.Name);
+                            if (firstIp is null && prop.Value.TryGetProperty("IPAddress", out var ipEl))
+                            {
+                                var ip = ipEl.GetString();
+                                if (!string.IsNullOrWhiteSpace(ip)) firstIp = ip;
+                            }
+                            if (firstGw is null && prop.Value.TryGetProperty("Gateway", out var gwEl))
+                            {
+                                var gw = gwEl.GetString();
+                                if (!string.IsNullOrWhiteSpace(gw)) firstGw = gw;
+                            }
+                        }
+                    }
+
+                    var ports = new List<(int, int, string?)>();
+                    if (c.TryGetProperty("Ports", out var portsEl) && portsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var p in portsEl.EnumerateArray())
+                        {
+                            var priv = p.TryGetProperty("PrivatePort", out var pp) && pp.ValueKind == JsonValueKind.Number ? pp.GetInt32() : 0;
+                            var pub = p.TryGetProperty("PublicPort", out var pubEl) && pubEl.ValueKind == JsonValueKind.Number ? pubEl.GetInt32() : 0;
+                            var hostIp = p.TryGetProperty("IP", out var hi) ? hi.GetString() : null;
+                            var type = p.TryGetProperty("Type", out var ty) ? ty.GetString() : "tcp";
+                            if (priv > 0 && pub > 0 && string.Equals(type, "tcp", StringComparison.OrdinalIgnoreCase))
+                                ports.Add((priv, pub, hostIp));
+                        }
+                    }
+
+                    var isSelf = (selfOverride is { Length: > 0 } && (string.Equals(name, selfOverride, StringComparison.OrdinalIgnoreCase) || id.StartsWith(selfOverride, StringComparison.OrdinalIgnoreCase)))
+                                 || (!string.IsNullOrEmpty(id) && id.StartsWith(selfHost, StringComparison.OrdinalIgnoreCase))
+                                 || string.Equals(name, selfHost, StringComparison.OrdinalIgnoreCase);
+                    if (isSelf)
+                    {
+                        foreach (var n in nets) selfNetworks.Add(n);
+                        selfGateway ??= firstGw;
+                    }
+
+                    containers.Add(new ContainerNetInfo(id, name, nets, firstIp, ports));
+                }
+
+                result[host.Id] = new HostSnapshot(host, selfNetworks, selfGateway, containers);
+            }
+            catch (Exception ex)
+            {
+                _log.LogDebug(ex, "Could not inspect containers on host {Host} during proxy rebuild.", host.Name);
+            }
+        }
+        return result;
+    }
+
+    private static string? ResolveAddress(PortalApp app, Dictionary<long, HostSnapshot> snapshots)
     {
         if (!string.IsNullOrWhiteSpace(app.ExternalUrl)) return app.ExternalUrl.TrimEnd('/');
         var port = app.TargetPort ?? 80;
-        if (!string.IsNullOrWhiteSpace(app.ContainerName))
-            return $"http://{app.ContainerName}:{port}";
-        return null;
+        if (string.IsNullOrWhiteSpace(app.ContainerName) && string.IsNullOrWhiteSpace(app.ContainerId))
+            return null;
+
+        HostSnapshot? snap = null;
+        if (app.HostId.HasValue) snapshots.TryGetValue(app.HostId.Value, out snap);
+        snap ??= snapshots.Values.FirstOrDefault(s => s.Host.Kind == DockerHostKind.UnixSocket) ?? snapshots.Values.FirstOrDefault();
+
+        if (snap is not null)
+        {
+            var c = snap.Containers.FirstOrDefault(x =>
+                (!string.IsNullOrWhiteSpace(app.ContainerId) && string.Equals(x.Id, app.ContainerId, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(app.ContainerName) && string.Equals(x.Name, app.ContainerName.TrimStart('/'), StringComparison.OrdinalIgnoreCase)));
+
+            if (c is not null)
+            {
+                // 1. If DockManager shares a Docker network with the container, container DNS works directly.
+                if (snap.SelfNetworks.Count > 0 && c.Networks.Any(n => snap.SelfNetworks.Contains(n)))
+                    return $"http://{c.Name}:{port}";
+
+                // 2. If the container publishes a host port, route via the remote host IP or local Docker gateway.
+                var mapped = c.Ports.FirstOrDefault(p => p.PrivatePort == port);
+                if (mapped.PublicPort == 0 && !app.TargetPort.HasValue && c.Ports.Count > 0)
+                    mapped = c.Ports[0];
+
+                if (mapped.PublicPort > 0)
+                {
+                    if (snap.Host.Kind != DockerHostKind.UnixSocket
+                        && Uri.TryCreate(snap.Host.Endpoint, UriKind.Absolute, out var ep)
+                        && !string.IsNullOrWhiteSpace(ep.Host))
+                    {
+                        return $"http://{ep.Host}:{mapped.PublicPort}";
+                    }
+                    var isLoopbackOnly = string.Equals(mapped.HostIp, "127.0.0.1", StringComparison.Ordinal)
+                                         || string.Equals(mapped.HostIp, "::1", StringComparison.Ordinal);
+                    if (!isLoopbackOnly)
+                    {
+                        var gateway = !string.IsNullOrWhiteSpace(snap.SelfGateway) ? snap.SelfGateway : "127.0.0.1";
+                        return $"http://{gateway}:{mapped.PublicPort}";
+                    }
+                    if (string.IsNullOrWhiteSpace(snap.SelfGateway))
+                        return $"http://127.0.0.1:{mapped.PublicPort}";
+                }
+
+                // 3. Direct container IP fallback for internal-only containers.
+                if (!string.IsNullOrWhiteSpace(c.FirstIp))
+                    return $"http://{c.FirstIp}:{port}";
+            }
+        }
+
+        return !string.IsNullOrWhiteSpace(app.ContainerName)
+            ? $"http://{app.ContainerName.TrimStart('/')}:{port}"
+            : null;
     }
 }
 
@@ -422,6 +599,16 @@ public sealed class PortalDiscoveryService : BackgroundService
             try { await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
         }
+    }
+
+    /// <summary>Triggers an immediate background reconciliation without blocking the caller.</summary>
+    public void TriggerReconcile()
+    {
+        _ = Task.Run(async () =>
+        {
+            try { await ReconcileAsync(CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) { _log.LogDebug(ex, "Triggered portal reconciliation failed."); }
+        });
     }
 
     /// <summary>Reconciles portal apps from all enabled Docker hosts and rebuilds the YARP config.</summary>

@@ -181,7 +181,7 @@ export const api = {
   bulkAddPortalApps: (apps: PortalAppInput[]) => post<{ added: number }>('/api/portal/apps/bulk', { apps }),
 
   // ── Stacks ──────────────────────────────────────────────────────────────
-  stacks: () => get<StackSummary[]>('/api/stacks'),
+  stacks: (hostId?: number) => get<StackSummary[]>(`/api/stacks${hostId ? `?hostId=${hostId}` : ''}`),
   stack: (name: string) => get<{ name: string; yaml: string; env?: string; meta: unknown }>(`/api/stacks/${encodeURIComponent(name)}`),
   stackStats: (name: string, hostId?: number) =>
     get<StackStats>(`/api/stacks/${encodeURIComponent(name)}/stats${hostId ? `?hostId=${hostId}` : ''}`),

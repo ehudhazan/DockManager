@@ -1904,26 +1904,31 @@ function PortalCard({
       )}
     >
       <div className={classNames(
-        'flex flex-wrap items-center gap-3 lg:grid lg:items-center lg:gap-3',
+        'flex flex-wrap items-center gap-3 xl:grid xl:items-center xl:gap-3',
         canEdit
-          ? 'lg:grid-cols-[minmax(10rem,1fr)_9.5rem_17.5rem_23.5rem]'
-          : 'lg:grid-cols-[minmax(10rem,1fr)_9.5rem_17.5rem_11rem]'
+          ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_24.5rem]'
+          : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_8.5rem]'
       )}>
-        <div className="flex min-w-[10rem] flex-1 items-center gap-3 lg:min-w-0">
+        <div className="flex min-w-[10rem] flex-1 items-center gap-3 xl:min-w-0">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
             {app.icon ? <img src={app.icon} alt="" className="h-5 w-5 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
           </div>
-          {openHref ? (
-            <a href={openHref} target="_blank" rel="noopener noreferrer" className="min-w-0 flex-1 text-left">
-              <div className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</div>
-              <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
-            </a>
-          ) : (
-            <div className="min-w-0 flex-1 text-left">
-              <div className="truncate text-sm font-semibold">{app.name}</div>
-              <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
+          <button
+            type="button"
+            onClick={() => setMoreOpen((v) => !v)}
+            aria-expanded={moreOpen}
+            title={moreOpen ? 'Collapse additional info' : 'Expand additional info'}
+            className="min-w-0 flex-1 text-left"
+          >
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</span>
+              <Icon
+                name="chevronDown"
+                className={classNames('h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform', moreOpen && 'rotate-180')}
+              />
             </div>
-          )}
+            <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center justify-start gap-1.5">
@@ -1941,19 +1946,19 @@ function PortalCard({
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
         </div>
 
-        <div className="order-last w-full lg:order-none lg:w-[17.5rem] lg:shrink-0 lg:justify-self-center">
+        <div className="order-last w-full xl:order-none xl:w-[16.5rem] xl:shrink-0 xl:justify-self-center">
           {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} refreshSeconds={refreshSeconds} />}
         </div>
 
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 lg:ml-0 lg:w-full">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 xl:ml-0 xl:w-full xl:flex-nowrap xl:justify-start">
           {openHref ? (
-            <a href={openHref} target="_blank" rel="noopener noreferrer" className="btn-primary px-3 py-1.5 text-xs">
+            <a href={openHref} target="_blank" rel="noopener noreferrer" className="btn-primary shrink-0 px-3 py-1.5 text-xs">
               <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
             </a>
           ) : (
             <button
               type="button"
-              className="btn-primary px-3 py-1.5 text-xs"
+              className="btn-primary shrink-0 px-3 py-1.5 text-xs"
               disabled
               title={app.self ? 'Current app' : app.disableOpen ? 'Open is disabled for this app' : undefined}
             >
@@ -1961,7 +1966,7 @@ function PortalCard({
             </button>
           )}
           {app.containerName && (
-            <button type="button" className="btn-ghost px-2.5 py-1.5 text-xs" onClick={onTerminal} title="Open a shell" aria-label="Open a shell">
+            <button type="button" className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs" onClick={onTerminal} title="Open a shell" aria-label="Open a shell">
               <Icon name="terminal" className="h-3.5 w-3.5" />
             </button>
           )}
@@ -1969,7 +1974,7 @@ function PortalCard({
             <>
               <button
                 type="button"
-                className="btn-ghost px-2 py-1.5 text-xs"
+                className="btn-ghost shrink-0 px-2 py-1.5 text-xs"
                 onClick={onMoveUp}
                 disabled={!canMoveUp}
                 title="Move earlier"
@@ -1979,7 +1984,7 @@ function PortalCard({
               </button>
               <button
                 type="button"
-                className="btn-ghost px-2 py-1.5 text-xs"
+                className="btn-ghost shrink-0 px-2 py-1.5 text-xs"
                 onClick={onMoveDown}
                 disabled={!canMoveDown}
                 title="Move later"
@@ -1992,7 +1997,7 @@ function PortalCard({
           {canEdit && (
             <button
               type="button"
-              className="btn-ghost px-2.5 py-1.5 text-xs"
+              className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs"
               onClick={onToggleHidden}
               title={app.hidden ? 'Show on the portal' : 'Hide from the portal'}
               aria-label={app.hidden ? 'Show this app on the portal' : 'Hide this app from the portal'}
@@ -2001,28 +2006,18 @@ function PortalCard({
             </button>
           )}
           {canEdit && (
-            <button type="button" className="btn-ghost px-2.5 py-1.5 text-xs" onClick={onEdit} title="Edit this app" aria-label="Edit this app">
+            <button type="button" className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs" onClick={onEdit} title="Edit this app" aria-label="Edit this app">
               <Icon name="pencil" className="h-3.5 w-3.5" />
             </button>
           )}
           {canEdit && !app.self && (
             <ConfirmButton
-              className="px-2.5 py-1.5"
+              className="shrink-0 px-2.5 py-1.5"
               label="Delete"
               confirmLabel="Delete app"
               onConfirm={onDelete}
             />
           )}
-          <button
-            type="button"
-            className="btn-ghost px-2.5 py-1.5 text-xs"
-            onClick={() => setMoreOpen((v) => !v)}
-            aria-expanded={moreOpen}
-            title="Show additional info"
-          >
-            <Icon name="chevronDown" className={classNames('h-3.5 w-3.5 transition-transform', moreOpen && 'rotate-180')} />
-            <span>Info</span>
-          </button>
         </div>
       </div>
 
@@ -3290,6 +3285,7 @@ function StacksView({
   const [envText, setEnvText] = useState('');
   const [originalEnv, setOriginalEnv] = useState('');
   const [editorTab, setEditorTab] = useState<'yaml' | 'diff' | 'env'>('yaml');
+  const [editorOpen, setEditorOpen] = useState(false);
   const [secrets, setSecrets] = useState<StackSecretMeta[]>([]);
   const [secretName, setSecretName] = useState('');
   const [secretValue, setSecretValue] = useState('');
@@ -3328,8 +3324,8 @@ function StacksView({
   }, []);
 
   const load = useCallback(() => {
-    api.stacks().then(setStacks).catch((e) => notify((e as Error).message, 'error'));
-  }, [notify]);
+    api.stacks(activeHost).then(setStacks).catch((e) => notify((e as Error).message, 'error'));
+  }, [activeHost, notify]);
 
   useEffect(load, [load]);
 
@@ -3340,7 +3336,7 @@ function StacksView({
   }, [load, refresh]);
 
   const openNow = useCallback(
-    async (name: string) => {
+    async (name: string, options?: { expandEditor?: boolean }) => {
       try {
         const result = await api.stack(name);
         setSelected(name);
@@ -3349,6 +3345,7 @@ function StacksView({
         setEnvText(result.env ?? '');
         setOriginalEnv(result.env ?? '');
         setEditorTab('yaml');
+        setEditorOpen(Boolean(options?.expandEditor));
         setServerIssues([]);
         api.stackStats(name, activeHost).then(setStats).catch(() => setStats(null));
         loadSecrets(name);
@@ -3431,9 +3428,18 @@ function StacksView({
                   <Icon name="layers" className="h-4 w-4 shrink-0 text-slate-400" />
                   <span className="min-w-0 flex-1 truncate font-medium text-slate-100">{stack.name}</span>
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {stack.hasContainerIssues && (
+                      <span
+                        title={stack.containerIssueSummary ? `Container issue: ${stack.containerIssueSummary}` : 'Container has issues'}
+                        aria-label={stack.containerIssueSummary ? `Container issue: ${stack.containerIssueSummary}` : 'Container has issues'}
+                        className="inline-flex text-amber-400"
+                      >
+                        <Icon name="alertTriangle" className="h-3.5 w-3.5" />
+                      </span>
+                    )}
                     {stack.lastError && (
                       <span title={stack.lastError} aria-label={`Error: ${stack.lastError}`} className="inline-flex text-red-400">
-                        <Icon name="alertTriangle" className="h-3.5 w-3.5" />
+                        <Icon name="circleAlert" className="h-3.5 w-3.5" />
                       </span>
                     )}
                     {stack.autoUpdateEnabled && (
@@ -3463,6 +3469,11 @@ function StacksView({
                     <span className="text-amber-400">· {stack.rollbackCount} {stack.rollbackCount === 1 ? 'rollback' : 'rollbacks'}</span>
                   )}
                 </div>
+                {stack.containerIssueSummary && (
+                  <div className="mt-0.5 truncate pl-6 text-[11px] text-amber-400" title={stack.containerIssueSummary}>
+                    {stack.containerIssueSummary}
+                  </div>
+                )}
                 {stack.lastError && (
                   <div className="mt-0.5 truncate pl-6 text-[11px] text-red-400" title={stack.lastError}>
                     {stack.lastError}
@@ -3484,57 +3495,36 @@ function StacksView({
                 </span>
               }
               info="Deploy applies the YAML on the active Docker host. start/stop/restart/down/update map to docker compose subcommands. Use .env & Vault secrets for environment configuration."
-              actions={
-                <>
-                  <button
-                    className="btn-primary px-2 py-1 text-xs"
-                    disabled={busyAction !== null}
-                    onClick={() => void runStackOp('deploy', async () => {
-                      if (dirty) {
-                        await api.saveStack(selected, { yaml, env: envText });
-                        setOriginal(yaml);
-                        setOriginalEnv(envText);
-                      }
-                      return api.deployStack(selected, activeHost);
-                    }, `Deployed & started ${selected}`)}
-                  >
-                    <Icon name="rocket" className="h-3.5 w-3.5" /> {busyAction === 'deploy' ? 'Deploying…' : 'Deploy'}
-                  </button>
-                  {(['start', 'stop', 'restart', 'update'] as const).map((action) => (
-                    <button
-                      key={action}
-                      className="btn-ghost px-2 py-1 text-xs"
-                      disabled={busyAction !== null}
-                      onClick={() => void runStackOp(action, () => api.stackAction(selected, action, activeHost), `Stack ${selected}: ${action} completed`)}
-                    >
-                      {busyAction === action ? `${action}…` : action}
-                    </button>
-                  ))}
-                  <ConfirmButton
-                    label="down"
-                    confirmLabel="Confirm down"
-                    busy={busyAction === 'down'}
-                    onConfirm={() => runStackOp('down', () => api.stackAction(selected, 'down', activeHost), `Stack ${selected} torn down`)}
-                  />
-                </>
-              }
             >
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <Tabs
-                  value={editorTab}
-                  onChange={setEditorTab}
-                  tabs={[
-                    { key: 'yaml', label: 'Compose YAML', icon: 'file' },
-                    { key: 'diff', label: 'Live diff', icon: 'panels' },
-                    {
-                      key: 'env',
-                      label: '.env & Vault secrets',
-                      icon: 'key',
-                      badge: secrets.length > 0 ? <span className="badge border border-transparent bg-ink-800 text-slate-300">{secrets.length}</span> : undefined
-                    }
-                  ]}
-                />
-              </div>
+              <div className="rounded-lg border border-ink-800 bg-ink-900/40">
+                <button
+                  type="button"
+                  onClick={() => setEditorOpen((v) => !v)}
+                  aria-expanded={editorOpen}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-200 hover:bg-ink-800/40"
+                >
+                  <Icon name="chevronDown" className={classNames('h-4 w-4 shrink-0 text-slate-400 transition-transform', editorOpen && 'rotate-180')} />
+                  <span>Compose &amp; .env editor</span>
+                  <span className="ml-auto text-[11px] text-slate-400">{editorOpen ? 'Hide editor' : 'Show editor'}</span>
+                </button>
+                {editorOpen && (
+                  <div className="border-t border-ink-800/80 p-3">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <Tabs
+                        value={editorTab}
+                        onChange={setEditorTab}
+                        tabs={[
+                          { key: 'yaml', label: 'Compose YAML', icon: 'file' },
+                          { key: 'diff', label: 'Live diff', icon: 'panels' },
+                          {
+                            key: 'env',
+                            label: '.env & Vault secrets',
+                            icon: 'key',
+                            badge: secrets.length > 0 ? <span className="badge border border-transparent bg-ink-800 text-slate-300">{secrets.length}</span> : undefined
+                          }
+                        ]}
+                      />
+                    </div>
 
               {editorTab === 'diff' && (
                 <pre className="max-h-96 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs">
@@ -3701,9 +3691,12 @@ function StacksView({
                         </div>
                       )}
                     </div>
+                      </div>
+                    </div>
+                  )}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <button className="btn-primary px-3 py-1.5 text-xs" onClick={async () => {
@@ -3744,6 +3737,36 @@ function StacksView({
                 }}>
                   <Icon name="refreshCw" className="h-3.5 w-3.5" /> Reload
                 </button>
+                <button
+                  className="btn-primary px-3 py-1.5 text-xs"
+                  disabled={busyAction !== null}
+                  onClick={() => void runStackOp('deploy', async () => {
+                    if (dirty) {
+                      await api.saveStack(selected, { yaml, env: envText });
+                      setOriginal(yaml);
+                      setOriginalEnv(envText);
+                    }
+                    return api.deployStack(selected, activeHost);
+                  }, `Deployed & started ${selected}`)}
+                >
+                  <Icon name="rocket" className="h-3.5 w-3.5" /> {busyAction === 'deploy' ? 'Deploying…' : 'Deploy'}
+                </button>
+                {(['start', 'stop', 'restart', 'update'] as const).map((action) => (
+                  <button
+                    key={action}
+                    className="btn-ghost px-2.5 py-1.5 text-xs"
+                    disabled={busyAction !== null}
+                    onClick={() => void runStackOp(action, () => api.stackAction(selected, action, activeHost), `Stack ${selected}: ${action} completed`)}
+                  >
+                    {busyAction === action ? `${action}…` : action}
+                  </button>
+                ))}
+                <ConfirmButton
+                  label="down"
+                  confirmLabel="Confirm down"
+                  busy={busyAction === 'down'}
+                  onConfirm={() => runStackOp('down', () => api.stackAction(selected, 'down', activeHost), `Stack ${selected} torn down`)}
+                />
                 {validation && (
                   <span className="text-[11px] text-slate-400">
                     schema {validation.valid ? 'valid' : 'has errors'} · {validation.serviceCount} service{validation.serviceCount === 1 ? '' : 's'}
@@ -3888,7 +3911,7 @@ function StacksView({
                     await api.saveStack(name, { yaml: converterOutput });
                     setSaveOutputOpen(false);
                     load();
-                    void openNow(name);
+                    void openNow(name, { expandEditor: true });
                     notify(`Saved stack ${name}`, 'success');
                   } catch (error) {
                     notify((error as Error).message, 'error');
@@ -3918,7 +3941,7 @@ function StacksView({
                     await api.saveStack(newName.trim(), { yaml: `name: ${newName.trim()}\nservices:\n  app:\n    image: nginx:latest\n    ports:\n      - "8080:80"\n` });
                     setNewOpen(false);
                     load();
-                    void openNow(newName.trim());
+                    void openNow(newName.trim(), { expandEditor: true });
                   } catch (error) {
                     notify((error as Error).message, 'error');
                   }
@@ -3946,7 +3969,7 @@ function StacksView({
                     await api.importStack(importName.trim(), importUrl.trim());
                     setImportOpen(false);
                     load();
-                    void openNow(importName.trim());
+                    void openNow(importName.trim(), { expandEditor: true });
                     notify('Stack imported', 'success');
                   } catch (error) {
                     notify((error as Error).message, 'error');
@@ -5306,7 +5329,13 @@ function ContainerInspector({
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end bg-black/50" onClick={onClose}>
-      <div className="flex h-full w-full max-w-3xl flex-col border-l border-ink-700 bg-ink-900" onClick={(e) => e.stopPropagation()}>
+      <div
+        className={classNames(
+          'flex h-full w-full flex-col border-l border-ink-700 bg-ink-900 transition-[max-width] duration-150',
+          tab === 'logs' ? 'max-w-6xl' : 'max-w-3xl'
+        )}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="flex flex-wrap items-center gap-2 border-b border-ink-800 px-4 py-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -5560,7 +5589,7 @@ function ContainerInspector({
                   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
                   if (!nearBottom && autoScroll) setAutoScroll(false);
                 }}
-                className="max-h-[60vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs leading-relaxed"
+                className="max-h-[68vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs leading-relaxed"
               >
                 {visibleLogs.map((entry, index) => (
                   <div key={index} className={entry.stream === 'stderr' ? 'text-amber-300' : 'text-slate-300'}>

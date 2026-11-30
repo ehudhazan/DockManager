@@ -1558,6 +1558,15 @@ stacks.MapPost("/validate", async (HttpContext ctx) =>
     });
 });
 
+static StackMeta CreateDefaultStackMeta(string name) => new()
+{
+    Name = name,
+    AutoUpdateEnabled = true,
+    AutoUpdateIntervalMinutes = 10080,
+    AutoUpdateSchedule = [new WeeklyScheduleSlot { Day = (int)DayOfWeek.Friday, Time = "04:00" }],
+    LastUpdateCheckAt = DateTimeOffset.UtcNow
+};
+
 stacks.MapPost("/import", async (HttpContext ctx) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<ImportRequest>(cancellationToken: ctx.RequestAborted);
@@ -1587,7 +1596,11 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
         ms.Write(buf, 0, read);
     }
     var yaml = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    var isNewStack = !compose.ListStackNames().Contains(body.Name, StringComparer.OrdinalIgnoreCase)
+        && await store.GetStackAsync(body.Name, ctx.RequestAborted) is null;
     await compose.SaveAsync(body.Name, yaml, ctx.RequestAborted);
+    if (isNewStack)
+        await store.UpsertStackAsync(CreateDefaultStackMeta(body.Name), ctx.RequestAborted);
     return Results.Json(new { imported = true, name = body.Name });
 });
 
@@ -1642,20 +1655,107 @@ stacks.MapDelete("/secrets/{name}", async (string name, HttpContext ctx, Cancell
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
 });
 
-stacks.MapGet("/", async (CancellationToken ct) =>
+stacks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
 {
     var metas = (await store.GetStacksAsync(ct)).ToDictionary(m => m.Name);
+    var containersByName = new Dictionary<string, (string State, string Status)>(StringComparer.OrdinalIgnoreCase);
+    var containersByProject = new Dictionary<string, List<(string Name, string State, string Status)>>(StringComparer.OrdinalIgnoreCase);
+    try
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(1500));
+        var client = await ClientForAsync(ctx, timeout.Token);
+        using var cdoc = await client.ListContainersAsync(true, timeout.Token);
+        if (cdoc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in cdoc.RootElement.EnumerateArray())
+            {
+                var cState = item.TryGetProperty("State", out var st) ? st.GetString() ?? "" : "";
+                var cStatus = item.TryGetProperty("Status", out var stx) ? stx.GetString() ?? "" : "";
+                string? primaryName = null;
+                if (item.TryGetProperty("Names", out var namesEl) && namesEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var n in namesEl.EnumerateArray())
+                    {
+                        var clean = n.GetString()?.TrimStart('/');
+                        if (string.IsNullOrEmpty(clean)) continue;
+                        primaryName ??= clean;
+                        containersByName[clean] = (cState, cStatus);
+                    }
+                }
+                if (item.TryGetProperty("Labels", out var labelsEl) && labelsEl.ValueKind == JsonValueKind.Object
+                    && labelsEl.TryGetProperty("com.docker.compose.project", out var projEl)
+                    && projEl.GetString() is { Length: > 0 } proj)
+                {
+                    if (!containersByProject.TryGetValue(proj, out var list))
+                    {
+                        list = new List<(string, string, string)>();
+                        containersByProject[proj] = list;
+                    }
+                    list.Add((primaryName ?? proj, cState, cStatus));
+                }
+            }
+        }
+    }
+    catch { /* best effort — never block stack listing if Docker is slow or unavailable */ }
+
     var result = new List<object>();
     foreach (var name in compose.ListStackNames())
     {
         metas.TryGetValue(name, out var meta);
+        ComposeDocument? doc = null;
         int serviceCount = 0;
         try
         {
-            var doc = await compose.LoadAsync(name, ct);
+            doc = await compose.LoadAsync(name, ct);
             serviceCount = doc.Services.Count;
         }
         catch { /* ignore malformed compose when listing */ }
+
+        var issues = new List<string>();
+        var seenContainers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var expectRunning = meta?.State is StackState.Running or StackState.Degraded or StackState.Partial;
+
+        void InspectContainerState(string containerName, string cState, string cStatus)
+        {
+            if (!seenContainers.Add(containerName)) return;
+            if (cStatus.Contains("(unhealthy)", StringComparison.OrdinalIgnoreCase))
+                issues.Add($"{containerName}: unhealthy");
+            else if (cState.Equals("restarting", StringComparison.OrdinalIgnoreCase)
+                || cState.Equals("dead", StringComparison.OrdinalIgnoreCase))
+                issues.Add($"{containerName}: {cState}");
+            else if (cState.Equals("exited", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!cStatus.Contains("Exited (0)", StringComparison.OrdinalIgnoreCase) || expectRunning)
+                    issues.Add($"{containerName}: {(string.IsNullOrWhiteSpace(cStatus) ? "exited" : cStatus)}");
+            }
+            else if (expectRunning && !cState.Equals("running", StringComparison.OrdinalIgnoreCase))
+                issues.Add($"{containerName}: {cState}");
+        }
+
+        if (containersByProject.TryGetValue(name, out var projContainers))
+        {
+            foreach (var (cName, cState, cStatus) in projContainers)
+                InspectContainerState(cName, cState, cStatus);
+        }
+
+        if (doc is not null)
+        {
+            foreach (var svc in doc.Services.Values)
+            {
+                var explicitName = svc.ContainerName ?? $"{name}-{svc.Name}";
+                if (containersByName.TryGetValue(explicitName, out var info))
+                    InspectContainerState(explicitName, info.State, info.Status);
+                else if (containersByName.TryGetValue($"{name}-{svc.Name}-1", out var info1))
+                    InspectContainerState($"{name}-{svc.Name}-1", info1.State, info1.Status);
+                else if (expectRunning && (projContainers is null || !projContainers.Any(p => p.Name.Contains(svc.Name, StringComparison.OrdinalIgnoreCase))))
+                    issues.Add($"{svc.Name}: missing");
+            }
+        }
+
+        var containerIssueSummary = issues.Count > 0
+            ? string.Join("; ", issues.Take(3)) + (issues.Count > 3 ? $" (+{issues.Count - 3} more)" : "")
+            : null;
 
         result.Add(new
         {
@@ -1671,7 +1771,9 @@ stacks.MapGet("/", async (CancellationToken ct) =>
             lastUpdatedAt = meta?.LastUpdatedAt,
             updateCount = meta?.UpdateCount ?? 0,
             rollbackCount = meta?.RollbackCount ?? 0,
-            lastError = meta?.LastError
+            lastError = meta?.LastError,
+            hasContainerIssues = issues.Count > 0,
+            containerIssueSummary
         });
     }
     return Results.Json(result);
@@ -1856,6 +1958,8 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<SaveStackRequest>(cancellationToken: ctx.RequestAborted);
     if (body is null) return Results.BadRequest();
+    var isNewStack = !compose.ListStackNames().Contains(name, StringComparer.OrdinalIgnoreCase)
+        && await store.GetStackAsync(name, ctx.RequestAborted) is null;
     var doc = await compose.SaveAsync(name, body.Yaml, ctx.RequestAborted);
     if (body.Env is not null)
         await compose.SaveEnvAsync(doc.Name, body.Env, ctx.RequestAborted);
@@ -1869,6 +1973,8 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
         if (body.RollbackOnFailure is not null) meta.RollbackOnFailure = body.RollbackOnFailure.Value;
         await store.UpsertStackAsync(meta, ctx.RequestAborted);
     }
+    else if (isNewStack)
+        await store.UpsertStackAsync(CreateDefaultStackMeta(name), ctx.RequestAborted);
     return Results.Json(new { saved = true, services = doc.Services.Keys });
 });
 

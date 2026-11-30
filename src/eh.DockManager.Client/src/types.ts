@@ -129,6 +129,8 @@ export interface StackSummary {
   updateCount: number;
   rollbackCount: number;
   lastError?: string | null;
+  hasContainerIssues?: boolean;
+  containerIssueSummary?: string | null;
 }
 
 export interface DockerContainerSummary {

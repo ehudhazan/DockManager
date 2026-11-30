@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T18:06:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T18:20:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -65,9 +65,9 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   (Containers, Images, Proxy routes, Docker hosts, K8s clusters, Uptime/Settings); the Portal renders each
   app as its own full-width horizontal panel (not a multi-column card grid) inside collapsible category groups
   (persisted in `ehdm.portal.collapsedGroups` with an app-count badge) using fixed `xl` desktop grid tracks
-  (`xl:grid-cols-[minmax(10rem,1fr)_8.5rem_15.5rem_26.5rem]` for admins, `8.5rem` action track for viewers)
+  (`xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_18.5rem]` for admins, `5rem` action track for viewers)
   so the icon/clickable app name (with a chevron arrow that expands/collapses the extra info panel; the separate **Info** button is removed), left-aligned status/access tags, centered inline live sparklines (CPU, RAM, and dual
-  In/Out Network rate via `ContainerLiveMiniCharts`), and single-line `xl:flex-nowrap` right-hand action buttons (including **Proxy logs** for admins, with **Open** left-aligned in the action column so it aligns vertically across all panels on wide screens even when Delete or Terminal is omitted) stay aligned; on narrower viewports (`< xl`), `ContainerLiveMiniCharts`
+  In/Out Network rate via `ContainerLiveMiniCharts`), and compact icon-only `xl:flex-nowrap` right-hand action buttons (including icon-only **Open** and `ConfirmButton` **Delete** with tooltips, with **Open** left-aligned in the action column so it aligns vertically across all panels on wide screens even when Delete or Terminal is omitted) stay aligned; on narrower viewports (`< xl`), `ContainerLiveMiniCharts`
   wraps cleanly to a full-width row on the card.
 * **Activity logs view.** An admin-only **Activity logs** view (`#audit`, under `Overview` in `NAV`) streams `/api/events/stream` and queries `GET /api/system/audit?limit=…` with clickable summary tiles (**All events**, **Users work**, **MCP work**, **Failed actions**), source/user/MCP-key/result filters, `/` search, `.log` export, and desktop table / mobile card layouts; `DashboardView` no longer renders the inline provenance event feed card.
 * **Role clarity.** `RoleBadge` + `roleBlurb` describe Admin/Viewer/Pending; the top-bar user

@@ -2097,8 +2097,8 @@ function PortalCard({
       <div className={classNames(
         'flex flex-wrap items-center gap-3 xl:grid xl:items-center xl:gap-3',
         canEdit
-          ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_15.5rem_26.5rem]'
-          : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_15.5rem_8.5rem]'
+          ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_18.5rem]'
+          : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_5rem]'
       )}>
         <div className="flex min-w-[10rem] flex-1 items-center gap-3 xl:min-w-0">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
@@ -2137,27 +2137,35 @@ function PortalCard({
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
         </div>
 
-        <div className="order-last w-full xl:order-none xl:w-[15.5rem] xl:shrink-0 xl:justify-self-center">
+        <div className="order-last w-full xl:order-none xl:w-[16.5rem] xl:shrink-0 xl:justify-self-center">
           {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} refreshSeconds={refreshSeconds} />}
         </div>
 
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 xl:ml-0 xl:w-full xl:flex-nowrap xl:justify-start">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1 xl:ml-0 xl:w-full xl:flex-nowrap xl:justify-start">
           {openHref ? (
-            <a href={openHref} target="_blank" rel="noopener noreferrer" className="btn-primary shrink-0 px-3 py-1.5 text-xs">
-              <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
+            <a
+              href={openHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-primary min-h-0 shrink-0 p-1.5 text-xs"
+              title={`Open ${app.name}`}
+              aria-label={`Open ${app.name}`}
+            >
+              <Icon name="externalLink" className="h-3.5 w-3.5" />
             </a>
           ) : (
             <button
               type="button"
-              className="btn-primary shrink-0 px-3 py-1.5 text-xs"
+              className="btn-primary min-h-0 shrink-0 p-1.5 text-xs"
               disabled
-              title={app.self ? 'Current app' : app.disableOpen ? 'Open is disabled for this app' : undefined}
+              title={app.self ? 'Current app' : app.disableOpen ? 'Open is disabled for this app' : `Open ${app.name}`}
+              aria-label={`Open ${app.name}`}
             >
-              <Icon name="externalLink" className="h-3.5 w-3.5" /> Open
+              <Icon name="externalLink" className="h-3.5 w-3.5" />
             </button>
           )}
           {app.containerName && (
-            <button type="button" className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs" onClick={onTerminal} title="Open a shell" aria-label="Open a shell">
+            <button type="button" className="btn-ghost min-h-0 shrink-0 p-1.5 text-xs" onClick={onTerminal} title="Open a shell" aria-label="Open a shell">
               <Icon name="terminal" className="h-3.5 w-3.5" />
             </button>
           )}
@@ -2165,7 +2173,7 @@ function PortalCard({
             <>
               <button
                 type="button"
-                className="btn-ghost shrink-0 px-2 py-1.5 text-xs"
+                className="btn-ghost min-h-0 shrink-0 p-1.5 text-xs"
                 onClick={onMoveUp}
                 disabled={!canMoveUp}
                 title="Move earlier"
@@ -2175,7 +2183,7 @@ function PortalCard({
               </button>
               <button
                 type="button"
-                className="btn-ghost shrink-0 px-2 py-1.5 text-xs"
+                className="btn-ghost min-h-0 shrink-0 p-1.5 text-xs"
                 onClick={onMoveDown}
                 disabled={!canMoveDown}
                 title="Move later"
@@ -2188,7 +2196,7 @@ function PortalCard({
           {canEdit && (
             <button
               type="button"
-              className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs"
+              className="btn-ghost min-h-0 shrink-0 p-1.5 text-xs"
               onClick={onToggleHidden}
               title={app.hidden ? 'Show on the portal' : 'Hide from the portal'}
               aria-label={app.hidden ? 'Show this app on the portal' : 'Hide this app from the portal'}
@@ -2197,20 +2205,22 @@ function PortalCard({
             </button>
           )}
           {canEdit && onProxyLogs && (
-            <button type="button" className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs" onClick={onProxyLogs} title="Proxy request logs" aria-label="Proxy request logs">
+            <button type="button" className="btn-ghost min-h-0 shrink-0 p-1.5 text-xs" onClick={onProxyLogs} title="Proxy request logs" aria-label="Proxy request logs">
               <Icon name="activity" className="h-3.5 w-3.5" />
             </button>
           )}
           {canEdit && (
-            <button type="button" className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs" onClick={onEdit} title="Edit this app" aria-label="Edit this app">
+            <button type="button" className="btn-ghost min-h-0 shrink-0 p-1.5 text-xs" onClick={onEdit} title="Edit this app" aria-label="Edit this app">
               <Icon name="pencil" className="h-3.5 w-3.5" />
             </button>
           )}
           {canEdit && !app.self && (
             <ConfirmButton
-              className="shrink-0 px-2.5 py-1.5"
+              className="min-h-0 shrink-0 p-1.5"
               label="Delete"
-              confirmLabel="Delete app"
+              confirmLabel="Confirm delete app"
+              title="Delete app"
+              iconOnly
               onConfirm={onDelete}
             />
           )}

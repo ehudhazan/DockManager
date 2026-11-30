@@ -685,7 +685,9 @@ export function ConfirmButton({
   onConfirm,
   className,
   icon = 'trash',
-  busy = false
+  busy = false,
+  iconOnly = false,
+  title
 }: {
   label: string;
   confirmLabel?: string;
@@ -693,6 +695,8 @@ export function ConfirmButton({
   className?: string;
   icon?: IconName;
   busy?: boolean;
+  iconOnly?: boolean;
+  title?: string;
 }) {
   const [armed, setArmed] = useState(false);
   const timer = useRef<number | null>(null);
@@ -711,20 +715,28 @@ export function ConfirmButton({
         type="button"
         className={classNames('btn-danger px-2 py-1 text-xs', className)}
         disabled={busy}
+        title={confirmLabel}
+        aria-label={confirmLabel}
         onClick={() => {
           setArmed(false);
           void onConfirm();
         }}
       >
         <Icon name="alertTriangle" className="h-3.5 w-3.5" />
-        {confirmLabel}
+        {!iconOnly && confirmLabel}
       </button>
     );
   }
   return (
-    <button type="button" className={classNames('btn-ghost px-2 py-1 text-xs', className)} onClick={() => setArmed(true)}>
+    <button
+      type="button"
+      className={classNames('btn-ghost px-2 py-1 text-xs', className)}
+      title={title ?? (iconOnly ? label : undefined)}
+      aria-label={title ?? label}
+      onClick={() => setArmed(true)}
+    >
       <Icon name={icon} className="h-3.5 w-3.5" />
-      {label}
+      {!iconOnly && label}
     </button>
   );
 }

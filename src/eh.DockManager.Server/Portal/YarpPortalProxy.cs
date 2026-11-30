@@ -2,8 +2,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
@@ -490,6 +492,199 @@ public sealed class PortalProxyLogService
         if (_logs.TryGetValue(subdomain, out var queue))
             while (queue.TryDequeue(out _)) { }
     }
+}
+
+/// <summary>
+/// Fetches and caches the default favicon/icon from a portal app's configured proxy upstream
+/// (respecting TargetScheme, TargetPort, ExternalUrl, ExpectedHost, and IgnoreSslErrors).
+/// </summary>
+public sealed partial class PortalAppIconService
+{
+    private const int MaxIconBytes = 256 * 1024;
+    private static readonly TimeSpan HitTtl = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan MissTtl = TimeSpan.FromMinutes(2);
+
+    private sealed record CacheEntry(DateTimeOffset ExpiresAt, byte[]? Bytes, string? ContentType);
+
+    private readonly DynamicProxyConfigProvider _proxyConfig;
+    private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
+
+    public PortalAppIconService(DynamicProxyConfigProvider proxyConfig)
+    {
+        _proxyConfig = proxyConfig;
+    }
+
+    public void Invalidate(string subdomain) => _cache.TryRemove(subdomain, out _);
+
+    public async Task<(byte[] Bytes, string ContentType)?> GetDefaultIconAsync(PortalApp app, CancellationToken ct)
+    {
+        if (PortalSelf.IsSelf(app))
+        {
+            var selfPath = Path.Combine(AppContext.BaseDirectory, "wwwroot", "icon.svg");
+            if (File.Exists(selfPath))
+                return (await File.ReadAllBytesAsync(selfPath, ct).ConfigureAwait(false), "image/svg+xml");
+            return null;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (_cache.TryGetValue(app.Subdomain, out var cached) && cached.ExpiresAt > now)
+            return cached.Bytes is not null && cached.ContentType is not null ? (cached.Bytes, cached.ContentType) : null;
+
+        var baseAddress = ResolveUpstreamBase(app);
+        if (baseAddress is null)
+        {
+            _cache[app.Subdomain] = new CacheEntry(now + MissTtl, null, null);
+            return null;
+        }
+
+        try
+        {
+            using var handler = new SocketsHttpHandler
+            {
+                AllowAutoRedirect = true,
+                MaxAutomaticRedirections = 3,
+                ConnectTimeout = TimeSpan.FromSeconds(2)
+            };
+            if (app.IgnoreSslErrors)
+            {
+                handler.SslOptions = new System.Net.Security.SslClientAuthenticationOptions
+                {
+                    RemoteCertificateValidationCallback = (_, _, _, _) => true
+                };
+            }
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3) };
+            var expectedHost = string.IsNullOrWhiteSpace(app.ExpectedHost) ? null : app.ExpectedHost.Trim();
+
+            var faviconUri = new Uri(baseAddress, "favicon.ico");
+            var fetched = await TryFetchImageAsync(http, faviconUri, expectedHost, ct).ConfigureAwait(false);
+            if (fetched is null)
+            {
+                var html = await TryFetchHtmlAsync(http, baseAddress, expectedHost, ct).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(html))
+                {
+                    var iconHref = ExtractIconHref(html);
+                    if (!string.IsNullOrWhiteSpace(iconHref)
+                        && Uri.TryCreate(baseAddress, iconHref, out var resolvedIconUri)
+                        && (resolvedIconUri.Scheme == Uri.UriSchemeHttp || resolvedIconUri.Scheme == Uri.UriSchemeHttps))
+                    {
+                        fetched = await TryFetchImageAsync(http, resolvedIconUri, expectedHost, ct).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            if (fetched is not null)
+            {
+                _cache[app.Subdomain] = new CacheEntry(now + HitTtl, fetched.Value.Bytes, fetched.Value.ContentType);
+                return fetched;
+            }
+        }
+        catch
+        {
+            /* best effort */
+        }
+
+        _cache[app.Subdomain] = new CacheEntry(now + MissTtl, null, null);
+        return null;
+    }
+
+    private Uri? ResolveUpstreamBase(PortalApp app)
+    {
+        var clusterId = "portal-" + app.Subdomain;
+        var cluster = _proxyConfig.GetConfig().Clusters.FirstOrDefault(c =>
+            string.Equals(c.ClusterId, clusterId, StringComparison.OrdinalIgnoreCase));
+        var addr = cluster?.Destinations?.Values.FirstOrDefault()?.Address;
+        if (string.IsNullOrWhiteSpace(addr) && !string.IsNullOrWhiteSpace(app.ExternalUrl))
+            addr = app.ExternalUrl;
+        if (string.IsNullOrWhiteSpace(addr)) return null;
+        if (!addr.EndsWith('/')) addr += "/";
+        return Uri.TryCreate(addr, UriKind.Absolute, out var uri) ? uri : null;
+    }
+
+    private static async Task<(byte[] Bytes, string ContentType)?> TryFetchImageAsync(
+        HttpClient http, Uri uri, string? expectedHost, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (expectedHost is not null) req.Headers.Host = expectedHost;
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("image/*"));
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) return null;
+        if (res.Content.Headers.ContentLength > MaxIconBytes) return null;
+
+        var contentType = res.Content.Headers.ContentType?.MediaType ?? "";
+        if (contentType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase)) return null;
+
+        await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        var buf = new byte[4096];
+        int total = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
+            if (read <= 0) break;
+            total += read;
+            if (total > MaxIconBytes) return null;
+            ms.Write(buf, 0, read);
+        }
+        if (ms.Length == 0) return null;
+        var bytes = ms.ToArray();
+        if (!contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) && !LooksLikeImage(bytes))
+            return null;
+        return (bytes, string.IsNullOrWhiteSpace(contentType) || contentType == "application/octet-stream" ? "image/x-icon" : contentType);
+    }
+
+    private static async Task<string?> TryFetchHtmlAsync(
+        HttpClient http, Uri uri, string? expectedHost, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (expectedHost is not null) req.Headers.Host = expectedHost;
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) return null;
+        var ctHeader = res.Content.Headers.ContentType?.MediaType ?? "";
+        if (!ctHeader.Contains("html", StringComparison.OrdinalIgnoreCase)) return null;
+
+        await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var buf = new byte[64 * 1024];
+        int offset = 0;
+        while (offset < buf.Length)
+        {
+            var read = await stream.ReadAsync(buf.AsMemory(offset, buf.Length - offset), ct).ConfigureAwait(false);
+            if (read <= 0) break;
+            offset += read;
+        }
+        return System.Text.Encoding.UTF8.GetString(buf, 0, offset);
+    }
+
+    private static bool LooksLikeImage(byte[] bytes)
+    {
+        if (bytes.Length >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return true; // PNG
+        if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0x01 && bytes[3] == 0x00) return true; // ICO
+        if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return true; // JPEG
+        if (bytes.Length >= 4 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38) return true; // GIF
+        var head = System.Text.Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 128)).TrimStart();
+        return head.StartsWith("<svg", StringComparison.OrdinalIgnoreCase) || head.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? ExtractIconHref(string html)
+    {
+        foreach (Match link in LinkTagRegex().Matches(html))
+        {
+            var tag = link.Value;
+            var rel = RelAttrRegex().Match(tag).Groups[1].Value;
+            if (!rel.Contains("icon", StringComparison.OrdinalIgnoreCase)) continue;
+            var href = HrefAttrRegex().Match(tag).Groups[1].Value;
+            if (!string.IsNullOrWhiteSpace(href)) return WebUtility.HtmlDecode(href.Trim());
+        }
+        return null;
+    }
+
+    [GeneratedRegex(@"<link\b[^>]*>", RegexOptions.IgnoreCase)]
+    private static partial Regex LinkTagRegex();
+
+    [GeneratedRegex(@"\brel\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase)]
+    private static partial Regex RelAttrRegex();
+
+    [GeneratedRegex(@"\bhref\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase)]
+    private static partial Regex HrefAttrRegex();
 }
 
 public sealed class ServerlessWakeMiddleware

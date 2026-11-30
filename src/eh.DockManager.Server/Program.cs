@@ -159,6 +159,7 @@ builder.Services.AddSingleton<IEventNotifier>(sp => sp.GetRequiredService<Webhoo
 builder.Services.AddSingleton<DynamicProxyConfigProvider>();
 builder.Services.AddSingleton<PortalProxyConfigurator>();
 builder.Services.AddSingleton<PortalProxyLogService>();
+builder.Services.AddSingleton<PortalAppIconService>();
 builder.Services.AddSingleton<PortalCandidateService>();
 builder.Services.AddSingleton<WakeOnLanService>();
 // Registered as the concrete singleton *and* as the hosted service, so both the background
@@ -2547,6 +2548,7 @@ portal.MapPut("/apps", async (HttpContext ctx) =>
         return Results.BadRequest(new { error = "Expected host must be a hostname (optionally with :port), without scheme or path." });
     app.Manual = true;
     await store.UpsertPortalAppAsync(app, ctx.RequestAborted);
+    services.GetRequiredService<PortalAppIconService>().Invalidate(app.Subdomain);
     await portalConfigurator.RebuildAsync(ctx.RequestAborted);
     return Results.Json(new { app.Id, app.Subdomain });
 }).RequireAuthorization("eh-admin");
@@ -2563,6 +2565,25 @@ portal.MapDelete("/apps/{subdomain}", async (string subdomain, HttpContext ctx, 
 }).RequireAuthorization("eh-admin");
 // Persists a manual order. The list is the subdomains in display order; each gets SortOrder = index.
 // Reordering never flips an auto-discovered app to Manual.
+portal.MapGet("/apps/{subdomain}/icon", async (string subdomain, HttpContext ctx, PortalAppIconService iconService, CancellationToken ct) =>
+{
+    var app = await store.GetPortalAppBySubdomainAsync(subdomain, ct);
+    if (app is null) return Results.NotFound();
+    var isAdmin = ctx.User.IsInRole(nameof(UserRole.Admin));
+    var isAuth = ctx.User.Identity?.IsAuthenticated == true;
+    var permitted = app.Auth switch
+    {
+        PortalAuthMode.Admin => isAdmin,
+        PortalAuthMode.Sso => isAuth,
+        _ => true
+    };
+    if (!permitted) return Results.Unauthorized();
+    var icon = await iconService.GetDefaultIconAsync(app, ct);
+    if (icon is null) return Results.NotFound();
+    ctx.Response.Headers.CacheControl = "private, max-age=300";
+    return Results.File(icon.Value.Bytes, icon.Value.ContentType);
+});
+
 portal.MapGet("/apps/{subdomain}/logs", (string subdomain, HttpContext ctx, PortalProxyLogService proxyLogs) =>
 {
     var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 250) : 100;

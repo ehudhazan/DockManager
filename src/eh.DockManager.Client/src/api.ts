@@ -173,6 +173,7 @@ export const api = {
   portalApps: () => get<PortalApp[]>('/api/portal/apps'),
   savePortalApp: (app: Partial<PortalApp>) => put<{ id: number; subdomain: string }>('/api/portal/apps', app),
   deletePortalApp: (subdomain: string) => del<{ deleted: boolean }>(`/api/portal/apps/${subdomain}`),
+  portalAppIconUrl: (subdomain: string) => `/api/portal/apps/${encodeURIComponent(subdomain)}/icon`,
   portalAppLogs: (subdomain: string, limit = 100) =>
     get<PortalProxyLogEntry[]>(`/api/portal/apps/${encodeURIComponent(subdomain)}/logs?limit=${limit}`),
   clearPortalAppLogs: (subdomain: string) =>

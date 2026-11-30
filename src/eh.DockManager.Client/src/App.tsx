@@ -2072,6 +2072,13 @@ function PortalCard({
 }) {
   const [dragOver, setDragOver] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [iconFailed, setIconFailed] = useState(false);
+
+  useEffect(() => {
+    setIconFailed(false);
+  }, [app.icon, app.subdomain]);
+
+  const iconSrc = app.icon || api.portalAppIconUrl(app.subdomain);
 
   const accessLabel = app.auth === 'Public' ? 'anyone' : app.auth === 'Sso' ? 'signed-in users' : 'admins only';
   const stateBadge = app.containerState
@@ -2102,7 +2109,9 @@ function PortalCard({
       )}>
         <div className="flex min-w-[10rem] flex-1 items-center gap-3 xl:min-w-0">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
-            {app.icon ? <img src={app.icon} alt="" className="h-5 w-5 object-contain" /> : app.name.slice(0, 1).toUpperCase()}
+            {!iconFailed
+              ? <img src={iconSrc} alt="" className="h-5 w-5 object-contain" onError={() => setIconFailed(true)} />
+              : app.name.slice(0, 1).toUpperCase()}
           </div>
           <button
             type="button"
@@ -2326,7 +2335,7 @@ function PortalAppEditor({
           <Field label="Category">
             <input className="input" value={draft.category} onChange={(e) => setDraft({ ...draft, category: e.target.value })} placeholder="Apps" />
           </Field>
-          <Field label="Icon URL" hint="A favicon or PNG; leave blank for the initial letter.">
+          <Field label="Icon URL" hint="A favicon or PNG; leave blank to default to the app's proxy target favicon (or initial letter if none).">
             <input className="input" value={draft.icon ?? ''} onChange={(e) => setDraft({ ...draft, icon: e.target.value })} />
           </Field>
         </div>

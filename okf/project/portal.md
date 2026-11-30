@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T17:51:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T18:44:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -110,6 +110,7 @@ Order is data-driven by `PortalApp.SortOrder`; `GetPortalAppsAsync` returns
 * The client groups tiles by `category` and lists categories **alphabetically** as collapsible groups (persisted in `ehdm.portal.collapsedGroups`); the order
   inside a category is the stored `SortOrder`.
 * `PortalProxyLogService` ([`YarpPortalProxy.cs`](../../src/eh.DockManager.Server/Portal/YarpPortalProxy.cs)) records up to 250 recent reverse-proxy requests per app in memory inside `ServerlessWakeMiddleware`, exposed to admins via `GET`/`DELETE /api/portal/apps/{subdomain}/logs` and a **Proxy logs** modal on each Portal card.
+* `PortalAppIconService` ([`YarpPortalProxy.cs`](../../src/eh.DockManager.Server/Portal/YarpPortalProxy.cs)) serves `GET /api/portal/apps/{subdomain}/icon` (enforcing per-app `PortalAuthMode` and caching hits for 10 minutes), fetching `/favicon.ico` or `<link rel="icon">` from the app's resolved YARP proxy upstream (`TargetScheme`, `TargetPort`, `ExternalUrl`, `ExpectedHost`, `IgnoreSslErrors`), so `PortalCard` defaults to the app's proxy target icon when `Icon` is blank and falls back to the initial letter on 404/error.
 * Because every app is created with `SortOrder = 0`, the pre-existing behaviour was alphabetical
   by name until an admin reorders. To move an app to another group, edit its `Category`.
 

@@ -1,4 +1,6 @@
 // File: src/eh.DockManager.Server/Portal/YarpPortalProxy.cs
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -6,6 +8,7 @@ using System.Threading;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
 using eh.DockManager.Server.Models;
+using eh.DockManager.Server.Security;
 using Microsoft.Extensions.Primitives;
 using Yarp.ReverseProxy.Configuration;
 
@@ -435,6 +438,60 @@ public sealed class WakeOnLanService
 /// Starts scale-to-zero containers (or wakes a sleeping Docker host) before a request is proxied.
 /// Polls TCP readiness for up to 8 seconds so the first request succeeds transparently.
 /// </summary>
+public sealed record PortalProxyLogEntry(
+    DateTimeOffset Timestamp,
+    string Subdomain,
+    string Method,
+    string Path,
+    int StatusCode,
+    long DurationMs,
+    string? ClientIp,
+    string? User,
+    string Protocol);
+
+/// <summary>Bounded per-app in-memory ring buffer of recent reverse-proxy requests.</summary>
+public sealed class PortalProxyLogService
+{
+    private const int MaxEntriesPerApp = 250;
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<PortalProxyLogEntry>> _logs =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public void Record(string subdomain, HttpContext context, TimeSpan elapsed)
+    {
+        if (string.IsNullOrWhiteSpace(subdomain)) return;
+        var rawPath = (context.Request.Path.Value ?? "/") +
+            (context.Request.QueryString.HasValue ? context.Request.QueryString.Value : "");
+        if (rawPath.Length > 512) rawPath = rawPath[..512] + "…";
+        var user = context.User.FindFirst(EhClaims.Username)?.Value ?? context.User.Identity?.Name;
+        var entry = new PortalProxyLogEntry(
+            DateTimeOffset.UtcNow,
+            subdomain,
+            context.Request.Method,
+            rawPath,
+            context.Response.StatusCode,
+            (long)Math.Round(elapsed.TotalMilliseconds),
+            context.Connection.RemoteIpAddress?.ToString(),
+            string.IsNullOrWhiteSpace(user) ? null : user,
+            context.Request.Protocol);
+        var queue = _logs.GetOrAdd(subdomain, _ => new ConcurrentQueue<PortalProxyLogEntry>());
+        queue.Enqueue(entry);
+        while (queue.Count > MaxEntriesPerApp && queue.TryDequeue(out _)) { }
+    }
+
+    public IReadOnlyList<PortalProxyLogEntry> GetLogs(string subdomain, int limit = 100)
+    {
+        if (!_logs.TryGetValue(subdomain, out var queue)) return [];
+        var clamped = Math.Clamp(limit, 1, MaxEntriesPerApp);
+        return queue.ToArray().Reverse().Take(clamped).ToList();
+    }
+
+    public void Clear(string subdomain)
+    {
+        if (_logs.TryGetValue(subdomain, out var queue))
+            while (queue.TryDequeue(out _)) { }
+    }
+}
+
 public sealed class ServerlessWakeMiddleware
 {
     private static readonly TimeSpan WakeTimeout = TimeSpan.FromSeconds(8);
@@ -444,16 +501,19 @@ public sealed class ServerlessWakeMiddleware
     private readonly DockerClientFactory _docker;
     private readonly WakeOnLanService _wol;
     private readonly PortalProxyConfigurator _configurator;
+    private readonly PortalProxyLogService _proxyLogs;
     private readonly ILogger<ServerlessWakeMiddleware> _log;
 
     public ServerlessWakeMiddleware(RequestDelegate next, SqliteWalStore store, DockerClientFactory docker,
-        WakeOnLanService wol, PortalProxyConfigurator configurator, ILogger<ServerlessWakeMiddleware> log)
+        WakeOnLanService wol, PortalProxyConfigurator configurator, PortalProxyLogService proxyLogs,
+        ILogger<ServerlessWakeMiddleware> log)
     {
         _next = next;
         _store = store;
         _docker = docker;
         _wol = wol;
         _configurator = configurator;
+        _proxyLogs = proxyLogs;
         _log = log;
     }
 
@@ -469,35 +529,43 @@ public sealed class ServerlessWakeMiddleware
             return;
         }
         var app = await _store.GetPortalAppBySubdomainAsync(subdomain, context.RequestAborted).ConfigureAwait(false);
-        if (app is null || app.Autoscale == AutoscaleMode.None || string.IsNullOrEmpty(app.ContainerName))
+        if (app is null)
         {
             await _next(context).ConfigureAwait(false);
             return;
         }
 
-        // Enforce portal auth before starting a stopped container or sending Wake-on-LAN packets.
-        var permitted = app.Auth switch
+        var startTs = Stopwatch.GetTimestamp();
+        if (app.Autoscale != AutoscaleMode.None && !string.IsNullOrEmpty(app.ContainerName))
         {
-            PortalAuthMode.Admin => context.User.IsInRole(nameof(UserRole.Admin)),
-            PortalAuthMode.Sso => context.User.Identity?.IsAuthenticated == true,
-            _ => true
-        };
-        if (!permitted)
-        {
-            await _next(context).ConfigureAwait(false);
-            return;
+            // Enforce portal auth before starting a stopped container or sending Wake-on-LAN packets.
+            var permitted = app.Auth switch
+            {
+                PortalAuthMode.Admin => context.User.IsInRole(nameof(UserRole.Admin)),
+                PortalAuthMode.Sso => context.User.Identity?.IsAuthenticated == true,
+                _ => true
+            };
+            if (permitted)
+            {
+                try
+                {
+                    await EnsureAwakeAsync(app, context.RequestAborted).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "Scale-to-zero wake failed for {Subdomain}; forwarding anyway.", subdomain);
+                }
+            }
         }
 
         try
         {
-            await EnsureAwakeAsync(app, context.RequestAborted).ConfigureAwait(false);
+            await _next(context).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        finally
         {
-            _log.LogWarning(ex, "Scale-to-zero wake failed for {Subdomain}; forwarding anyway.", subdomain);
+            _proxyLogs.Record(app.Subdomain, context, Stopwatch.GetElapsedTime(startTs));
         }
-
-        await _next(context).ConfigureAwait(false);
     }
 
     private async Task EnsureAwakeAsync(PortalApp app, CancellationToken ct)

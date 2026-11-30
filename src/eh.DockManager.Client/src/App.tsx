@@ -68,6 +68,7 @@ import type {
   PortalApp,
   PortalAppInput,
   PortalCandidate,
+  PortalProxyLogEntry,
   RegistryInfo,
   SelfUpdateStatus,
   SessionUser,
@@ -100,6 +101,8 @@ const NAV: NavItem[] = [
     blurb: 'The published app launcher and the reverse-proxy front door on port 443.' },
   { key: 'dashboard', label: 'Dashboard', icon: 'gauge', group: 'Overview', adminOnly: false,
     blurb: 'A live health and activity summary. Every tile links to the area it describes.' },
+  { key: 'audit', label: 'Activity logs', icon: 'activity', group: 'Overview', adminOnly: true,
+    blurb: 'Searchable live audit log of user work, MCP tool calls, auto-updater and CLI actions.' },
   { key: 'stacks', label: 'Stacks', icon: 'layers', group: 'Manage', adminOnly: true,
     blurb: 'Compose stacks stored on disk: edit YAML, deploy, convert and auto-update.' },
   { key: 'containers', label: 'Containers', icon: 'box', group: 'Manage', adminOnly: true,
@@ -423,6 +426,7 @@ export default function App() {
               openTerminal={openTerminal}
             />
           )}
+          {view === 'audit' && isAdmin && <AuditLogsView notify={notify} />}
           {view === 'stacks' && (
             <StacksView
               activeHost={activeHost}
@@ -1437,6 +1441,8 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   const [showHidden, setShowHidden] = useState(false);
   const [editing, setEditing] = useState<PortalApp | null>(null);
   const [addingAvailable, setAddingAvailable] = useState(false);
+  const [logsApp, setLogsApp] = useState<PortalApp | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = usePersistentState<string[]>('ehdm.portal.collapsedGroups', []);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.portal', 30);
 
@@ -1644,43 +1650,69 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
         )}
       </div>
 
-      {categories.map(([category, apps]) => (
-        <section key={category} className="space-y-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">{category}</h2>
-          <div className="flex flex-col gap-2.5">
-            {apps.map((app, index) => (
-              <PortalCard
-                key={app.id}
-                app={app}
-                live={liveMetrics}
-                refreshSeconds={refresh}
-                canEdit={isAdmin}
-                dragging={dragSubdomain === app.subdomain}
-                onDragStart={() => setDragSubdomain(app.subdomain)}
-                onDragEnd={() => setDragSubdomain(null)}
-                onDropOn={() => {
-                  if (dragSubdomain) void dropAppBefore(dragSubdomain, app);
-                  setDragSubdomain(null);
-                }}
-                onCopyUrl={() => {
-                  if (app.url) {
-                    void navigator.clipboard?.writeText(app.url);
-                    notify(`Copied ${app.url}`, 'success');
-                  }
-                }}
-                onEdit={() => setEditing(app)}
-                onTerminal={() => app.containerName && openTerminal(app.name, api.execUrl(app.containerName, '/bin/sh'))}
-                onToggleHidden={() => toggleHidden(app)}
-                onDelete={() => deleteApp(app)}
-                canMoveUp={index > 0}
-                canMoveDown={index < apps.length - 1}
-                onMoveUp={() => moveApp(app, -1)}
-                onMoveDown={() => moveApp(app, 1)}
+      {categories.map(([category, apps]) => {
+        const isCollapsed = collapsedGroups.includes(category);
+        return (
+          <section key={category} className="space-y-2">
+            <button
+              type="button"
+              aria-expanded={!isCollapsed}
+              onClick={() =>
+                setCollapsedGroups(
+                  collapsedGroups.includes(category)
+                    ? collapsedGroups.filter((item) => item !== category)
+                    : [...collapsedGroups, category]
+                )
+              }
+              className="group flex items-center gap-1.5 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-200"
+            >
+              <Icon
+                name="chevronDown"
+                className={classNames('h-3.5 w-3.5 shrink-0 transition-transform', isCollapsed && '-rotate-90')}
               />
-            ))}
-          </div>
-        </section>
-      ))}
+              <span>{category}</span>
+              <span className="rounded-full border border-ink-800 bg-ink-900/70 px-1.5 py-0.2 text-[10px] font-medium text-slate-400">
+                {apps.length}
+              </span>
+            </button>
+            {!isCollapsed && (
+              <div className="flex flex-col gap-2.5">
+                {apps.map((app, index) => (
+                  <PortalCard
+                    key={app.id}
+                    app={app}
+                    live={liveMetrics}
+                    refreshSeconds={refresh}
+                    canEdit={isAdmin}
+                    dragging={dragSubdomain === app.subdomain}
+                    onDragStart={() => setDragSubdomain(app.subdomain)}
+                    onDragEnd={() => setDragSubdomain(null)}
+                    onDropOn={() => {
+                      if (dragSubdomain) void dropAppBefore(dragSubdomain, app);
+                      setDragSubdomain(null);
+                    }}
+                    onCopyUrl={() => {
+                      if (app.url) {
+                        void navigator.clipboard?.writeText(app.url);
+                        notify(`Copied ${app.url}`, 'success');
+                      }
+                    }}
+                    onProxyLogs={() => setLogsApp(app)}
+                    onEdit={() => setEditing(app)}
+                    onTerminal={() => app.containerName && openTerminal(app.name, api.execUrl(app.containerName, '/bin/sh'))}
+                    onToggleHidden={() => toggleHidden(app)}
+                    onDelete={() => deleteApp(app)}
+                    canMoveUp={index > 0}
+                    canMoveDown={index < apps.length - 1}
+                    onMoveUp={() => moveApp(app, -1)}
+                    onMoveDown={() => moveApp(app, 1)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        );
+      })}
 
       {categories.length === 0 && (
         <EmptyState
@@ -1707,6 +1739,14 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
           notify={notify}
           onClose={() => setAddingAvailable(false)}
           onAdded={() => { setAddingAvailable(false); load(); }}
+        />
+      )}
+
+      {logsApp && (
+        <PortalProxyLogsModal
+          app={logsApp}
+          notify={notify}
+          onClose={() => setLogsApp(null)}
         />
       )}
     </div>
@@ -1842,6 +1882,155 @@ function ContainerLiveMiniCharts({ id, hostId, refreshSeconds = 5 }: { id: strin
   );
 }
 
+function PortalProxyLogsModal({
+  app,
+  notify,
+  onClose
+}: {
+  app: PortalApp;
+  notify: Notify;
+  onClose: () => void;
+}) {
+  const [entries, setEntries] = useState<PortalProxyLogEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | '2xx' | '3xx' | '4xx' | '5xx'>('all');
+
+  const load = useCallback(() => {
+    setLoading(true);
+    api.portalAppLogs(app.subdomain, 200)
+      .then(setEntries)
+      .catch((e) => notify((e as Error).message, 'error'))
+      .finally(() => setLoading(false));
+  }, [app.subdomain, notify]);
+
+  useEffect(load, [load]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (statusFilter === '2xx' && (entry.statusCode < 200 || entry.statusCode >= 300)) return false;
+      if (statusFilter === '3xx' && (entry.statusCode < 300 || entry.statusCode >= 400)) return false;
+      if (statusFilter === '4xx' && (entry.statusCode < 400 || entry.statusCode >= 500)) return false;
+      if (statusFilter === '5xx' && entry.statusCode < 500) return false;
+      if (!q) return true;
+      return `${entry.method} ${entry.path} ${entry.statusCode} ${entry.user ?? ''} ${entry.clientIp ?? ''}`.toLowerCase().includes(q);
+    });
+  }, [entries, query, statusFilter]);
+
+  return (
+    <Modal title={`Proxy logs · ${app.name} (/${app.subdomain}/)`} onClose={onClose} wide>
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            className="input min-w-[10rem] flex-1 py-1 text-xs"
+            placeholder="Filter path, method, user, IP…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {(['all', '2xx', '3xx', '4xx', '5xx'] as const).map((group) => (
+            <button
+              key={group}
+              type="button"
+              onClick={() => setStatusFilter(group)}
+              className={classNames(
+                'rounded-full border px-2.5 py-0.5 text-[11px] uppercase',
+                statusFilter === group ? 'border-accent-soft/60 bg-accent-muted/40 text-white' : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+              )}
+            >
+              {group}
+            </button>
+          ))}
+          <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={load}>
+            <Icon name="refreshCw" className="h-3.5 w-3.5" /> Refresh
+          </button>
+          <button
+            type="button"
+            className="btn-ghost px-2.5 py-1 text-xs"
+            disabled={filtered.length === 0}
+            onClick={() =>
+              downloadTextFile(
+                `${app.subdomain}-proxy.log`,
+                filtered.map((e) => `${e.timestamp} ${e.statusCode} ${e.method} ${e.path} ${e.durationMs}ms ${e.user ?? '-'} ${e.clientIp ?? '-'}`).join('\n')
+              )
+            }
+          >
+            <Icon name="download" className="h-3.5 w-3.5" /> .log
+          </button>
+          <button
+            type="button"
+            className="btn-ghost px-2.5 py-1 text-xs text-amber-300"
+            disabled={entries.length === 0}
+            onClick={async () => {
+              try {
+                await api.clearPortalAppLogs(app.subdomain);
+                setEntries([]);
+                notify('Proxy logs cleared', 'success');
+              } catch (e) {
+                notify((e as Error).message, 'error');
+              }
+            }}
+          >
+            Clear
+          </button>
+        </div>
+
+        <div className="max-h-[60vh] overflow-auto rounded-lg border border-ink-800 bg-ink-950 font-mono text-xs">
+          {loading ? (
+            <div className="p-4 text-center text-slate-400">Loading proxy logs…</div>
+          ) : filtered.length === 0 ? (
+            <div className="p-4 text-center text-slate-400">No proxy requests recorded for this app yet.</div>
+          ) : (
+            <table className="w-full text-left">
+              <thead className="sticky top-0 border-b border-ink-800 bg-ink-900/95 text-[10px] uppercase tracking-wider text-slate-400">
+                <tr>
+                  <th className="px-2.5 py-1.5">Time</th>
+                  <th className="px-2 py-1.5">Status</th>
+                  <th className="px-2 py-1.5">Method</th>
+                  <th className="px-2 py-1.5">Path</th>
+                  <th className="px-2 py-1.5 text-right">Duration</th>
+                  <th className="px-2 py-1.5">User</th>
+                  <th className="px-2.5 py-1.5">Client IP</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-ink-800/60">
+                {filtered.map((entry, idx) => (
+                  <tr key={`${entry.timestamp}-${idx}`} className="hover:bg-ink-900/50">
+                    <td className="whitespace-nowrap px-2.5 py-1 text-slate-400" title={new Date(entry.timestamp).toLocaleString()}>
+                      {new Date(entry.timestamp).toLocaleTimeString()}
+                    </td>
+                    <td className="whitespace-nowrap px-2 py-1">
+                      <span
+                        className={classNames(
+                          'rounded border px-1.5 py-0.5 text-[10px]',
+                          entry.statusCode >= 500
+                            ? 'border-red-800/60 bg-red-950/60 text-red-300'
+                            : entry.statusCode >= 400
+                              ? 'border-amber-800/60 bg-amber-950/60 text-amber-300'
+                              : entry.statusCode >= 300
+                                ? 'border-cyan-800/60 bg-cyan-950/60 text-cyan-300'
+                                : 'border-emerald-800/60 bg-emerald-950/60 text-emerald-300'
+                        )}
+                      >
+                        {entry.statusCode}
+                      </span>
+                    </td>
+                    <td className="whitespace-nowrap px-2 py-1 font-semibold text-slate-200">{entry.method}</td>
+                    <td className="max-w-[20rem] truncate px-2 py-1 text-slate-300" title={entry.path}>{entry.path}</td>
+                    <td className="whitespace-nowrap px-2 py-1 text-right tabular-nums text-slate-400">{entry.durationMs}ms</td>
+                    <td className="whitespace-nowrap px-2 py-1 text-slate-300">{entry.user ?? '—'}</td>
+                    <td className="whitespace-nowrap px-2.5 py-1 text-slate-400">{entry.clientIp ?? '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function PortalCard({
   app,
   live,
@@ -1852,6 +2041,7 @@ function PortalCard({
   onDragEnd,
   onDropOn,
   onCopyUrl,
+  onProxyLogs,
   onEdit,
   onTerminal,
   onToggleHidden,
@@ -1870,6 +2060,7 @@ function PortalCard({
   onDragEnd?: () => void;
   onDropOn?: () => void;
   onCopyUrl?: () => void;
+  onProxyLogs?: () => void;
   onEdit: () => void;
   onTerminal: () => void;
   onToggleHidden: () => void;
@@ -1906,8 +2097,8 @@ function PortalCard({
       <div className={classNames(
         'flex flex-wrap items-center gap-3 xl:grid xl:items-center xl:gap-3',
         canEdit
-          ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_24.5rem]'
-          : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_8.5rem]'
+          ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_15.5rem_26.5rem]'
+          : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_15.5rem_8.5rem]'
       )}>
         <div className="flex min-w-[10rem] flex-1 items-center gap-3 xl:min-w-0">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
@@ -1946,7 +2137,7 @@ function PortalCard({
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
         </div>
 
-        <div className="order-last w-full xl:order-none xl:w-[16.5rem] xl:shrink-0 xl:justify-self-center">
+        <div className="order-last w-full xl:order-none xl:w-[15.5rem] xl:shrink-0 xl:justify-self-center">
           {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} refreshSeconds={refreshSeconds} />}
         </div>
 
@@ -2003,6 +2194,11 @@ function PortalCard({
               aria-label={app.hidden ? 'Show this app on the portal' : 'Hide this app from the portal'}
             >
               <Icon name={app.hidden ? 'eye' : 'eyeOff'} className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {canEdit && onProxyLogs && (
+            <button type="button" className="btn-ghost shrink-0 px-2.5 py-1.5 text-xs" onClick={onProxyLogs} title="Proxy request logs" aria-label="Proxy request logs">
+              <Icon name="activity" className="h-3.5 w-3.5" />
             </button>
           )}
           {canEdit && (
@@ -2995,6 +3191,11 @@ function DashboardView({
           title="Provenance event feed"
           description="WebUI · MCP · Updater · CLI"
           info="Every action is stamped with the actor that performed it, so you can tell Web UI, MCP, auto-updater and external CLI changes apart."
+          actions={
+            <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('audit')}>
+              View all <Icon name="chevronRight" className="h-3.5 w-3.5" />
+            </button>
+          }
         >
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
             {([
@@ -3263,6 +3464,275 @@ function ActorBadge({ actor }: { actor: string }) {
 // ────────────────────────────────────────────────────────────────────────────
 // View 3 — Stacks
 // ────────────────────────────────────────────────────────────────────────────
+function AuditLogsView({ notify }: { notify: Notify }) {
+  const [events, setEvents] = useState<AuditLogEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [limit, setLimit] = useState(200);
+  const [actorFilter, setActorFilter] = useState<'all' | 'webui' | 'mcp' | 'updater' | 'other'>('all');
+  const [actorDetailFilter, setActorDetailFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'ok' | 'fail'>('all');
+  const [query, setQuery] = useState('');
+  const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.audit', 30);
+
+  const load = useCallback(() => {
+    api.audit(limit)
+      .then(setEvents)
+      .catch((e) => notify((e as Error).message, 'error'))
+      .finally(() => setLoading(false));
+  }, [limit, notify]);
+
+  useEffect(load, [load]);
+
+  useEffect(() => {
+    if (refresh <= 0) return undefined;
+    const timer = window.setInterval(load, refresh * 1000);
+    return () => window.clearInterval(timer);
+  }, [load, refresh]);
+
+  useEventSource<AuditLogEntry>('/api/events/stream', (entry) =>
+    setEvents((prev) => [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, limit))
+  );
+
+  const counts = useMemo(() => {
+    let users = 0;
+    let mcp = 0;
+    let failed = 0;
+    for (const ev of events) {
+      const a = ev.actor.toLowerCase();
+      if (a === 'webui') users++;
+      else if (a === 'mcp') mcp++;
+      if (!ev.success) failed++;
+    }
+    return { total: events.length, users, mcp, failed };
+  }, [events]);
+
+  const actorDetails = useMemo(() => {
+    const set = new Set<string>();
+    for (const ev of events) {
+      const a = ev.actor.toLowerCase();
+      if (actorFilter === 'webui' && a !== 'webui') continue;
+      if (actorFilter === 'mcp' && a !== 'mcp') continue;
+      if (actorFilter === 'updater' && a !== 'autoupdater') continue;
+      if (actorFilter === 'other' && (a === 'webui' || a === 'mcp' || a === 'autoupdater')) continue;
+      if (ev.actorDetail) set.add(ev.actorDetail);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [events, actorFilter]);
+
+  useEffect(() => {
+    if (actorDetailFilter !== 'all' && !actorDetails.includes(actorDetailFilter)) {
+      setActorDetailFilter('all');
+    }
+  }, [actorDetailFilter, actorDetails]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return events.filter((ev) => {
+      const a = ev.actor.toLowerCase();
+      if (actorFilter === 'webui' && a !== 'webui') return false;
+      if (actorFilter === 'mcp' && a !== 'mcp') return false;
+      if (actorFilter === 'updater' && a !== 'autoupdater') return false;
+      if (actorFilter === 'other' && (a === 'webui' || a === 'mcp' || a === 'autoupdater')) return false;
+      if (actorDetailFilter !== 'all' && ev.actorDetail !== actorDetailFilter) return false;
+      if (statusFilter === 'ok' && !ev.success) return false;
+      if (statusFilter === 'fail' && ev.success) return false;
+      if (!q) return true;
+      return `${ev.actor} ${ev.actorDetail ?? ''} ${ev.action} ${ev.target} ${ev.detail ?? ''}`.toLowerCase().includes(q);
+    });
+  }, [events, actorFilter, actorDetailFilter, statusFilter, query]);
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="Activity logs"
+        icon="activity"
+        subtitle="Live audit trail of user actions, MCP tool calls, auto-updates and system events."
+        info="Every action performed via the Web UI (tagged with username), MCP (tagged with key name), auto-updater, or CLI is recorded here in real time."
+        actions={
+          <>
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
+            <select
+              className="input w-28 py-1 text-xs"
+              value={limit}
+              onChange={(e) => setLimit(Number(e.target.value))}
+              aria-label="Log entry limit"
+            >
+              <option value={200}>Last 200</option>
+              <option value={500}>Last 500</option>
+              <option value={1000}>Last 1000</option>
+            </select>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={filtered.length === 0}
+              onClick={() =>
+                downloadTextFile(
+                  'dockmanager-activity.log',
+                  filtered.map((e) => `${e.timestamp} [${e.actor}${e.actorDetail ? `:${e.actorDetail}` : ''}] ${e.success ? 'OK' : 'FAIL'} ${e.action} ${e.target}${e.detail ? ` — ${e.detail}` : ''}`).join('\n')
+                )
+              }
+            >
+              <Icon name="download" className="h-4 w-4" /> <span className="hidden sm:inline">Export</span>
+            </button>
+          </>
+        }
+      />
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatTile
+          label="All events"
+          value={formatNumber(counts.total)}
+          icon="activity"
+          onClick={() => { setActorFilter('all'); setStatusFilter('all'); }}
+        />
+        <StatTile
+          label="Users work"
+          value={formatNumber(counts.users)}
+          icon="users"
+          onClick={() => { setActorFilter('webui'); setStatusFilter('all'); }}
+        />
+        <StatTile
+          label="MCP work"
+          value={formatNumber(counts.mcp)}
+          icon="key"
+          onClick={() => { setActorFilter('mcp'); setStatusFilter('all'); }}
+        />
+        <StatTile
+          label="Failed actions"
+          value={formatNumber(counts.failed)}
+          icon="alertTriangle"
+          tone={counts.failed > 0 ? 'warn' : 'ok'}
+          onClick={() => { setActorFilter('all'); setStatusFilter('fail'); }}
+        />
+      </div>
+
+      <div className="card space-y-3 p-3.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              ['all', 'All'],
+              ['webui', 'Users work'],
+              ['mcp', 'MCP work'],
+              ['updater', 'Updater'],
+              ['other', 'CLI / System']
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActorFilter(key)}
+                className={classNames(
+                  'rounded-full border px-3 py-1 text-xs transition-colors',
+                  actorFilter === key ? 'border-accent-soft/60 bg-accent-muted/40 text-white' : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+            {actorDetails.length > 0 && (
+              <select
+                className="input w-40 py-1 text-xs"
+                value={actorDetailFilter}
+                onChange={(e) => setActorDetailFilter(e.target.value)}
+                aria-label="Filter by user or MCP key"
+              >
+                <option value="all">
+                  {actorFilter === 'webui' ? 'All users' : actorFilter === 'mcp' ? 'All MCP keys' : 'All actors'}
+                </option>
+                {actorDetails.map((name) => (
+                  <option key={name} value={name}>{name}</option>
+                ))}
+              </select>
+            )}
+            <select
+              className="input w-28 py-1 text-xs"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | 'ok' | 'fail')}
+              aria-label="Filter by result"
+            >
+              <option value="all">All results</option>
+              <option value="ok">Success</option>
+              <option value="fail">Failed</option>
+            </select>
+            <div className="relative min-w-[11rem] flex-1 sm:w-56 sm:flex-none">
+              <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                data-search-input
+                className="input w-full py-1 pl-8 text-xs"
+                placeholder="Filter logs… (/)"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Filter activity logs"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="hidden overflow-x-auto md:block">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-ink-800 text-[11px] uppercase tracking-wider text-slate-400">
+              <tr>
+                <th className="py-2 pr-3">Time</th>
+                <th className="py-2 pr-3">Source</th>
+                <th className="py-2 pr-3">Who</th>
+                <th className="py-2 pr-3">Action</th>
+                <th className="py-2 pr-3">Target</th>
+                <th className="py-2 pr-3">Detail</th>
+                <th className="py-2 text-right">Result</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-ink-800/60">
+              {filtered.map((ev) => (
+                <tr key={`${ev.id}-${ev.timestamp}`} className="hover:bg-ink-800/30">
+                  <td className="whitespace-nowrap py-2 pr-3 text-slate-400" title={new Date(ev.timestamp).toLocaleString()}>
+                    {formatRelative(ev.timestamp)}
+                  </td>
+                  <td className="whitespace-nowrap py-2 pr-3">
+                    <ActorBadge actor={ev.actor} />
+                  </td>
+                  <td className="whitespace-nowrap py-2 pr-3 font-medium text-slate-200">
+                    {ev.actorDetail || '—'}
+                  </td>
+                  <td className="whitespace-nowrap py-2 pr-3 font-mono text-slate-200">{ev.action}</td>
+                  <td className="max-w-[14rem] truncate py-2 pr-3 font-mono text-slate-300" title={ev.target ?? undefined}>{ev.target || '—'}</td>
+                  <td className="max-w-[22rem] truncate py-2 pr-3 text-slate-400" title={ev.detail ?? undefined}>{ev.detail || '—'}</td>
+                  <td className="whitespace-nowrap py-2 text-right">
+                    <StatusPill status={ev.success ? 'ok' : 'failed'} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="space-y-2 md:hidden">
+          {filtered.map((ev) => (
+            <div key={`${ev.id}-${ev.timestamp}`} className="rounded-lg border border-ink-800 bg-ink-900/50 p-2.5 text-xs">
+              <div className="flex items-center gap-2">
+                <ActorBadge actor={ev.actor} />
+                <span className="truncate font-medium text-slate-200">{ev.actorDetail || '—'}</span>
+                <span className="ml-auto text-[11px] text-slate-400">{formatRelative(ev.timestamp)}</span>
+              </div>
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <span className="font-mono text-slate-200">{ev.action}</span>
+                <StatusPill status={ev.success ? 'ok' : 'failed'} />
+              </div>
+              {ev.target && <div className="mt-0.5 truncate font-mono text-[11px] text-slate-400">{ev.target}</div>}
+              {ev.detail && <div className="mt-0.5 text-[11px] text-slate-400">{ev.detail}</div>}
+            </div>
+          ))}
+        </div>
+
+        {!loading && filtered.length === 0 && (
+          <EmptyState icon="activity" title="No matching activity logs" hint="Try clearing a filter or performing an action via Web UI or MCP." />
+        )}
+      </div>
+    </div>
+  );
+}
+
 function StacksView({
   activeHost,
   notify,

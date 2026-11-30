@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T14:06:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T17:51:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -107,8 +107,9 @@ Order is data-driven by `PortalApp.SortOrder`; `GetPortalAppsAsync` returns
   `POST /api/portal/apps/reorder`. When more than one category exists, category filter chips (`All`
   plus each category) let users narrow the grid, `/` focuses the search input, and **More info**
   includes a one-click **Copy URL** button.
-* The client groups tiles by `category` and lists categories **alphabetically**; the order
+* The client groups tiles by `category` and lists categories **alphabetically** as collapsible groups (persisted in `ehdm.portal.collapsedGroups`); the order
   inside a category is the stored `SortOrder`.
+* `PortalProxyLogService` ([`YarpPortalProxy.cs`](../../src/eh.DockManager.Server/Portal/YarpPortalProxy.cs)) records up to 250 recent reverse-proxy requests per app in memory inside `ServerlessWakeMiddleware`, exposed to admins via `GET`/`DELETE /api/portal/apps/{subdomain}/logs` and a **Proxy logs** modal on each Portal card.
 * Because every app is created with `SortOrder = 0`, the pre-existing behaviour was alphabetical
   by name until an admin reorders. To move an app to another group, edit its `Category`.
 

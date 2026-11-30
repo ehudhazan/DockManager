@@ -21,6 +21,7 @@ import type {
   PortalApp,
   PortalAppInput,
   PortalCandidatesResponse,
+  PortalProxyLogEntry,
   RegistryInfo,
   SelfUpdateStatus,
   SessionUser,
@@ -172,6 +173,10 @@ export const api = {
   portalApps: () => get<PortalApp[]>('/api/portal/apps'),
   savePortalApp: (app: Partial<PortalApp>) => put<{ id: number; subdomain: string }>('/api/portal/apps', app),
   deletePortalApp: (subdomain: string) => del<{ deleted: boolean }>(`/api/portal/apps/${subdomain}`),
+  portalAppLogs: (subdomain: string, limit = 100) =>
+    get<PortalProxyLogEntry[]>(`/api/portal/apps/${encodeURIComponent(subdomain)}/logs?limit=${limit}`),
+  clearPortalAppLogs: (subdomain: string) =>
+    del<{ cleared: boolean }>(`/api/portal/apps/${encodeURIComponent(subdomain)}/logs`),
   reorderPortalApps: (order: string[]) => post<{ reordered: number }>('/api/portal/apps/reorder', { order }),
   refreshPortal: () => post<{ refreshed: boolean }>('/api/portal/refresh'),
   portalCandidates: (params: { hostId?: number; clusterId?: number }) =>

@@ -158,6 +158,7 @@ builder.Services.AddSingleton<WebhookNotifier>();
 builder.Services.AddSingleton<IEventNotifier>(sp => sp.GetRequiredService<WebhookNotifier>());
 builder.Services.AddSingleton<DynamicProxyConfigProvider>();
 builder.Services.AddSingleton<PortalProxyConfigurator>();
+builder.Services.AddSingleton<PortalProxyLogService>();
 builder.Services.AddSingleton<PortalCandidateService>();
 builder.Services.AddSingleton<WakeOnLanService>();
 // Registered as the concrete singleton *and* as the hosted service, so both the background
@@ -2540,6 +2541,18 @@ portal.MapDelete("/apps/{subdomain}", async (string subdomain, HttpContext ctx, 
 }).RequireAuthorization("eh-admin");
 // Persists a manual order. The list is the subdomains in display order; each gets SortOrder = index.
 // Reordering never flips an auto-discovered app to Manual.
+portal.MapGet("/apps/{subdomain}/logs", (string subdomain, HttpContext ctx, PortalProxyLogService proxyLogs) =>
+{
+    var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 250) : 100;
+    return Results.Json(proxyLogs.GetLogs(subdomain, limit));
+}).RequireAuthorization("eh-admin");
+
+portal.MapDelete("/apps/{subdomain}/logs", (string subdomain, PortalProxyLogService proxyLogs) =>
+{
+    proxyLogs.Clear(subdomain);
+    return Results.Ok(new { cleared = true });
+}).RequireAuthorization("eh-admin");
+
 portal.MapPost("/apps/reorder", async (HttpContext ctx, CancellationToken ct) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<ReorderRequest>(cancellationToken: ct);

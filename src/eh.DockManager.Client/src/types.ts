@@ -39,6 +39,18 @@ export interface PortalApp {
   url?: string;
 }
 
+export interface PortalProxyLogEntry {
+  timestamp: string;
+  subdomain: string;
+  method: string;
+  path: string;
+  statusCode: number;
+  durationMs: number;
+  clientIp?: string | null;
+  user?: string | null;
+  protocol: string;
+}
+
 export interface LandingResponse {
   domain: string;
   authenticated: boolean;
@@ -592,6 +604,7 @@ export interface DashboardResponse {
 export type ViewKey =
   | 'portal'
   | 'dashboard'
+  | 'audit'
   | 'stacks'
   | 'containers'
   | 'kubernetes'

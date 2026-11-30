@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T17:44:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T17:51:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -63,11 +63,13 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   dismissed, because they are long. It stays at `z-[70]`.
 * **Clickable surfaces & Portal row layout.** Dashboard `StatTile`s navigate to the area they describe
   (Containers, Images, Proxy routes, Docker hosts, K8s clusters, Uptime/Settings); the Portal renders each
-  app as its own full-width horizontal panel (not a multi-column card grid) using fixed `xl` desktop grid tracks
-  (`xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_24.5rem]` for admins, `8.5rem` action track for viewers)
+  app as its own full-width horizontal panel (not a multi-column card grid) inside collapsible category groups
+  (persisted in `ehdm.portal.collapsedGroups` with an app-count badge) using fixed `xl` desktop grid tracks
+  (`xl:grid-cols-[minmax(10rem,1fr)_8.5rem_15.5rem_26.5rem]` for admins, `8.5rem` action track for viewers)
   so the icon/clickable app name (with a chevron arrow that expands/collapses the extra info panel; the separate **Info** button is removed), left-aligned status/access tags, centered inline live sparklines (CPU, RAM, and dual
-  In/Out Network rate via `ContainerLiveMiniCharts`), and single-line `xl:flex-nowrap` right-hand action buttons (with **Open** left-aligned in the action column so it aligns vertically across all panels on wide screens even when Delete or Terminal is omitted) stay aligned; on narrower viewports (`< xl`), `ContainerLiveMiniCharts`
+  In/Out Network rate via `ContainerLiveMiniCharts`), and single-line `xl:flex-nowrap` right-hand action buttons (including **Proxy logs** for admins, with **Open** left-aligned in the action column so it aligns vertically across all panels on wide screens even when Delete or Terminal is omitted) stay aligned; on narrower viewports (`< xl`), `ContainerLiveMiniCharts`
   wraps cleanly to a full-width row on the card.
+* **Activity logs view.** An admin-only **Activity logs** view (`#audit`, under `Overview` in `NAV`, also linked from Dashboard's Provenance event feed via **View all**) streams `/api/events/stream` and queries `GET /api/system/audit?limit=…` with clickable summary tiles (**All events**, **Users work**, **MCP work**, **Failed actions**), source/user/MCP-key/result filters, `/` search, `.log` export, and desktop table / mobile card layouts.
 * **Role clarity.** `RoleBadge` + `roleBlurb` describe Admin/Viewer/Pending; the top-bar user
   menu shows the role label and the desktop sidebar footer shows it as an icon-only badge inline
   with the username (its tooltip carries the `roleBlurb`). Non-admins see only Portal + Dashboard

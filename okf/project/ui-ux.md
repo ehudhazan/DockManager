@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T17:40:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T17:44:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -134,7 +134,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   `StackStatsPanel` (so they stay visible without expanding), uses `NetworkPair` (`whitespace-nowrap` on
   each `↓`/`↑` reading) across `StackStatsPanel`, Dashboard traffic/table cells, `NetworkSection`, and
   container stats/interfaces so arrows, values, and units stay together when narrow tiles wrap, and adds Copy / Save-as-stack actions to
-  the 3-way converter. The Compose & `.env` editor is collapsible (open by default when creating/importing/saving a new stack, collapsed when selecting an existing stack), and the **Deploy** / `start` / `stop` / `restart` / `update` / `down` lifecycle buttons share the unified **Save** / **Validate** / **Reload** / **Delete stack** toolbar below the editor. Newly created stacks default to auto-update enabled weekly on Friday at `04:00` (`intervalMinutes: 10080`). In the stack list sidebar, each stack row replaces the wide state/auto-update pills with compact status, auto-update, container-issue (`hasContainerIssues` / `alertTriangle`), and error (`lastError` / `circleAlert`) icons (`stackStateMeta`) and adds a secondary summary line showing state, `serviceCount`, relative `lastDeployedAt`, update/rollback counts, any `containerIssueSummary`, and any `lastError`.
+  the 3-way converter. On desktop (`lg+`), `StacksView` gives both the stack list sidebar and the selected-stack main panel independent vertical scroll containers (`lg:h-[calc(100dvh-11.5rem)]` with `lg:h-full lg:overflow-y-auto`) so scrolling stack details never scrolls the selected stack list item out of view. The Compose & `.env` editor is collapsible (open by default when creating/importing/saving a new stack, collapsed when selecting an existing stack), and the **Deploy** / `start` / `stop` / `restart` / `update` / `down` lifecycle buttons share the unified **Save** / **Validate** / **Reload** / **Delete stack** toolbar below the editor. Newly created stacks default to auto-update enabled weekly on Friday at `04:00` (`intervalMinutes: 10080`). In the stack list sidebar, each stack row replaces the wide state/auto-update pills with compact status, auto-update, container-issue (`hasContainerIssues` / `alertTriangle`), and error (`lastError` / `circleAlert`) icons (`stackStateMeta`) and adds a secondary summary line showing state, `serviceCount`, relative `lastDeployedAt`, update/rollback counts, any `containerIssueSummary`, and any `lastError`.
 * **Kubernetes depth.** `KubernetesView` adds `RefreshControl`, workload search, **Workloads**
   (Pods with ready/restart counts and a **Logs** modal using `GET /api/clusters/{id}/pods/{ns}/{name}/logs`,
   plus Deployments whose Rollout/Scale actions use each deployment's own `metadata.namespace` even

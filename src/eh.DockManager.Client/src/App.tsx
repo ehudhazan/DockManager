@@ -3413,8 +3413,8 @@ function StacksView({
         }
       />
 
-      <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
-        <div className="card divide-y divide-ink-800/70 p-0">
+      <div className="grid gap-4 lg:h-[calc(100dvh-11.5rem)] lg:grid-cols-[280px_1fr]">
+        <div className="card divide-y divide-ink-800/70 p-0 lg:h-full lg:overflow-y-auto">
           {stacks.map((stack) => {
             const stateMeta = stackStateMeta(stack.state);
             return (
@@ -3485,7 +3485,7 @@ function StacksView({
           {stacks.length === 0 && <div className="p-4 text-sm text-slate-400">No stacks yet. Create one or import a compose file.</div>}
         </div>
 
-        <div className="min-w-0 space-y-4">
+        <div className="min-w-0 space-y-4 lg:h-full lg:overflow-y-auto lg:pr-1">
           {selected ? (
             <Section
               title={

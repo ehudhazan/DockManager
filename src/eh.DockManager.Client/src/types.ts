@@ -136,6 +136,7 @@ export interface StackSummary {
   autoUpdateSchedule?: WeeklyScheduleSlot[] | null;
   pruneOldImages: boolean;
   rollbackOnFailure: boolean;
+  startDelayAfterRebootSeconds?: number;
   lastDeployedAt?: string | null;
   lastUpdatedAt?: string | null;
   updateCount: number;

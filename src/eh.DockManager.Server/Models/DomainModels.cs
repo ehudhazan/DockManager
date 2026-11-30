@@ -254,6 +254,7 @@ public sealed class StackMeta
     public List<WeeklyScheduleSlot>? AutoUpdateSchedule { get; set; }
     public bool PruneOldImages { get; set; } = true;
     public bool RollbackOnFailure { get; set; } = true;
+    public int StartDelayAfterRebootSeconds { get; set; }
     public string? ConfigHash { get; set; }
     public string? LastError { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

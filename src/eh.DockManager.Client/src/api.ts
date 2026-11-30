@@ -204,6 +204,8 @@ export const api = {
     post<unknown>(`/api/stacks/${encodeURIComponent(name)}/action${hostId ? `?hostId=${hostId}` : ''}`, { action }),
   setAutoUpdate: (name: string, payload: Record<string, unknown>) =>
     put<{ saved: boolean }>(`/api/stacks/${encodeURIComponent(name)}/autoupdate`, payload),
+  setStackSettings: (name: string, payload: { startDelayAfterRebootSeconds: number }) =>
+    put<{ saved: boolean; startDelayAfterRebootSeconds: number }>(`/api/stacks/${encodeURIComponent(name)}/settings`, payload),
   convertDockerRun: (command: string) => post<ConvertResult>('/api/stacks/convert/docker-run', { source: command }),
   convertToK8s: (payload: { source?: string; name?: string }) =>
     reqText('/api/stacks/convert/compose-to-k8s', {

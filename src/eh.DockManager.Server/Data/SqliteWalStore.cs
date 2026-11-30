@@ -70,6 +70,7 @@ public sealed class SqliteWalStore
         await ddl.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
         await EnsureColumnAsync(conn, "StacksMeta", "AutoUpdateSchedule", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "StartDelayAfterRebootSeconds", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "TargetScheme", "TEXT NOT NULL DEFAULT 'http'", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "IgnoreSslErrors", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "ExpectedHost", "TEXT", ct).ConfigureAwait(false);
@@ -197,6 +198,7 @@ public sealed class SqliteWalStore
             AutoUpdateSchedule      TEXT,
             PruneOldImages          INTEGER NOT NULL DEFAULT 1,
             RollbackOnFailure       INTEGER NOT NULL DEFAULT 1,
+            StartDelayAfterRebootSeconds INTEGER NOT NULL DEFAULT 0,
             ConfigHash              TEXT,
             LastError               TEXT,
             CreatedAt               TEXT NOT NULL,
@@ -751,6 +753,7 @@ public sealed class SqliteWalStore
         AutoUpdateSchedule = ParseSchedule(S(r, "AutoUpdateSchedule")),
         PruneOldImages = B(r, "PruneOldImages"),
         RollbackOnFailure = B(r, "RollbackOnFailure"),
+        StartDelayAfterRebootSeconds = I32(r, "StartDelayAfterRebootSeconds"),
         ConfigHash = S(r, "ConfigHash"),
         LastError = S(r, "LastError"),
         CreatedAt = ParseIso(S(r, "CreatedAt")),
@@ -777,16 +780,16 @@ public sealed class SqliteWalStore
     public async Task UpsertStackAsync(StackMeta s, CancellationToken ct = default)
         => await ExecAsync(
             "INSERT INTO StacksMeta(Name, State, AutoUpdateEnabled, AutoUpdateIntervalMinutes, AutoUpdateSchedule, PruneOldImages, " +
-            "RollbackOnFailure, ConfigHash, LastError, CreatedAt, LastDeployedAt, LastUpdateCheckAt, LastUpdatedAt, " +
-            "UpdateCount, RollbackCount) VALUES($n,$st,$ae,$ai,$as,$po,$rb,$ch,$le,$cr,$ld,$lu,$lup,$uc,$rc) " +
+            "RollbackOnFailure, StartDelayAfterRebootSeconds, ConfigHash, LastError, CreatedAt, LastDeployedAt, LastUpdateCheckAt, LastUpdatedAt, " +
+            "UpdateCount, RollbackCount) VALUES($n,$st,$ae,$ai,$as,$po,$rb,$sd,$ch,$le,$cr,$ld,$lu,$lup,$uc,$rc) " +
             "ON CONFLICT(Name) DO UPDATE SET State=$st, AutoUpdateEnabled=$ae, AutoUpdateIntervalMinutes=$ai, " +
-            "AutoUpdateSchedule=$as, PruneOldImages=$po, RollbackOnFailure=$rb, ConfigHash=$ch, LastError=$le, LastDeployedAt=$ld, " +
+            "AutoUpdateSchedule=$as, PruneOldImages=$po, RollbackOnFailure=$rb, StartDelayAfterRebootSeconds=$sd, ConfigHash=$ch, LastError=$le, LastDeployedAt=$ld, " +
             "LastUpdateCheckAt=$lu, LastUpdatedAt=$lup, UpdateCount=$uc, RollbackCount=$rc", ct,
             ("$n", s.Name), ("$st", (int)s.State), ("$ae", s.AutoUpdateEnabled ? 1 : 0),
             ("$ai", s.AutoUpdateIntervalMinutes),
             ("$as", s.AutoUpdateSchedule is { Count: > 0 } ? System.Text.Json.JsonSerializer.Serialize(s.AutoUpdateSchedule) : null),
             ("$po", s.PruneOldImages ? 1 : 0),
-            ("$rb", s.RollbackOnFailure ? 1 : 0), ("$ch", s.ConfigHash), ("$le", s.LastError),
+            ("$rb", s.RollbackOnFailure ? 1 : 0), ("$sd", Math.Max(0, s.StartDelayAfterRebootSeconds)), ("$ch", s.ConfigHash), ("$le", s.LastError),
             ("$cr", Iso(s.CreatedAt)), ("$ld", s.LastDeployedAt.HasValue ? Iso(s.LastDeployedAt.Value) : null),
             ("$lu", s.LastUpdateCheckAt.HasValue ? Iso(s.LastUpdateCheckAt.Value) : null),
             ("$lup", s.LastUpdatedAt.HasValue ? Iso(s.LastUpdatedAt.Value) : null),

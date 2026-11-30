@@ -1484,3 +1484,99 @@ public static class ScheduleEvaluator
             : new TimeOnly(4, 0);
 }
 
+/// <summary>
+/// Starts stacks configured with <see cref="StackMeta.StartDelayAfterRebootSeconds"/> after a host reboot.
+/// </summary>
+public sealed class StackRebootStartWorker : BackgroundService
+{
+    private readonly SqliteWalStore _store;
+    private readonly ComposeStackService _compose;
+    private readonly ILogger<StackRebootStartWorker> _log;
+
+    public StackRebootStartWorker(SqliteWalStore store, ComposeStackService compose, ILogger<StackRebootStartWorker> log)
+    {
+        _store = store;
+        _compose = compose;
+        _log = log;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        List<StackMeta> stacks;
+        try
+        {
+            stacks = await _store.GetStacksAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+        {
+            _log.LogWarning(ex, "StackRebootStartWorker failed to read stacks.");
+            return;
+        }
+
+        var targets = stacks
+            .Where(s => s.StartDelayAfterRebootSeconds > 0
+                && s.State is StackState.Running or StackState.Degraded or StackState.Partial)
+            .ToList();
+        if (targets.Count == 0) return;
+
+        var hostUptimeSeconds = ReadHostUptimeSeconds();
+        var tasks = new List<Task>();
+        foreach (var stack in targets)
+        {
+            // Only trigger delayed reboot start when the host booted recently (within delay + 5 min grace).
+            if (hostUptimeSeconds > stack.StartDelayAfterRebootSeconds + 300) continue;
+            var remainingSeconds = Math.Max(0, stack.StartDelayAfterRebootSeconds - hostUptimeSeconds);
+            tasks.Add(StartAfterDelayAsync(stack.Name, stack.StartDelayAfterRebootSeconds,
+                TimeSpan.FromSeconds(remainingSeconds), stoppingToken));
+        }
+
+        if (tasks.Count > 0)
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private async Task StartAfterDelayAsync(string stackName, int configuredDelaySeconds, TimeSpan wait, CancellationToken ct)
+    {
+        try
+        {
+            if (wait > TimeSpan.Zero)
+            {
+                _log.LogInformation("Waiting {DelaySeconds:0}s before starting stack {Stack} after host reboot.",
+                    wait.TotalSeconds, stackName);
+                await Task.Delay(wait, ct).ConfigureAwait(false);
+            }
+            await _compose.StartStackAsync(stackName, ActorKind.System, ct).ConfigureAwait(false);
+            await _store.AddAuditAsync(new AuditLog
+            {
+                Actor = ActorKind.System,
+                Action = "stack.reboot_start",
+                Target = stackName,
+                Detail = $"Started after {configuredDelaySeconds}s host reboot delay",
+                Success = true
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Delayed reboot start failed for stack {Stack}.", stackName);
+        }
+    }
+
+    private static double ReadHostUptimeSeconds()
+    {
+        try
+        {
+            if (File.Exists("/proc/uptime"))
+            {
+                var text = File.ReadAllText("/proc/uptime").Trim();
+                var space = text.IndexOf(' ');
+                var first = space > 0 ? text[..space] : text;
+                if (double.TryParse(first, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var secs))
+                    return secs;
+            }
+        }
+        catch { /* fall back to TickCount64 */ }
+        return Environment.TickCount64 / 1000.0;
+    }
+}
+

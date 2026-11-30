@@ -166,6 +166,7 @@ builder.Services.AddSingleton<WakeOnLanService>();
 builder.Services.AddSingleton<PortalDiscoveryService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<PortalDiscoveryService>());
 builder.Services.AddHostedService<StackAutoUpdateWorker>();
+builder.Services.AddHostedService<StackRebootStartWorker>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddHostedService<SelfUpdateWorker>();
 builder.Services.AddSingleton<AcmeChallengeStore>();
@@ -1768,6 +1769,7 @@ stacks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
             autoUpdateSchedule = meta?.AutoUpdateSchedule,
             pruneOldImages = meta?.PruneOldImages ?? true,
             rollbackOnFailure = meta?.RollbackOnFailure ?? true,
+            startDelayAfterRebootSeconds = meta?.StartDelayAfterRebootSeconds ?? 0,
             lastDeployedAt = meta?.LastDeployedAt,
             lastUpdatedAt = meta?.LastUpdatedAt,
             updateCount = meta?.UpdateCount ?? 0,
@@ -1945,6 +1947,7 @@ stacks.MapGet("/{name}/stats", async (string name, HttpContext ctx, Cancellation
             schedule = meta?.AutoUpdateSchedule,
             pruneOldImages = meta?.PruneOldImages ?? true,
             rollbackOnFailure = meta?.RollbackOnFailure ?? true,
+            startDelayAfterRebootSeconds = meta?.StartDelayAfterRebootSeconds ?? 0,
             lastDeployedAt = meta?.LastDeployedAt,
             lastUpdatedAt = meta?.LastUpdatedAt,
             lastUpdateCheckAt = meta?.LastUpdateCheckAt,
@@ -2038,6 +2041,25 @@ stacks.MapPut("/{name}/autoupdate", async (string name, HttpContext ctx) =>
     meta.RollbackOnFailure = body.RollbackOnFailure;
     await store.UpsertStackAsync(meta, ctx.RequestAborted);
     return Results.Json(new { saved = true });
+});
+
+stacks.MapPut("/{name}/settings", async (string name, HttpContext ctx) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<StackSettingsRequest>(cancellationToken: ctx.RequestAborted);
+    if (body is null) return Results.BadRequest();
+    var meta = await store.GetStackAsync(name, ctx.RequestAborted) ?? new StackMeta { Name = name };
+    meta.StartDelayAfterRebootSeconds = Math.Clamp(body.StartDelayAfterRebootSeconds, 0, 86400);
+    await store.UpsertStackAsync(meta, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "stack.settings",
+        Target = name,
+        Detail = $"startDelayAfterRebootSeconds={meta.StartDelayAfterRebootSeconds}",
+        Success = true
+    }, ctx.RequestAborted);
+    return Results.Json(new { saved = true, startDelayAfterRebootSeconds = meta.StartDelayAfterRebootSeconds });
 });
 
 // ── Containers ───────────────────────────────────────────────────────────────
@@ -2959,6 +2981,7 @@ internal sealed record SaveStackRequest
 internal sealed record StackActionRequest(string Action);
 internal sealed record AutoUpdateRequest(bool Enabled, int IntervalMinutes, bool PruneOldImages, bool RollbackOnFailure,
     List<WeeklyScheduleSlot>? Schedule = null);
+internal sealed record StackSettingsRequest(int StartDelayAfterRebootSeconds);
 internal sealed record SelfUpdateRequest(bool Enabled, int IntervalMinutes, string? DailyTime,
     List<WeeklyScheduleSlot>? Schedule, bool PruneOldImages);
 internal sealed record ContainerActionRequest(string Action);

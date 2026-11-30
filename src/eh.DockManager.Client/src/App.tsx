@@ -2742,9 +2742,6 @@ function DashboardView({
 }) {
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [data, setData] = useState<DashboardResponse | null>(null);
-  const [events, setEvents] = useState<AuditLogEntry[]>([]);
-  const [actorFilter, setActorFilter] = useState<string>('all');
-  const [eventQuery, setEventQuery] = useState('');
   const [cves, setCves] = useState<(CveFinding & { containerName?: string })[]>([]);
   const [scanTargetId, setScanTargetId] = useState<string>('');
   const [scanning, setScanning] = useState(false);
@@ -2765,7 +2762,6 @@ function DashboardView({
         .then(setData)
         .catch((e) => notify((e as Error).message, 'error'))
         .finally(() => { inFlight.current = false; });
-      api.audit(50).then(setEvents).catch(() => undefined);
     },
     [activeHost, isAdmin, notify]
   );
@@ -2779,10 +2775,6 @@ function DashboardView({
     const timer = window.setInterval(() => load(refresh <= 5, false), refresh * 1000);
     return () => window.clearInterval(timer);
   }, [isAdmin, refresh, load]);
-
-  useEventSource<AuditLogEntry>(isAdmin ? '/api/events/stream' : null, (entry) =>
-    setEvents((prev) => [entry, ...prev].slice(0, 100))
-  );
 
   const overall = data?.overall;
   const uptimeHours = Math.floor((info?.uptimeSeconds ?? 0) / 3600);
@@ -2818,15 +2810,6 @@ function DashboardView({
     else if (scanTargetId && runningContainers.length > 0 && !runningContainers.some((c) => c.id === scanTargetId))
       setScanTargetId(runningContainers[0].id);
   }, [runningContainers, scanTargetId]);
-
-  const filteredEvents = useMemo(() => {
-    const q = eventQuery.trim().toLowerCase();
-    return events.filter((ev) => {
-      if (actorFilter !== 'all' && ev.actor.toLowerCase() !== actorFilter) return false;
-      if (!q) return true;
-      return `${ev.actor} ${ev.actorDetail ?? ''} ${ev.action} ${ev.target ?? ''}`.toLowerCase().includes(q);
-    });
-  }, [events, actorFilter, eventQuery]);
 
   const scanOne = async () => {
     const target = runningContainers.find((c) => c.id === scanTargetId) ?? runningContainers[0];
@@ -3185,70 +3168,9 @@ function DashboardView({
 
       <NetworkSection network={data?.network} onConfigure={() => setView('settings')} />
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Section
-          className="min-w-0"
-          title="Provenance event feed"
-          description="WebUI · MCP · Updater · CLI"
-          info="Every action is stamped with the actor that performed it, so you can tell Web UI, MCP, auto-updater and external CLI changes apart."
-          actions={
-            <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('audit')}>
-              View all <Icon name="chevronRight" className="h-3.5 w-3.5" />
-            </button>
-          }
-        >
-          <div className="mb-2 flex flex-wrap items-center gap-1.5">
-            {([
-              ['all', 'All'],
-              ['webui', 'WebUI'],
-              ['mcp', 'MCP'],
-              ['updater', 'Updater'],
-              ['externalcli', 'CLI']
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setActorFilter(key)}
-                className={classNames(
-                  'rounded-full border px-2.5 py-0.5 text-[11px]',
-                  actorFilter === key ? 'border-accent-soft/60 bg-accent-muted/40 text-white' : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
-                )}
-              >
-                {label}
-              </button>
-            ))}
-            <input
-              className="input ml-auto w-full py-1 text-xs sm:w-44"
-              placeholder="Filter events…"
-              value={eventQuery}
-              onChange={(e) => setEventQuery(e.target.value)}
-              aria-label="Filter provenance events"
-            />
-          </div>
-          <div className="max-h-80 space-y-1 overflow-y-auto font-mono text-xs">
-            {filteredEvents.map((event) => (
-              <div key={`${event.id}-${event.timestamp}`} className="flex items-center gap-2 border-b border-ink-800/60 py-1">
-                <ActorBadge actor={event.actor} />
-                {event.actorDetail && (
-                  <span
-                    className="max-w-[9rem] truncate rounded border border-ink-700 bg-ink-800/60 px-1.5 py-0.5 text-[10px] text-slate-400"
-                    title={`${event.actor} · ${event.actorDetail}`}
-                  >
-                    {event.actorDetail}
-                  </span>
-                )}
-                <span className="text-slate-300">{event.action}</span>
-                <span className="truncate text-slate-400">{event.target}</span>
-                <span className="ml-auto shrink-0 text-[10px] text-slate-400">{new Date(event.timestamp).toLocaleTimeString()}</span>
-              </div>
-            ))}
-            {filteredEvents.length === 0 && <div className="py-6 text-center text-slate-400">No matching events.</div>}
-          </div>
-        </Section>
-
-        <Section
-          className="min-w-0"
-          title="Vulnerability summary"
+      <Section
+        className="min-w-0"
+        title="Vulnerability summary"
           description="Agentless CVE scan via OSV.dev"
           info="Reads the package database inside running containers on the active host and queries OSV.dev. No agent is installed."
           actions={
@@ -3284,7 +3206,6 @@ function DashboardView({
             {cves.length === 0 && <div className="py-6 text-center text-slate-400">Pick a container or run Scan all to check OSV.dev.</div>}
           </div>
         </Section>
-      </div>
     </div>
   );
 }
@@ -4281,6 +4202,19 @@ function StacksView({
                   }
                 }}
               />
+
+              <StackSettingsConfig
+                stack={stacks.find((s) => s.name === selected)}
+                onSave={async (startDelayAfterRebootSeconds) => {
+                  try {
+                    await api.setStackSettings(selected, { startDelayAfterRebootSeconds });
+                    load();
+                    notify('Stack settings saved', 'success');
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  }
+                }}
+              />
             </Section>
           ) : (
             <EmptyState icon="layers" title="Select a stack" hint="Pick a stack on the left to edit its YAML, .env and Vault secrets, deploy it and configure auto-updates." />
@@ -4685,6 +4619,86 @@ const WEEK_DAYS: { day: number; short: string; name: string }[] = [
 ];
 
 const DEFAULT_WEEKLY_SCHEDULE: { day: number; time: string }[] = [{ day: 5, time: '04:00' }];
+
+function StackSettingsConfig({
+  stack,
+  onSave
+}: {
+  stack?: StackSummary;
+  onSave: (startDelayAfterRebootSeconds: number) => void;
+}) {
+  const initialSeconds = stack?.startDelayAfterRebootSeconds ?? 0;
+  const [unit, setUnit] = useState<'seconds' | 'minutes'>(
+    initialSeconds > 0 && initialSeconds % 60 === 0 ? 'minutes' : 'seconds'
+  );
+  const [value, setValue] = useState<number>(
+    initialSeconds > 0 && initialSeconds % 60 === 0 ? initialSeconds / 60 : initialSeconds
+  );
+
+  useEffect(() => {
+    const secs = stack?.startDelayAfterRebootSeconds ?? 0;
+    if (secs > 0 && secs % 60 === 0) {
+      setUnit('minutes');
+      setValue(secs / 60);
+    } else {
+      setUnit('seconds');
+      setValue(secs);
+    }
+  }, [stack]);
+
+  const totalSeconds = Math.max(0, Math.min(86400, Math.round((Number.isFinite(value) ? value : 0) * (unit === 'minutes' ? 60 : 1))));
+
+  return (
+    <div className="mt-4 rounded-lg border border-ink-700 bg-ink-900/50 p-3">
+      <div className="mb-2 flex items-center gap-1.5">
+        <h3 className="text-sm font-semibold">Stack settings</h3>
+        <InfoTip label="Stack settings">
+          Configure stack startup behaviour after a host reboot. When set above 0, DockManager waits the configured
+          delay after the host boots before starting this stack.
+        </InfoTip>
+      </div>
+      <div className="flex flex-col gap-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+        <span className="text-slate-300">Start delay after host reboot</span>
+        <div className="flex items-center gap-2">
+          <input
+            className="input w-24 py-1"
+            type="number"
+            min={0}
+            max={unit === 'minutes' ? 1440 : 86400}
+            value={value}
+            aria-label="Start delay after host reboot"
+            onChange={(e) => setValue(Math.max(0, Number(e.target.value)))}
+          />
+          <select
+            className="input w-28 py-1"
+            value={unit}
+            aria-label="Start delay unit"
+            onChange={(e) => {
+              const nextUnit = e.target.value as 'seconds' | 'minutes';
+              if (nextUnit === unit) return;
+              if (nextUnit === 'minutes') setValue(Math.round(value / 60));
+              else setValue(value * 60);
+              setUnit(nextUnit);
+            }}
+          >
+            <option value="seconds">seconds</option>
+            <option value="minutes">minutes</option>
+          </select>
+        </div>
+        <span className="text-xs text-slate-400">
+          {totalSeconds === 0 ? 'Disabled (no delay)' : `Waits ${totalSeconds}s after host boot`}
+        </span>
+        <button
+          type="button"
+          className="btn-primary w-full justify-center px-3 py-1.5 text-xs sm:ml-auto sm:w-auto"
+          onClick={() => onSave(totalSeconds)}
+        >
+          Save
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (payload: Record<string, unknown>) => void }) {
   const [enabled, setEnabled] = useState(stack?.autoUpdateEnabled ?? false);

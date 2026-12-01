@@ -2927,13 +2927,25 @@ hosts.MapGet("/{id:long}/processes", async (long id, HttpContext ctx, HostMetric
     var sample = await collector.SampleOnceAsync(id == 0 ? null : id, ct);
     if (!sample.Capabilities.Processes.Available || sample.Processes is null)
         return Results.Json(new { available = false, reason = sample.Capabilities.Processes.Reason, processes = Array.Empty<object>() });
-    var sort = ctx.Request.Query["sort"].FirstOrDefault() ?? "cpu";
+    var sort = ctx.Request.Query["sort"].FirstOrDefault() ?? "name";
+    var filter = ctx.Request.Query["filter"].FirstOrDefault()?.Trim();
     var limit = int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out var l) ? Math.Clamp(l, 1, 50) : 50;
-    IEnumerable<HostProcessSample> ordered = sort switch
+    IEnumerable<HostProcessSample> filtered = sample.Processes;
+    if (!string.IsNullOrEmpty(filter))
+        filtered = filtered.Where(p =>
+            p.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || p.User.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || p.Pid.ToString(System.Globalization.CultureInfo.InvariantCulture).Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || p.State.Contains(filter, StringComparison.OrdinalIgnoreCase));
+    IEnumerable<HostProcessSample> ordered = sort.ToLowerInvariant() switch
     {
-        "mem" => sample.Processes.OrderByDescending(p => p.MemPercent),
-        "threads" => sample.Processes.OrderByDescending(p => p.Threads),
-        _ => sample.Processes.OrderByDescending(p => p.CpuPercent)
+        "name" => filtered.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Pid),
+        "pid" => filtered.OrderBy(p => p.Pid),
+        "user" => filtered.OrderBy(p => p.User, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase),
+        "mem" => filtered.OrderByDescending(p => p.MemPercent),
+        "rss" => filtered.OrderByDescending(p => p.RssBytes),
+        "threads" => filtered.OrderByDescending(p => p.Threads),
+        _ => filtered.OrderByDescending(p => p.CpuPercent)
     };
     return Results.Json(new { available = true, processes = ordered.Take(limit) });
 });

@@ -4,7 +4,7 @@ title: Host preparation
 description: "Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback."
 tags: [deployment, compose, permissions, bootstrap]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T09:07:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-12-01T17:48:00Z }
 sources:
   - id: compose-file
     resource: ../../docker-compose.yml
@@ -128,6 +128,12 @@ In addition to Docker Compose, production-ready Kubernetes manifests are provide
   locally and `docker compose build` retags it). The container and compose project are still
   named `eh-dockmanager`, so `docker logs eh-dockmanager` and the `.env`/`./data` steps above
   are unchanged.
+* **Read-only host root bind (`EHDM_HOST_ROOT=/host`).** `docker-compose.yml` mounts `/`
+  read-only at `/host` (`type: bind`, `source: /`, `target: /host`, `read_only: true`) with
+  `EHDM_HOST_ROOT=/host` so Host Monitor can read `/host/proc/1/mountinfo` and
+  `/host/proc/1/net/dev` without `pid: host` or `privileged`. Do **not** add `rslave` by
+  default (rejected on hosts whose `/` is not a shared/slave mount; offered commented out).
+  See [`docs/host-metrics.md`](../../docs/host-metrics.md) for security exposure and opt-out.
 * **Snap Docker (`snap.docker.dockerd`) AppArmor conflict.** On Ubuntu hosts using the
   Snap package of Docker, `snap.docker.dockerd` runs confined and AppArmor blocks the
   profile transition to `docker-default` when `no-new-privileges:true` is set, failing

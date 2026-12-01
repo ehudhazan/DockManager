@@ -2923,13 +2923,24 @@ public sealed class McpServer
                 var sample = await collector.SampleOnceAsync(requestedHostId, ct).ConfigureAwait(false);
                 if (!sample.Capabilities.Processes.Available || sample.Processes is null)
                     return TextResult(idNode, JsonSerializer.Serialize(new { available = false, reason = sample.Capabilities.Processes.Reason, processes = Array.Empty<object>() }));
-                var sort = string.IsNullOrWhiteSpace(Arg("sort")) ? "cpu" : Arg("sort").Trim();
+                var sort = string.IsNullOrWhiteSpace(Arg("sort")) ? "cpu" : Arg("sort").Trim().ToLowerInvariant();
+                var filter = Arg("filter").Trim();
                 var limit = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("limit", out _) ? Math.Clamp(ArgInt("limit"), 1, 50) : 10;
+                IEnumerable<HostProcessSample> filtered = sample.Processes;
+                if (!string.IsNullOrEmpty(filter))
+                    filtered = filtered.Where(p =>
+                        p.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                        || p.User.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                        || p.Pid.ToString(System.Globalization.CultureInfo.InvariantCulture).Contains(filter, StringComparison.OrdinalIgnoreCase));
                 IEnumerable<HostProcessSample> ordered = sort switch
                 {
-                    "mem" => sample.Processes.OrderByDescending(p => p.MemPercent),
-                    "threads" => sample.Processes.OrderByDescending(p => p.Threads),
-                    _ => sample.Processes.OrderByDescending(p => p.CpuPercent)
+                    "name" => filtered.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Pid),
+                    "pid" => filtered.OrderBy(p => p.Pid),
+                    "user" => filtered.OrderBy(p => p.User, StringComparer.OrdinalIgnoreCase).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase),
+                    "mem" => filtered.OrderByDescending(p => p.MemPercent),
+                    "rss" => filtered.OrderByDescending(p => p.RssBytes),
+                    "threads" => filtered.OrderByDescending(p => p.Threads),
+                    _ => filtered.OrderByDescending(p => p.CpuPercent)
                 };
                 return TextResult(idNode, JsonSerializer.Serialize(new { available = true, processes = ordered.Take(limit) }));
             }

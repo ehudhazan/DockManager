@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Models;
@@ -12,19 +13,23 @@ public sealed record CapabilityField
 {
     public bool Available { get; }
     public string? Reason { get; }
+    public string? SourcePath { get; }
 
     [System.Text.Json.Serialization.JsonConstructor]
-    public CapabilityField(bool available, string? reason = null)
+    public CapabilityField(bool available, string? reason = null, string? sourcePath = null)
     {
         Available = available;
-        // Invariant (P6.18): Available == (Reason == null).
+        // Invariant (P6.18 / H6): Available == (Reason == null).
         Reason = available
             ? null
             : (string.IsNullOrWhiteSpace(reason) ? "Unavailable" : reason);
+        SourcePath = sourcePath;
     }
 
-    public static CapabilityField Create(bool available, string? unavailableReason)
-        => available ? new CapabilityField(true, null) : new CapabilityField(false, unavailableReason ?? "Unavailable");
+    public static CapabilityField Create(bool available, string? unavailableReason, string? sourcePath = null)
+        => available
+            ? new CapabilityField(true, null, sourcePath)
+            : new CapabilityField(false, unavailableReason ?? "Unavailable", sourcePath);
 }
 
 public sealed record HostCapabilities(
@@ -65,15 +70,22 @@ public sealed record HostDiskIoSample(
     string Device, double ReadBps, double WriteBps, double ReadIops, double WriteIops,
     double BusyPercent, double AvgQueue, double AwaitMs);
 
+public sealed record HostMountUsage(
+    long SizeBytes, long UsedBytes, long AvailBytes,
+    double UsedPercent, long InodesTotal, long InodesUsed, double InodePercent);
+
 public sealed record HostMountSample(
     string Path, string Device, string FsType,
     long SizeBytes, long UsedBytes, long AvailBytes,
-    double UsedPercent, double InodePercent, bool Warn, bool Crit);
+    double UsedPercent, double InodePercent, bool Warn, bool Crit,
+    string? Options = null, string? MajorMinor = null,
+    HostMountUsage? Usage = null, string? UsageReason = null);
 
 public sealed record HostNetworkSample(
     string Interface, double RxBps, double TxBps, double RxPps, double TxPps,
     long RxErrors, long TxErrors, long RxDrops, long TxDrops,
-    int? SpeedMbps, string OperState, bool IsDefaultRoute);
+    int? SpeedMbps, string OperState, bool IsDefaultRoute,
+    string Role = "physical", int? Mtu = null, string? Address = null);
 
 public sealed record HostSensorSample(string Name, string Type, double ValueCelsius, double? HighCelsius, double? CriticalCelsius);
 
@@ -160,59 +172,155 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         if (File.Exists("/.dockerenv") || File.Exists("/run/.containerenv")) return false;
         try
         {
-            if (File.Exists("/proc/1/cgroup"))
-            {
-                var cg = File.ReadAllText("/proc/1/cgroup");
-                if (cg.Contains("docker", StringComparison.OrdinalIgnoreCase)
+            var cg = ReadProcText("/proc/1/cgroup");
+            if (cg is not null
+                && (cg.Contains("docker", StringComparison.OrdinalIgnoreCase)
                     || cg.Contains("containerd", StringComparison.OrdinalIgnoreCase)
-                    || cg.Contains("kubepods", StringComparison.OrdinalIgnoreCase))
-                    return false;
-            }
+                    || cg.Contains("kubepods", StringComparison.OrdinalIgnoreCase)))
+                return false;
         }
         catch { }
         return OperatingSystem.IsLinux();
     }
 
-    private bool HasHostNamespace => _isDirectHost || (_hostRoot is not null && File.Exists($"{_hostRoot}/proc/stat"));
-
-    private string ProcPath(string rel) => _hostRoot is not null && File.Exists($"{_hostRoot}/proc/{rel}")
-        ? $"{_hostRoot}/proc/{rel}"
-        : $"/proc/{rel}";
-
-    private string SysPath(string rel) => _hostRoot is not null && Directory.Exists($"{_hostRoot}/sys/{rel}")
-        ? $"{_hostRoot}/sys/{rel}"
-        : $"/sys/{rel}";
-
-    private string? HostScopedPath(string rel)
+    /// <summary>
+    /// Resolves a host-relative path (e.g. <c>"proc/1/mountinfo"</c>, <c>"sys/class/net/eno1/operstate"</c>)
+    /// through a single root-prefixing rule: <c>/{rel}</c> in DirectProc mode, <c>{_hostRoot}/{rel}</c> in
+    /// HostRoot mode, and <c>null</c> in ContainerFallback mode (unless <paramref name="allowKernelGlobalFallback"/>
+    /// is true for kernel-global procfs/sysfs counters such as <c>proc/stat</c>).
+    /// </summary>
+    public string? HostPath(string relativePath, bool allowKernelGlobalFallback = false)
     {
-        if (_isDirectHost) return $"/{rel.TrimStart('/')}";
-        if (_hostRoot is not null)
+        var rel = relativePath.TrimStart('/');
+        if (_isDirectHost) return "/" + rel;
+        if (_hostRoot is not null) return $"{_hostRoot}/{rel}";
+        return allowKernelGlobalFallback ? "/" + rel : null;
+    }
+
+    /// <summary>
+    /// Procfs/sysfs-safe text reader: streams until EOF without ever inspecting <c>FileInfo.Length</c>
+    /// or pre-allocating from <c>st_size</c> (which is 0 for procfs/sysfs virtual files).
+    /// </summary>
+    public static string? ReadProcText(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
         {
-            var p = $"{_hostRoot}/{rel.TrimStart('/')}";
-            return File.Exists(p) || Directory.Exists(p) ? p : null;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096);
+            return sr.ReadToEnd();
         }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<string> ReadProcLines(string? path)
+    {
+        var text = ReadProcText(path);
+        if (string.IsNullOrEmpty(text)) return Array.Empty<string>();
+        return text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.TrimEnd('\r'))
+            .ToArray();
+    }
+
+    private bool HasHostNamespace
+    {
+        get
+        {
+            if (_isDirectHost) return true;
+            if (_hostRoot is null) return false;
+            var p = HostPath("proc/stat");
+            return p is not null && File.Exists(p);
+        }
+    }
+
+    private string? ResolveMountsSourcePath()
+    {
+        if (!HasHostNamespace) return null;
+        var mountinfo = HostPath("proc/1/mountinfo");
+        if (!string.IsNullOrEmpty(ReadProcText(mountinfo))) return mountinfo;
+        var mounts = HostPath("proc/1/mounts");
+        if (!string.IsNullOrEmpty(ReadProcText(mounts))) return mounts;
         return null;
+    }
+
+    private (bool HasAny, string? SourcePath) ProbeSensors()
+    {
+        var thermalDir = HostPath("sys/class/thermal", allowKernelGlobalFallback: true);
+        if (thermalDir is not null && Directory.Exists(thermalDir))
+        {
+            try
+            {
+                if (Directory.EnumerateDirectories(thermalDir, "thermal_zone*").Any())
+                    return (true, thermalDir);
+            }
+            catch { }
+        }
+        var hwmonDir = HostPath("sys/class/hwmon", allowKernelGlobalFallback: true);
+        if (hwmonDir is not null && Directory.Exists(hwmonDir))
+        {
+            try
+            {
+                if (Directory.EnumerateDirectories(hwmonDir, "hwmon*").Any())
+                    return (true, hwmonDir);
+            }
+            catch { }
+        }
+        return (false, thermalDir ?? hwmonDir);
     }
 
     public HostCapabilities GetCapabilities()
     {
         var linux = OperatingSystem.IsLinux();
         var nsReason = linux && !HasHostNamespace
-            ? "Containerized without host root mount (mount host / at /host or set EHDM_HOST_ROOT)"
+            ? "Containerized without host root mount (mount host / read-only at /host and set EHDM_HOST_ROOT=/host)"
             : (!linux ? "Requires Linux /proc" : null);
+
+        var cpuPath = HostPath("proc/stat", allowKernelGlobalFallback: true);
+        var memPath = HostPath("proc/meminfo", allowKernelGlobalFallback: true);
+        var psiPath = HostPath("proc/pressure/cpu", allowKernelGlobalFallback: true);
+        var loadPath = HostPath("proc/loadavg", allowKernelGlobalFallback: true);
+        var diskPath = HostPath("proc/diskstats", allowKernelGlobalFallback: true);
+
+        var cpuOk = linux && !string.IsNullOrEmpty(ReadProcText(cpuPath));
+        var memOk = linux && !string.IsNullOrEmpty(ReadProcText(memPath));
+        var psiOk = linux && !string.IsNullOrEmpty(ReadProcText(psiPath));
+        var loadOk = linux && !string.IsNullOrEmpty(ReadProcText(loadPath));
+        var diskOk = linux && !string.IsNullOrEmpty(ReadProcText(diskPath));
+
+        var mountsPath = linux ? ResolveMountsSourcePath() : null;
+        var mountsOk = linux && HasHostNamespace && mountsPath is not null;
+        var mountsReason = !linux ? "Requires Linux /proc"
+            : !HasHostNamespace ? nsReason
+            : mountsOk ? null
+            : $"Unable to read {HostPath("proc/1/mountinfo") ?? "proc/1/mountinfo"}";
+
+        var netPath = linux && HasHostNamespace ? HostPath("proc/1/net/dev") : null;
+        var netOk = linux && HasHostNamespace && !string.IsNullOrEmpty(ReadProcText(netPath));
+        var netReason = !linux ? "Requires Linux /proc"
+            : !HasHostNamespace ? nsReason
+            : netOk ? null
+            : $"Unable to read {netPath ?? "proc/1/net/dev"}";
+
+        var (sensorsOk, sensorsPath) = linux ? ProbeSensors() : (false, null);
+
+        var identityPath = linux && HasHostNamespace ? (HostPath("etc/hostname") ?? HostPath("proc/uptime")) : null;
+        var processesPath = linux && HasHostNamespace ? HostPath("proc") : null;
 
         return new HostCapabilities(
             SourceKind,
-            CapabilityField.Create(linux && File.Exists(ProcPath("stat")), linux ? "Missing /proc/stat" : "Requires Linux /proc/stat"),
-            CapabilityField.Create(linux && File.Exists(ProcPath("meminfo")), linux ? "Missing /proc/meminfo" : "Requires Linux /proc/meminfo"),
-            CapabilityField.Create(linux && Directory.Exists(ProcPath("pressure")), linux ? "PSI not enabled in kernel" : "Requires Linux"),
-            CapabilityField.Create(linux && File.Exists(ProcPath("loadavg")), linux ? "Missing /proc/loadavg" : "Requires Linux /proc/loadavg"),
-            CapabilityField.Create(linux && File.Exists(ProcPath("diskstats")), linux ? "Missing /proc/diskstats" : "Requires Linux /proc/diskstats"),
-            CapabilityField.Create(HasHostNamespace, nsReason),
-            CapabilityField.Create(HasHostNamespace, nsReason),
-            CapabilityField.Create(linux && (Directory.Exists(SysPath("class/thermal")) || Directory.Exists(SysPath("class/hwmon"))), linux ? "No thermal/hwmon sysfs" : "Requires Linux sysfs"),
-            CapabilityField.Create(HasHostNamespace, nsReason),
-            CapabilityField.Create(HasHostNamespace, nsReason));
+            CapabilityField.Create(cpuOk, linux ? "Missing or unreadable proc/stat" : "Requires Linux /proc/stat", cpuPath),
+            CapabilityField.Create(memOk, linux ? "Missing or unreadable proc/meminfo" : "Requires Linux /proc/meminfo", memPath),
+            CapabilityField.Create(psiOk, linux ? "PSI not enabled or proc/pressure/cpu unreadable" : "Requires Linux", psiPath),
+            CapabilityField.Create(loadOk, linux ? "Missing or unreadable proc/loadavg" : "Requires Linux /proc/loadavg", loadPath),
+            CapabilityField.Create(diskOk, linux ? "Missing or unreadable proc/diskstats" : "Requires Linux /proc/diskstats", diskPath),
+            CapabilityField.Create(mountsOk, mountsReason, mountsPath ?? HostPath("proc/1/mountinfo")),
+            CapabilityField.Create(netOk, netReason, netPath),
+            CapabilityField.Create(sensorsOk, linux ? "No thermal_zone or hwmon devices under sysfs" : "Requires Linux sysfs", sensorsPath),
+            CapabilityField.Create(linux && HasHostNamespace, nsReason, identityPath),
+            CapabilityField.Create(linux && HasHostNamespace, nsReason, processesPath));
     }
 
     public Task<HostMetricsSample> SampleAsync(long hostId, CancellationToken ct)
@@ -245,13 +353,10 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
             if (caps.Sensors.Available) sensors = ParseSensors();
 
             // Strict correctness rule: never substitute container-relative values for host-namespace-scoped metrics.
-            if (HasHostNamespace)
-            {
-                mounts = ParseMounts();
-                network = ParseNetwork(elapsedSec);
-                identity = ParseIdentity();
-                processes = ParseProcesses(mem?.TotalBytes ?? 0);
-            }
+            if (caps.Mounts.Available) mounts = ParseMounts();
+            if (caps.Network.Available) network = ParseNetwork(elapsedSec);
+            if (caps.Identity.Available) identity = ParseIdentity();
+            if (caps.Processes.Available) processes = ParseProcesses(mem?.TotalBytes ?? 0);
 
             _delta.Timestamp = now;
         }
@@ -304,7 +409,8 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     {
         try
         {
-            var lines = File.ReadAllLines(ProcPath("stat"));
+            var lines = ReadProcLines(HostPath("proc/stat", allowKernelGlobalFallback: true));
+            if (lines.Count == 0) return null;
             long[]? totalCurr = null;
             var perCore = new List<HostCpuCoreSample>();
             var newCounters = new Dictionary<string, long[]>(StringComparer.Ordinal);
@@ -372,7 +478,8 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     {
         try
         {
-            var lines = File.ReadAllLines(ProcPath("cpuinfo"));
+            var lines = ReadProcLines(HostPath("proc/cpuinfo", allowKernelGlobalFallback: true));
+            if (lines.Count == 0) return (1, Environment.ProcessorCount, null, null);
             int logical = 0;
             string? model = null;
             double? mhz = null;
@@ -397,8 +504,10 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     {
         try
         {
+            var lines = ReadProcLines(HostPath("proc/meminfo", allowKernelGlobalFallback: true));
+            if (lines.Count == 0) return null;
             var map = new Dictionary<string, long>(StringComparer.Ordinal);
-            foreach (var line in File.ReadLines(ProcPath("meminfo")))
+            foreach (var line in lines)
             {
                 var idx = line.IndexOf(':');
                 if (idx <= 0) continue;
@@ -430,11 +539,12 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     {
         try
         {
-            static (double? Some10, double? Some60, double? Full10) ReadPsi(string path)
+            static (double? Some10, double? Some60, double? Full10) ReadPsi(string? path)
             {
-                if (!File.Exists(path)) return (null, null, null);
+                var lines = ReadProcLines(path);
+                if (lines.Count == 0) return (null, null, null);
                 double? s10 = null, s60 = null, f10 = null;
-                foreach (var line in File.ReadLines(path))
+                foreach (var line in lines)
                 {
                     var isSome = line.StartsWith("some ", StringComparison.Ordinal);
                     var isFull = line.StartsWith("full ", StringComparison.Ordinal);
@@ -451,9 +561,9 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 return (s10, s60, f10);
             }
 
-            var cpu = ReadPsi(ProcPath("pressure/cpu"));
-            var mem = ReadPsi(ProcPath("pressure/memory"));
-            var io = ReadPsi(ProcPath("pressure/io"));
+            var cpu = ReadPsi(HostPath("proc/pressure/cpu", allowKernelGlobalFallback: true));
+            var mem = ReadPsi(HostPath("proc/pressure/memory", allowKernelGlobalFallback: true));
+            var io = ReadPsi(HostPath("proc/pressure/io", allowKernelGlobalFallback: true));
             return new HostPressureSample(cpu.Some10, cpu.Some60, mem.Some10, mem.Full10, io.Some10, io.Full10);
         }
         catch { return null; }
@@ -463,7 +573,9 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     {
         try
         {
-            var raw = File.ReadAllText(ProcPath("loadavg")).Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var text = ReadProcText(HostPath("proc/loadavg", allowKernelGlobalFallback: true));
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            var raw = text.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (raw.Length < 4) return null;
             double.TryParse(raw[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var l1);
             double.TryParse(raw[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var l5);
@@ -472,9 +584,9 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
             int.TryParse(thr.ElementAtOrDefault(0), out var running);
             int.TryParse(thr.ElementAtOrDefault(1), out var total);
             var pidMax = 32768;
-            var pidMaxPath = ProcPath("sys/kernel/pid_max");
-            if (File.Exists(pidMaxPath))
-                int.TryParse(File.ReadAllText(pidMaxPath).Trim(), out pidMax);
+            var pidMaxText = ReadProcText(HostPath("proc/sys/kernel/pid_max", allowKernelGlobalFallback: true));
+            if (!string.IsNullOrWhiteSpace(pidMaxText))
+                int.TryParse(pidMaxText.Trim(), out pidMax);
             return new HostLoadSample(l1, l5, l15, running, total, pidMax);
         }
         catch { return null; }
@@ -484,9 +596,11 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     {
         try
         {
+            var lines = ReadProcLines(HostPath("proc/diskstats", allowKernelGlobalFallback: true));
+            if (lines.Count == 0) return null;
             var result = new List<HostDiskIoSample>();
             var next = new Dictionary<string, (long Reads, long Writes, long ReadSectors, long WriteSectors, long IoMs, long WeightedMs)>(StringComparer.Ordinal);
-            foreach (var line in File.ReadLines(ProcPath("diskstats")))
+            foreach (var line in lines)
             {
                 var p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (p.Length < 14) continue;
@@ -534,30 +648,152 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         catch { return null; }
     }
 
+    private static readonly HashSet<string> DroppedFsTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "tmpfs", "devtmpfs",
+        "overlay", "shm", "autofs", "securityfs", "debugfs", "tracefs", "pstore", "bpf",
+        "configfs", "fusectl", "hugetlbfs", "rpc_pipefs", "nsfs", "ramfs", "squashfs",
+        "binfmt_misc", "efivarfs", "fuse.lxcfs", "fuse.portal", "sunrpc", "selinuxfs"
+    };
+
+    private static readonly HashSet<string> AllowedFsTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ext4", "ext3", "ext2", "xfs", "btrfs", "zfs", "vfat", "exfat",
+        "ntfs", "ntfs3", "nfs", "nfs4", "cifs", "smb3", "f2fs", "fuseblk"
+    };
+
+    public static string UnescapeMountField(string raw)
+    {
+        if (string.IsNullOrEmpty(raw) || !raw.Contains('\\')) return raw;
+        var sb = new StringBuilder(raw.Length);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            if (raw[i] == '\\' && i + 3 < raw.Length
+                && raw[i + 1] is >= '0' and <= '7'
+                && raw[i + 2] is >= '0' and <= '7'
+                && raw[i + 3] is >= '0' and <= '7')
+            {
+                var oct = ((raw[i + 1] - '0') << 6) | ((raw[i + 2] - '0') << 3) | (raw[i + 3] - '0');
+                sb.Append((char)oct);
+                i += 3;
+            }
+            else
+            {
+                sb.Append(raw[i]);
+            }
+        }
+        return sb.ToString();
+    }
+
+    public sealed record ParsedMountEntry(string MountPoint, string Source, string FsType, string Options, string MajorMinor);
+
+    public static IReadOnlyList<ParsedMountEntry> ParseMountInfoLines(IEnumerable<string> lines)
+    {
+        var entries = new List<ParsedMountEntry>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var line in lines)
+        {
+            var p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length < 10) continue;
+            var sep = Array.IndexOf(p, "-");
+            if (sep < 6 || sep + 2 >= p.Length) continue;
+
+            var majorMinor = p[2];
+            var mnt = UnescapeMountField(p[4]);
+            var opts = p[5];
+            var fstype = p[sep + 1];
+            var source = UnescapeMountField(p[sep + 2]);
+
+            if (!ShouldIncludeMount(fstype, source)) continue;
+            if (!seen.Add(mnt)) continue;
+            entries.Add(new ParsedMountEntry(mnt, source, fstype, opts, majorMinor));
+        }
+        return entries;
+    }
+
+    public static IReadOnlyList<ParsedMountEntry> ParseProcMountsLines(IEnumerable<string> lines)
+    {
+        var entries = new List<ParsedMountEntry>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var line in lines)
+        {
+            var p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length < 4) continue;
+            var source = UnescapeMountField(p[0]);
+            var mnt = UnescapeMountField(p[1]);
+            var fstype = p[2];
+            var opts = p[3];
+
+            if (!ShouldIncludeMount(fstype, source)) continue;
+            if (!seen.Add(mnt)) continue;
+            entries.Add(new ParsedMountEntry(mnt, source, fstype, opts, ""));
+        }
+        return entries;
+    }
+
+    private static bool ShouldIncludeMount(string fstype, string source)
+    {
+        if (DroppedFsTypes.Contains(fstype) || fstype.StartsWith("cgroup", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (AllowedFsTypes.Contains(fstype)) return true;
+        return source.StartsWith("/dev/", StringComparison.Ordinal);
+    }
+
     private IReadOnlyList<HostMountSample>? ParseMounts()
     {
-        var mountsPath = HostScopedPath("/proc/mounts");
-        if (mountsPath is null) return null;
+        var mountInfoPath = HostPath("proc/1/mountinfo");
+        var mountInfoLines = ReadProcLines(mountInfoPath);
+        IReadOnlyList<ParsedMountEntry> parsed;
+        if (mountInfoLines.Count > 0)
+        {
+            parsed = ParseMountInfoLines(mountInfoLines);
+        }
+        else
+        {
+            var mountsLines = ReadProcLines(HostPath("proc/1/mounts"));
+            if (mountsLines.Count == 0) return null;
+            parsed = ParseProcMountsLines(mountsLines);
+        }
+
         try
         {
-            var seenDevs = new HashSet<string>(StringComparer.Ordinal);
-            var list = new List<HostMountSample>();
-            var allowedFs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            var list = new List<HostMountSample>(parsed.Count);
+            foreach (var entry in parsed)
             {
-                "ext4", "ext3", "ext2", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs", "nfs", "nfs4", "cifs", "smb3", "f2fs"
-            };
-            foreach (var line in File.ReadLines(mountsPath))
-            {
-                var p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (p.Length < 3) continue;
-                var dev = p[0];
-                var mnt = p[1];
-                var fstype = p[2];
-                if (!allowedFs.Contains(fstype)) continue;
-                if (!seenDevs.Add(dev + "@" + mnt)) continue;
-                var probePath = _hostRoot is not null ? $"{_hostRoot}{(mnt == "/" ? "" : mnt)}" : mnt;
-                if (!Directory.Exists(probePath)) continue;
-                if (StatVfs(probePath, out var st) != 0 || st.f_blocks == 0) continue;
+                var probePath = _hostRoot is not null
+                    ? (entry.MountPoint == "/" ? _hostRoot : $"{_hostRoot}{entry.MountPoint}")
+                    : entry.MountPoint;
+
+                if (!Directory.Exists(probePath))
+                {
+                    list.Add(new HostMountSample(
+                        entry.MountPoint, entry.Source, entry.FsType,
+                        0, 0, 0, 0, 0, false, false,
+                        entry.Options, entry.MajorMinor,
+                        Usage: null, UsageReason: $"Mount path not accessible at {probePath}"));
+                    continue;
+                }
+
+                if (StatVfs(probePath, out var st) != 0)
+                {
+                    var errno = Marshal.GetLastPInvokeError();
+                    list.Add(new HostMountSample(
+                        entry.MountPoint, entry.Source, entry.FsType,
+                        0, 0, 0, 0, 0, false, false,
+                        entry.Options, entry.MajorMinor,
+                        Usage: null, UsageReason: $"statvfs failed (errno {errno})"));
+                    continue;
+                }
+
+                if (st.f_blocks == 0)
+                {
+                    list.Add(new HostMountSample(
+                        entry.MountPoint, entry.Source, entry.FsType,
+                        0, 0, 0, 0, 0, false, false,
+                        entry.Options, entry.MajorMinor,
+                        Usage: null, UsageReason: "statvfs reported 0 blocks"));
+                    continue;
+                }
 
                 var bsize = st.f_frsize > 0 ? st.f_frsize : st.f_bsize;
                 var size = (long)(st.f_blocks * bsize);
@@ -566,40 +802,79 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 var used = Math.Max(0, size - free);
                 var denom = used + avail;
                 var usedPct = denom > 0 ? Math.Round(used * 100.0 / denom, 2) : 0;
-                var inodePct = st.f_files > 0 ? Math.Round((st.f_files - st.f_ffree) * 100.0 / st.f_files, 2) : 0;
-                list.Add(new HostMountSample(mnt, dev, fstype, size, used, avail, usedPct, inodePct, usedPct >= 85, usedPct >= 92));
+                var inodesTotal = (long)st.f_files;
+                var inodesUsed = (long)(st.f_files >= st.f_ffree ? st.f_files - st.f_ffree : 0);
+                var inodePct = st.f_files > 0 ? Math.Round(inodesUsed * 100.0 / st.f_files, 2) : 0;
+                var usage = new HostMountUsage(size, used, avail, usedPct, inodesTotal, inodesUsed, inodePct);
+
+                list.Add(new HostMountSample(
+                    entry.MountPoint, entry.Source, entry.FsType,
+                    size, used, avail, usedPct, inodePct,
+                    usedPct >= 85, usedPct >= 92,
+                    entry.Options, entry.MajorMinor,
+                    usage, UsageReason: null));
             }
             return list;
         }
         catch { return null; }
     }
 
+    public static string ClassifyInterfaceRole(string iface, string? sysNetDir = null)
+    {
+        if (string.Equals(iface, "lo", StringComparison.Ordinal)) return "loopback";
+        if (iface.StartsWith("veth", StringComparison.Ordinal)) return "veth";
+        if (iface.StartsWith("docker", StringComparison.Ordinal)
+            || iface.StartsWith("podman", StringComparison.Ordinal)
+            || iface.StartsWith("cni", StringComparison.Ordinal)
+            || iface.StartsWith("flannel", StringComparison.Ordinal)
+            || iface.StartsWith("cali", StringComparison.Ordinal)
+            || iface.StartsWith("cilium", StringComparison.Ordinal)
+            || string.Equals(iface, "hassio", StringComparison.Ordinal))
+            return "container";
+        if (iface.StartsWith("br-", StringComparison.Ordinal)
+            || iface.StartsWith("virbr", StringComparison.Ordinal)
+            || iface.StartsWith("vmbr", StringComparison.Ordinal)
+            || (sysNetDir is not null && Directory.Exists(Path.Combine(sysNetDir, "bridge"))))
+            return "bridge";
+        if (sysNetDir is not null && Directory.Exists(Path.Combine(sysNetDir, "device")))
+            return "physical";
+        if (iface.StartsWith("en", StringComparison.Ordinal)
+            || iface.StartsWith("eth", StringComparison.Ordinal)
+            || iface.StartsWith("wl", StringComparison.Ordinal)
+            || iface.StartsWith("ww", StringComparison.Ordinal)
+            || iface.StartsWith("bond", StringComparison.Ordinal))
+            return "physical";
+        return "bridge";
+    }
+
     private IReadOnlyList<HostNetworkSample>? ParseNetwork(double elapsedSec)
     {
-        var netDevPath = HostScopedPath("/proc/net/dev");
-        if (netDevPath is null) return null;
+        // IMPORTANT: /proc/net is a symlink to self/net (the container's network namespace).
+        // Reading proc/1/net/dev reads PID 1's (the host's) network namespace.
+        var netDevPath = HostPath("proc/1/net/dev");
+        var lines = ReadProcLines(netDevPath);
+        if (lines.Count <= 2) return null;
         try
         {
             var defaultIface = ReadDefaultRouteInterface();
             var list = new List<HostNetworkSample>();
             var next = new Dictionary<string, (long RxBytes, long TxBytes, long RxPkts, long TxPkts)>(StringComparer.Ordinal);
-            foreach (var line in File.ReadLines(netDevPath).Skip(2))
+            foreach (var line in lines.Skip(2))
             {
                 var colon = line.IndexOf(':');
                 if (colon <= 0) continue;
                 var iface = line[..colon].Trim();
-                if (iface == "lo" || iface.StartsWith("veth", StringComparison.Ordinal)) continue;
                 var p = line[(colon + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (p.Length < 12) continue;
 
-                long.TryParse(p[0], out var rxBytes);
-                long.TryParse(p[1], out var rxPkts);
-                long.TryParse(p[2], out var rxErr);
-                long.TryParse(p[3], out var rxDrop);
-                long.TryParse(p[8], out var txBytes);
-                long.TryParse(p[9], out var txPkts);
-                long.TryParse(p[10], out var txErr);
-                long.TryParse(p[11], out var txDrop);
+                long.TryParse(p[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var rxBytes);
+                long.TryParse(p[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var rxPkts);
+                long.TryParse(p[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var rxErr);
+                long.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var rxDrop);
+                long.TryParse(p[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out var txBytes);
+                long.TryParse(p[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out var txPkts);
+                long.TryParse(p[10], NumberStyles.Integer, CultureInfo.InvariantCulture, out var txErr);
+                long.TryParse(p[11], NumberStyles.Integer, CultureInfo.InvariantCulture, out var txDrop);
 
                 next[iface] = (rxBytes, txBytes, rxPkts, txPkts);
                 double rxBps = 0, txBps = 0, rxPps = 0, txPps = 0;
@@ -613,20 +888,26 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
 
                 var oper = "unknown";
                 int? speed = null;
-                var sysNet = HostScopedPath($"/sys/class/net/{iface}");
-                if (sysNet is not null)
+                int? mtu = null;
+                string? address = null;
+                var sysNet = HostPath($"sys/class/net/{iface}");
+                if (sysNet is not null && Directory.Exists(sysNet))
                 {
-                    try { oper = File.ReadAllText(Path.Combine(sysNet, "operstate")).Trim(); } catch { }
-                    try
-                    {
-                        if (int.TryParse(File.ReadAllText(Path.Combine(sysNet, "speed")).Trim(), out var sp) && sp > 0)
-                            speed = sp;
-                    }
-                    catch { }
+                    var operText = ReadProcText(Path.Combine(sysNet, "operstate"))?.Trim();
+                    if (!string.IsNullOrEmpty(operText)) oper = operText;
+                    var speedText = ReadProcText(Path.Combine(sysNet, "speed"))?.Trim();
+                    if (int.TryParse(speedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sp) && sp > 0)
+                        speed = sp;
+                    var mtuText = ReadProcText(Path.Combine(sysNet, "mtu"))?.Trim();
+                    if (int.TryParse(mtuText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var m) && m > 0)
+                        mtu = m;
+                    var addrText = ReadProcText(Path.Combine(sysNet, "address"))?.Trim();
+                    if (!string.IsNullOrEmpty(addrText)) address = addrText;
                 }
 
+                var role = ClassifyInterfaceRole(iface, sysNet);
                 list.Add(new HostNetworkSample(iface, rxBps, txBps, rxPps, txPps, rxErr, txErr, rxDrop, txDrop, speed, oper,
-                    string.Equals(iface, defaultIface, StringComparison.Ordinal)));
+                    string.Equals(iface, defaultIface, StringComparison.Ordinal), role, mtu, address));
             }
             _delta.NetCounters = next;
             return list;
@@ -636,17 +917,19 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
 
     private string? ReadDefaultRouteInterface()
     {
-        var routePath = HostScopedPath("/proc/net/route");
-        if (routePath is null) return null;
-        try
+        var routeLines = ReadProcLines(HostPath("proc/1/net/route"));
+        foreach (var line in routeLines.Skip(1))
         {
-            foreach (var line in File.ReadLines(routePath).Skip(1))
-            {
-                var p = line.Split('\t', StringSplitOptions.RemoveEmptyEntries);
-                if (p.Length >= 2 && p[1] == "00000000") return p[0].Trim();
-            }
+            var p = line.Split(new[] { '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length >= 2 && p[1] == "00000000") return p[0].Trim();
         }
-        catch { }
+        var ipv6Lines = ReadProcLines(HostPath("proc/1/net/ipv6_route"));
+        foreach (var line in ipv6Lines)
+        {
+            var p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length >= 10 && p[0] == "00000000000000000000000000000000" && p[1] == "00" && p[9] != "lo")
+                return p[9].Trim();
+        }
         return null;
     }
 
@@ -655,34 +938,38 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         var list = new List<HostSensorSample>();
         try
         {
-            var thermalDir = SysPath("class/thermal");
-            if (Directory.Exists(thermalDir))
+            var thermalDir = HostPath("sys/class/thermal", allowKernelGlobalFallback: true);
+            if (thermalDir is not null && Directory.Exists(thermalDir))
             {
                 foreach (var dir in Directory.GetDirectories(thermalDir, "thermal_zone*"))
                 {
-                    var tempFile = Path.Combine(dir, "temp");
-                    if (!File.Exists(tempFile)) continue;
-                    if (!double.TryParse(File.ReadAllText(tempFile).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var milli))
+                    var tempRaw = ReadProcText(Path.Combine(dir, "temp"))?.Trim();
+                    if (tempRaw is null || !double.TryParse(tempRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var milli))
                         continue;
-                    var typeFile = Path.Combine(dir, "type");
-                    var name = File.Exists(typeFile) ? File.ReadAllText(typeFile).Trim() : Path.GetFileName(dir);
+                    var name = ReadProcText(Path.Combine(dir, "type"))?.Trim();
+                    if (string.IsNullOrEmpty(name)) name = Path.GetFileName(dir);
                     list.Add(new HostSensorSample(name, "thermal", Math.Round(milli / 1000.0, 1), null, null));
                 }
             }
-            var hwmonDir = SysPath("class/hwmon");
-            if (Directory.Exists(hwmonDir))
+            var hwmonDir = HostPath("sys/class/hwmon", allowKernelGlobalFallback: true);
+            if (hwmonDir is not null && Directory.Exists(hwmonDir))
             {
                 foreach (var dir in Directory.GetDirectories(hwmonDir, "hwmon*"))
                 {
-                    var chipName = File.Exists(Path.Combine(dir, "name")) ? File.ReadAllText(Path.Combine(dir, "name")).Trim() : Path.GetFileName(dir);
+                    var chipName = ReadProcText(Path.Combine(dir, "name"))?.Trim();
+                    if (string.IsNullOrEmpty(chipName)) chipName = Path.GetFileName(dir);
                     foreach (var input in Directory.GetFiles(dir, "temp*_input"))
                     {
-                        if (!double.TryParse(File.ReadAllText(input).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var milli))
+                        var valRaw = ReadProcText(input)?.Trim();
+                        if (valRaw is null || !double.TryParse(valRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var milli))
                             continue;
                         var prefix = input[..^"_input".Length];
-                        var lbl = File.Exists(prefix + "_label") ? File.ReadAllText(prefix + "_label").Trim() : Path.GetFileName(prefix);
-                        double? high = File.Exists(prefix + "_max") && double.TryParse(File.ReadAllText(prefix + "_max").Trim(), out var mx) ? Math.Round(mx / 1000.0, 1) : null;
-                        double? crit = File.Exists(prefix + "_crit") && double.TryParse(File.ReadAllText(prefix + "_crit").Trim(), out var cr) ? Math.Round(cr / 1000.0, 1) : null;
+                        var lbl = ReadProcText(prefix + "_label")?.Trim();
+                        if (string.IsNullOrEmpty(lbl)) lbl = Path.GetFileName(prefix);
+                        var maxRaw = ReadProcText(prefix + "_max")?.Trim();
+                        double? high = maxRaw is not null && double.TryParse(maxRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var mx) ? Math.Round(mx / 1000.0, 1) : null;
+                        var critRaw = ReadProcText(prefix + "_crit")?.Trim();
+                        double? crit = critRaw is not null && double.TryParse(critRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out var cr) ? Math.Round(cr / 1000.0, 1) : null;
                         list.Add(new HostSensorSample($"{chipName}:{lbl}", "hwmon", Math.Round(milli / 1000.0, 1), high, crit));
                     }
                 }
@@ -697,27 +984,24 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         try
         {
             long uptimeSec = 0;
-            if (File.Exists(ProcPath("uptime")))
+            var upText = ReadProcText(HostPath("proc/uptime", allowKernelGlobalFallback: true));
+            if (!string.IsNullOrWhiteSpace(upText))
             {
-                var upRaw = File.ReadAllText(ProcPath("uptime")).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                var upRaw = upText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (upRaw.Length > 0 && double.TryParse(upRaw[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var u))
                     uptimeSec = (long)u;
             }
-            var kernel = File.Exists(ProcPath("sys/kernel/osrelease")) ? File.ReadAllText(ProcPath("sys/kernel/osrelease")).Trim() : null;
-            var hostnamePath = HostScopedPath("/etc/hostname");
-            var hostname = hostnamePath is not null ? File.ReadAllText(hostnamePath).Trim() : (_isDirectHost ? Environment.MachineName : null);
+            var kernel = ReadProcText(HostPath("proc/sys/kernel/osrelease", allowKernelGlobalFallback: true))?.Trim();
+            var hostname = ReadProcText(HostPath("etc/hostname"))?.Trim();
+            if (string.IsNullOrEmpty(hostname) && _isDirectHost) hostname = Environment.MachineName;
 
             string? distro = null;
-            var osRelease = HostScopedPath("/etc/os-release");
-            if (osRelease is not null)
+            foreach (var l in ReadProcLines(HostPath("etc/os-release")))
             {
-                foreach (var l in File.ReadLines(osRelease))
+                if (l.StartsWith("PRETTY_NAME=", StringComparison.Ordinal))
                 {
-                    if (l.StartsWith("PRETTY_NAME=", StringComparison.Ordinal))
-                    {
-                        distro = l["PRETTY_NAME=".Length..].Trim().Trim('"');
-                        break;
-                    }
+                    distro = l["PRETTY_NAME=".Length..].Trim().Trim('"');
+                    break;
                 }
             }
             var bootTime = uptimeSec > 0 ? DateTimeOffset.UtcNow.AddSeconds(-uptimeSec) : (DateTimeOffset?)null;
@@ -728,8 +1012,8 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
 
     private IReadOnlyList<HostProcessSample>? ParseProcesses(long totalMemBytes)
     {
-        var procRoot = HostScopedPath("/proc");
-        if (procRoot is null) return null;
+        var procRoot = HostPath("proc");
+        if (procRoot is null || !Directory.Exists(procRoot)) return null;
         try
         {
             var uidMap = ReadPasswdUsers();
@@ -743,7 +1027,8 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 if (!int.TryParse(Path.GetFileName(dir), out var pid)) continue;
                 try
                 {
-                    var statRaw = File.ReadAllText(Path.Combine(dir, "stat"));
+                    var statRaw = ReadProcText(Path.Combine(dir, "stat"));
+                    if (string.IsNullOrEmpty(statRaw)) continue;
                     var lp = statRaw.IndexOf('(');
                     var rp = statRaw.LastIndexOf(')');
                     if (lp < 0 || rp <= lp) continue;
@@ -769,17 +1054,13 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                     var memPct = totalMemBytes > 0 ? Math.Round(rssBytes * 100.0 / totalMemBytes, 2) : 0;
 
                     var user = "root";
-                    var statusPath = Path.Combine(dir, "status");
-                    if (File.Exists(statusPath))
+                    foreach (var sl in ReadProcLines(Path.Combine(dir, "status")))
                     {
-                        foreach (var sl in File.ReadLines(statusPath))
-                        {
-                            if (!sl.StartsWith("Uid:", StringComparison.Ordinal)) continue;
-                            var uidStr = sl[4..].Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                            if (uidStr is not null && uidMap.TryGetValue(uidStr, out var uname)) user = uname;
-                            else if (uidStr is not null) user = uidStr;
-                            break;
-                        }
+                        if (!sl.StartsWith("Uid:", StringComparison.Ordinal)) continue;
+                        var uidStr = sl[4..].Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                        if (uidStr is not null && uidMap.TryGetValue(uidStr, out var uname)) user = uname;
+                        else if (uidStr is not null) user = uidStr;
+                        break;
                     }
 
                     list.Add(new HostProcessSample(pid, ppid, name, user, state, cpuPct, memPct, rssBytes, threads, startTicks));
@@ -795,17 +1076,11 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     private Dictionary<string, string> ReadPasswdUsers()
     {
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        var path = HostScopedPath("/etc/passwd");
-        if (path is null) return map;
-        try
+        foreach (var l in ReadProcLines(HostPath("etc/passwd")))
         {
-            foreach (var l in File.ReadLines(path))
-            {
-                var p = l.Split(':');
-                if (p.Length >= 3) map[p[2]] = p[0];
-            }
+            var p = l.Split(':');
+            if (p.Length >= 3) map[p[2]] = p[0];
         }
-        catch { }
         return map;
     }
 }
@@ -866,6 +1141,7 @@ public sealed class HostMetricsCollector : BackgroundService
     private readonly ConcurrentDictionary<long, DateTimeOffset> _lastAlertNotify = new();
 
     private readonly string? _hostRoot;
+    private readonly LinuxProcHostSource _localSource;
 
     public HostMetricsCollector(DockerClientFactory docker, SqliteWalStore store, IEventNotifier notifier,
         ILogger<HostMetricsCollector> log)
@@ -881,18 +1157,26 @@ public sealed class HostMetricsCollector : BackgroundService
         else if (Directory.Exists("/host/proc"))
             _hostRoot = "/host";
 
-        var probe = new LinuxProcHostSource(_hostRoot);
-        _log.LogInformation("Host metrics collector initialized: local source kind = {SourceKind} (hostRoot={HostRoot}).",
-            probe.SourceKind, _hostRoot ?? "<none>");
+        _localSource = new LinuxProcHostSource(_hostRoot);
+        var bootSample = _localSource.SampleAsync(0, CancellationToken.None).GetAwaiter().GetResult();
+        RecordSample(0, bootSample);
+        var rootLabel = _localSource.SourceKind == "DirectProc" ? "/" : (_hostRoot ?? "none");
+        _log.LogInformation(
+            "Host metrics source: {SourceKind} ({HostRoot}) — mounts={Mounts} net={Net} sensors={Sensors}",
+            _localSource.SourceKind,
+            rootLabel,
+            bootSample.Mounts?.Count ?? 0,
+            bootSample.Network?.Count ?? 0,
+            bootSample.Sensors?.Count ?? 0);
     }
 
     public IHostMetricsSource GetSourceFor(DockerHost? host, DockerSocketClient? client)
     {
-        var id = host?.Id ?? 0;
+        if (host is null || host.Kind == DockerHostKind.UnixSocket)
+            return _localSource;
+        var id = host.Id;
         return _sources.GetOrAdd(id, _ =>
         {
-            if (host is null || host.Kind == DockerHostKind.UnixSocket)
-                return new LinuxProcHostSource(_hostRoot);
             if (host.Kind == DockerHostKind.AgentMtls && client is not null)
                 return new AgentHostMetricsSource(host, client);
             return new UnavailableHostSource($"Host '{host.Name}' ({host.Kind}) does not expose host metrics.");
@@ -905,15 +1189,28 @@ public sealed class HostMetricsCollector : BackgroundService
         lock (ring) { return ring.Last?.Value; }
     }
 
+    private async Task<long> ResolveTargetHostIdAsync(long? hostId, CancellationToken ct)
+    {
+        if (hostId.HasValue && hostId.Value > 0) return hostId.Value;
+        try
+        {
+            var hosts = await _store.GetDockerHostsAsync(ct).ConfigureAwait(false);
+            var local = hosts.FirstOrDefault(h => h.Enabled && h.Kind == DockerHostKind.UnixSocket);
+            if (local is not null) return local.Id;
+        }
+        catch { }
+        return 0;
+    }
+
     public async Task<HostMetricsSample> SampleOnceAsync(long? hostId, CancellationToken ct)
     {
-        var targetId = hostId ?? 0;
+        var targetId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
         if (GetLatest(targetId) is { } cached && (DateTimeOffset.UtcNow - cached.TimestampUtc).TotalSeconds < 2.5)
             return cached;
 
         DockerHost? host = targetId > 0 ? await _store.GetDockerHostByIdAsync(targetId, ct).ConfigureAwait(false) : null;
         DockerSocketClient? client = null;
-        if (host is not null)
+        if (host is not null && host.Kind == DockerHostKind.AgentMtls)
         {
             try { client = await _docker.GetAsync(host.Id, ct).ConfigureAwait(false); } catch { }
         }
@@ -925,10 +1222,10 @@ public sealed class HostMetricsCollector : BackgroundService
 
     public async Task<HostCapabilities> GetCapabilitiesAsync(long? hostId, CancellationToken ct)
     {
-        var targetId = hostId ?? 0;
+        var targetId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
         DockerHost? host = targetId > 0 ? await _store.GetDockerHostByIdAsync(targetId, ct).ConfigureAwait(false) : null;
         DockerSocketClient? client = null;
-        if (host is not null)
+        if (host is not null && host.Kind == DockerHostKind.AgentMtls)
         {
             try { client = await _docker.GetAsync(host.Id, ct).ConfigureAwait(false); } catch { }
         }
@@ -937,24 +1234,25 @@ public sealed class HostMetricsCollector : BackgroundService
 
     public async Task<IReadOnlyList<HostHistoryPoint>> GetHistoryAsync(long hostId, string range, CancellationToken ct)
     {
+        var targetId = await ResolveTargetHostIdAsync(hostId == 0 ? null : hostId, ct).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow;
         List<HostMetricsSample> raw;
         if (range == "10m")
         {
-            raw = GetRingSnapshot(hostId, now.AddMinutes(-10));
+            raw = GetRingSnapshot(targetId, now.AddMinutes(-10));
         }
         else if (range == "1h")
         {
-            var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", hostId, now.AddHours(-1), ct).ConfigureAwait(false);
-            raw = from10s.Count > 0 ? from10s : GetRingSnapshot(hostId, now.AddHours(-1));
+            var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddHours(-1), ct).ConfigureAwait(false);
+            raw = from10s.Count > 0 ? from10s : GetRingSnapshot(targetId, now.AddHours(-1));
         }
         else if (range == "24h")
         {
-            raw = await _store.QueryHostSamplesAsync("host_samples_10s", hostId, now.AddHours(-24), ct).ConfigureAwait(false);
+            raw = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddHours(-24), ct).ConfigureAwait(false);
         }
         else
         {
-            raw = await _store.QueryHostSamplesAsync("host_samples_1m", hostId, now.AddDays(-7), ct).ConfigureAwait(false);
+            raw = await _store.QueryHostSamplesAsync("host_samples_1m", targetId, now.AddDays(-7), ct).ConfigureAwait(false);
         }
         return Downsample(raw, 360);
     }
@@ -1026,12 +1324,19 @@ public sealed class HostMetricsCollector : BackgroundService
             mems.Count > 0 ? Math.Round(mems.Average(m => m.UsedPercent), 2) : null,
             mems.Count > 0 ? Math.Round(mems.Average(m => m.SwapPercent), 2) : null,
             loads.Count > 0 ? Math.Round(loads.Average(l => l.Load1), 2) : null,
-            nets.Count > 0 ? Math.Round(nets.Average(n => n.Sum(x => x.RxBps)), 1) : null,
-            nets.Count > 0 ? Math.Round(nets.Average(n => n.Sum(x => x.TxBps)), 1) : null,
+            nets.Count > 0 ? Math.Round(nets.Average(n => PrimaryNetRates(n).Rx), 1) : null,
+            nets.Count > 0 ? Math.Round(nets.Average(n => PrimaryNetRates(n).Tx), 1) : null,
             disks.Count > 0 ? Math.Round(disks.Average(d => d.Sum(x => x.ReadBps)), 1) : null,
             disks.Count > 0 ? Math.Round(disks.Average(d => d.Sum(x => x.WriteBps)), 1) : null,
             psis.Count > 0 ? Math.Round(psis.Average(), 2) : null,
             temps.Count > 0 ? Math.Round(temps.Average(), 1) : null);
+    }
+
+    private static (double Rx, double Tx) PrimaryNetRates(IReadOnlyList<HostNetworkSample> list)
+    {
+        var physical = list.Where(x => x.Role == "physical").ToList();
+        var subset = physical.Count > 0 ? physical : list.Where(x => x.Role != "loopback").ToList();
+        return (subset.Sum(x => x.RxBps), subset.Sum(x => x.TxBps));
     }
 
     private List<HostMetricsSample> GetRingSnapshot(long hostId, DateTimeOffset since)

@@ -200,6 +200,7 @@ All values are optional except `DOCKER_GID`. They are read from `.env` (gitignor
 | `EHDM_PORTAL_DOMAIN` | `dock.lan` | Portal hostname; drives the certificate SANs and app URLs |
 | `EHDM_LAN_IP` | `10.10.1.1` | Host LAN IP, added to the certificate SANs |
 | `EHDM_DATA_DIR` | `/data` | Data directory (database, stacks, certs, vault key) |
+| `EHDM_HOST_ROOT` | `/host` | Path to the read-only host root bind mount for Host Monitor (any mounted path, or empty for auto-detect `/host`; see [`docs/host-metrics.md`](docs/host-metrics.md)) |
 | `EHDM_HTTP_PORT` | `80` | HTTP listen port |
 | `EHDM_PORTAL_PORT` | `443` | Portal/reverse-proxy listen port |
 | `EHDM_ADMIN_PORT` | `8443` | Admin/mTLS listen port |

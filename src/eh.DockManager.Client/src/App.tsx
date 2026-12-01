@@ -3455,7 +3455,10 @@ function MonitorView({
   const [tab, setTab] = useState<'cpu' | 'memory' | 'disk' | 'network' | 'sensors' | 'processes' | 'containers'>('cpu');
   const [paused, setPaused] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.monitor', 2);
-  const [procSort, setProcSort] = useState<'cpu' | 'mem' | 'threads'>('cpu');
+  const [procSort, setProcSort] = useState<'name' | 'pid' | 'user' | 'cpu' | 'mem' | 'rss' | 'threads'>('name');
+  const [procSortDir, setProcSortDir] = useState<'asc' | 'desc'>('asc');
+  const [procFilter, setProcFilter] = useState('');
+  const [netRoleFilter, setNetRoleFilter] = useState<'all' | 'physical' | 'bridge' | 'container' | 'veth' | 'loopback'>('all');
   const [rulesOpen, setRulesOpen] = useState(false);
   const [rules, setRules] = useState<HostAlertRules>({
     cpuWarnPercent: 85, memWarnPercent: 85, swapWarnPercent: 70,
@@ -3518,10 +3521,13 @@ function MonitorView({
   const mem = sample?.mem;
   const load = sample?.load;
   const mounts = sample?.mounts ?? [];
-  const busiestMount = mounts.length > 0 ? mounts.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a), mounts[0]) : null;
+  const mountsWithUsage = mounts.filter((m) => m.usage !== null && !m.usageReason && m.sizeBytes > 0);
+  const busiestMount = mountsWithUsage.length > 0 ? mountsWithUsage.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a), mountsWithUsage[0]) : null;
   const netList = sample?.network ?? [];
-  const totalRxBps = netList.reduce((s, n) => s + n.rxBps, 0);
-  const totalTxBps = netList.reduce((s, n) => s + n.txBps, 0);
+  const primaryNet = netList.filter((n) => n.role === 'physical');
+  const rateNet = primaryNet.length > 0 ? primaryNet : netList.filter((n) => n.role !== 'loopback');
+  const totalRxBps = rateNet.reduce((s, n) => s + n.rxBps, 0);
+  const totalTxBps = rateNet.reduce((s, n) => s + n.txBps, 0);
   const lastSummaryPoint = netSummary?.history?.at(-1);
   const netSummaryRxBps = lastSummaryPoint?.rxBytesPerSec ?? 0;
   const netSummaryTxBps = lastSummaryPoint?.txBytesPerSec ?? 0;
@@ -3605,10 +3611,20 @@ function MonitorView({
       {error && <Callout tone="bad" title="Host metrics error">{error}</Callout>}
       {caps?.sourceKind === 'ContainerFallback' && (
         <Callout tone="warn" title="Running in ContainerFallback mode (host root not mounted)">
-          Mounts, host network interfaces, identity, and host processes are unavailable. Add{' '}
-          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">- /:/host:ro,rslave</code> and{' '}
-          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">EHDM_HOST_ROOT=/host</code> to your{' '}
-          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">docker-compose.yml</code> and recreate the container.
+          Mounts, host network interfaces, identity, and host processes are unavailable. Mount the host root read-only at{' '}
+          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">/host</code> (e.g.{' '}
+          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">- /:/host:ro</code>) and set{' '}
+          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">EHDM_HOST_ROOT=/host</code> in your{' '}
+          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">docker-compose.yml</code>, then recreate the container. See{' '}
+          <a
+            href="https://github.com/ehudhazan/eh.DockManager/blob/main/docs/host-metrics.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline decoration-amber-400/60 hover:text-amber-200"
+          >
+            docs/host-metrics.md
+          </a>{' '}
+          for security implications and verification steps.
         </Callout>
       )}
       {alerts.length > 0 && (
@@ -3814,7 +3830,10 @@ function MonitorView({
             </div>
           </Section>
 
-          <Section title="Filesystems / Mounts">
+          <Section
+            title="Filesystems / Mounts"
+            info={caps?.mounts.sourcePath ? `Parsed from ${caps.mounts.sourcePath} with statvfs usage & inode stats.` : 'Host filesystem mounts.'}
+          >
             {!caps?.mounts.available ? (
               <div className="text-xs text-slate-400">{caps?.mounts.reason ?? 'Unavailable'}</div>
             ) : (
@@ -3822,20 +3841,27 @@ function MonitorView({
                 <table className="w-full text-xs">
                   <thead className="text-left text-slate-400">
                     <tr className="border-b border-ink-800">
-                      <th className="py-1.5">Mount</th><th className="py-1.5">Device / Type</th>
-                      <th className="py-1.5">Used / Size</th><th className="py-1.5">Used %</th><th className="py-1.5">Inodes %</th>
+                      <th className="py-1.5 pr-3">Mount</th><th className="py-1.5 pr-3">Device / Type</th>
+                      <th className="py-1.5 pr-3">Used / Size</th><th className="py-1.5 pr-3">Used %</th><th className="py-1.5">Inodes %</th>
                     </tr>
                   </thead>
                   <tbody>
                     {mounts.map((m) => (
-                      <tr key={m.path} className="border-b border-ink-900/70">
-                        <td className="py-1.5 font-mono text-slate-200">{m.path}</td>
-                        <td className="py-1.5 text-slate-400">{m.device} ({m.fsType})</td>
-                        <td className="py-1.5 tabular-nums">{formatBytes(m.usedBytes)} / {formatBytes(m.sizeBytes)}</td>
-                        <td className={classNames('py-1.5 tabular-nums font-medium', m.crit ? 'text-red-300' : m.warn ? 'text-amber-300' : 'text-slate-200')}>{m.usedPercent}%</td>
-                        <td className="py-1.5 tabular-nums text-slate-400">{m.inodePercent}%</td>
+                      <tr key={m.path} className="border-b border-ink-900/70" title={[m.majorMinor ? `dev ${m.majorMinor}` : null, m.options].filter(Boolean).join(' · ') || undefined}>
+                        <td className="py-1.5 pr-3 font-mono text-slate-200">{m.path}</td>
+                        <td className="py-1.5 pr-3 text-slate-400">{m.device} ({m.fsType})</td>
+                        {m.usageReason ? (
+                          <td colSpan={3} className="py-1.5 text-slate-400 italic">{m.usageReason}</td>
+                        ) : (
+                          <>
+                            <td className="py-1.5 pr-3 tabular-nums">{formatBytes(m.usedBytes)} / {formatBytes(m.sizeBytes)}</td>
+                            <td className={classNames('py-1.5 pr-3 tabular-nums font-medium', m.crit ? 'text-red-300' : m.warn ? 'text-amber-300' : 'text-slate-200')}>{m.usedPercent}%</td>
+                            <td className="py-1.5 tabular-nums text-slate-400">{m.inodePercent}%</td>
+                          </>
+                        )}
                       </tr>
                     ))}
+                    {mounts.length === 0 && <tr><td colSpan={5} className="py-4 text-center text-slate-400">No host mounts reported.</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -3847,7 +3873,29 @@ function MonitorView({
       {tab === 'network' && (
         <div className="space-y-4">
           {caps?.network.available ? (
-            <Section title={`Host network interfaces (${range})`}>
+            <Section
+              title={`Host network interfaces (${range})`}
+              info={caps?.network.sourcePath ? `Parsed from ${caps.network.sourcePath} and sys/class/net.` : 'Host network namespace interfaces.'}
+              actions={
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  {(['all', 'physical', 'bridge', 'container', 'veth', 'loopback'] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      className={classNames(
+                        'rounded-md border px-2 py-0.5 capitalize',
+                        netRoleFilter === r
+                          ? 'border-accent/60 bg-accent/15 text-accent font-medium'
+                          : 'border-ink-800 bg-ink-900/50 text-slate-400 hover:text-slate-200'
+                      )}
+                      onClick={() => setNetRoleFilter(r)}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+              }
+            >
               <TrafficChart
                 inData={netRxSeries}
                 outData={netTxSeries}
@@ -3860,22 +3908,30 @@ function MonitorView({
                 <table className="w-full text-xs">
                   <thead className="text-left text-slate-400">
                     <tr className="border-b border-ink-800">
-                      <th className="py-1.5 pr-3">Interface</th><th className="py-1.5 pr-3">Rx / Tx</th>
-                      <th className="py-1.5 pr-3">PPS</th><th className="py-1.5 pr-3">Errors / Drops</th><th className="py-1.5">State / Speed</th>
+                      <th className="py-1.5 pr-3">Interface</th><th className="py-1.5 pr-3">Role</th><th className="py-1.5 pr-3">Rx / Tx</th>
+                      <th className="py-1.5 pr-3">PPS</th><th className="py-1.5 pr-3">Errors / Drops</th><th className="py-1.5">State / Link</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {netList.map((n) => (
-                      <tr key={n.interface} className="border-b border-ink-900/70">
-                        <td className="whitespace-nowrap py-1.5 pr-3 font-mono text-slate-200">
-                          {n.interface} {n.isDefaultRoute && <span className="badge border-sky-800/60 bg-sky-950/60 text-[10px] text-sky-300">default</span>}
-                        </td>
-                        <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{formatRate(n.rxBps)} / {formatRate(n.txBps)}</td>
-                        <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{n.rxPps} / {n.txPps}</td>
-                        <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums text-slate-400">{n.rxErrors + n.txErrors} err · {n.rxDrops + n.txDrops} drop</td>
-                        <td className="whitespace-nowrap py-1.5 text-slate-400">{n.operState}{n.speedMbps ? ` · ${n.speedMbps} Mbps` : ''}</td>
-                      </tr>
-                    ))}
+                    {[...netList]
+                      .filter((n) => netRoleFilter === 'all' || (n.role ?? 'physical') === netRoleFilter)
+                      .sort((a, b) => Number(b.isDefaultRoute) - Number(a.isDefaultRoute) || a.interface.localeCompare(b.interface))
+                      .map((n) => (
+                        <tr key={n.interface} className="border-b border-ink-900/70" title={n.address ? `MAC ${n.address}` : undefined}>
+                          <td className="whitespace-nowrap py-1.5 pr-3 font-mono text-slate-200">
+                            {n.interface} {n.isDefaultRoute && <span className="badge border-sky-800/60 bg-sky-950/60 text-[10px] text-sky-300">default</span>}
+                          </td>
+                          <td className="whitespace-nowrap py-1.5 pr-3 text-slate-400 capitalize">{n.role ?? 'physical'}</td>
+                          <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{formatRate(n.rxBps)} / {formatRate(n.txBps)}</td>
+                          <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{n.rxPps} / {n.txPps}</td>
+                          <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums text-slate-400">{n.rxErrors + n.txErrors} err · {n.rxDrops + n.txDrops} drop</td>
+                          <td className="whitespace-nowrap py-1.5 text-slate-400">
+                            {n.operState}
+                            {n.speedMbps ? ` · ${n.speedMbps} Mbps` : ''}
+                            {n.mtu ? ` · MTU ${n.mtu}` : ''}
+                          </td>
+                        </tr>
+                      ))}
                   </tbody>
                 </table>
               </div>
@@ -4009,37 +4065,128 @@ function MonitorView({
         </div>
       )}
 
-      {tab === 'processes' && caps?.processes.available && (
-        <Section
-          title="Top host processes"
-          actions={
-            <select className="input w-32 py-1 text-xs" value={procSort} onChange={(e) => setProcSort(e.target.value as typeof procSort)}>
-              <option value="cpu">Sort: CPU %</option>
-              <option value="mem">Sort: Mem %</option>
-              <option value="threads">Sort: Threads</option>
-            </select>
+      {tab === 'processes' && caps?.processes.available && (() => {
+        const allProcs = sample?.processes ?? [];
+        const q = procFilter.trim().toLowerCase();
+        const filteredProcs = q
+          ? allProcs.filter((p) =>
+              p.name.toLowerCase().includes(q)
+              || p.user.toLowerCase().includes(q)
+              || String(p.pid).includes(q)
+              || p.state.toLowerCase().includes(q)
+            )
+          : allProcs;
+        const dirMul = procSortDir === 'asc' ? 1 : -1;
+        const sortedProcs = [...filteredProcs].sort((a, b) => {
+          let cmp = 0;
+          switch (procSort) {
+            case 'name': cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || (a.pid - b.pid); break;
+            case 'pid': cmp = a.pid - b.pid; break;
+            case 'user': cmp = a.user.localeCompare(b.user, undefined, { sensitivity: 'base' }) || a.name.localeCompare(b.name); break;
+            case 'mem': cmp = a.memPercent - b.memPercent; break;
+            case 'rss': cmp = a.rssBytes - b.rssBytes; break;
+            case 'threads': cmp = a.threads - b.threads; break;
+            case 'cpu':
+            default: cmp = a.cpuPercent - b.cpuPercent; break;
           }
-        >
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead className="text-left text-slate-400">
-                <tr className="border-b border-ink-800">
-                  <th className="py-1.5">PID</th><th className="py-1.5">Name</th><th className="py-1.5">User</th>
-                  <th className="py-1.5">CPU %</th><th className="py-1.5">Mem %</th><th className="py-1.5">RSS</th><th className="py-1.5">Threads</th><th className="py-1.5 text-right">Signal</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[...(sample?.processes ?? [])]
-                  .sort((a, b) => procSort === 'mem' ? b.memPercent - a.memPercent : procSort === 'threads' ? b.threads - a.threads : b.cpuPercent - a.cpuPercent)
-                  .map((p) => (
+          return cmp * dirMul;
+        });
+        const toggleProcSort = (col: typeof procSort) => {
+          if (procSort === col) {
+            setProcSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+          } else {
+            setProcSort(col);
+            setProcSortDir(col === 'name' || col === 'user' || col === 'pid' ? 'asc' : 'desc');
+          }
+        };
+        const sortArrow = (col: typeof procSort) => procSort === col ? (procSortDir === 'asc' ? ' ↑' : ' ↓') : '';
+        return (
+          <Section
+            title="Host processes"
+            info={caps?.processes.sourcePath ? `Parsed from ${caps.processes.sourcePath}. Default sorted by name.` : 'Host process table.'}
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <input
+                    type="search"
+                    data-search-input
+                    className="input w-44 py-1 text-xs sm:w-52"
+                    placeholder="Filter name, user, PID…"
+                    aria-label="Filter host processes"
+                    value={procFilter}
+                    onChange={(e) => setProcFilter(e.target.value)}
+                  />
+                </div>
+                <select
+                  className="input w-36 py-1 text-xs"
+                  aria-label="Sort host processes"
+                  value={procSort}
+                  onChange={(e) => {
+                    const next = e.target.value as typeof procSort;
+                    setProcSort(next);
+                    setProcSortDir(next === 'name' || next === 'user' || next === 'pid' ? 'asc' : 'desc');
+                  }}
+                >
+                  <option value="name">Sort: Name</option>
+                  <option value="pid">Sort: PID</option>
+                  <option value="user">Sort: User</option>
+                  <option value="cpu">Sort: CPU %</option>
+                  <option value="mem">Sort: Mem %</option>
+                  <option value="rss">Sort: RSS</option>
+                  <option value="threads">Sort: Threads</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  title={`Sort direction: ${procSortDir === 'asc' ? 'Ascending' : 'Descending'}`}
+                  onClick={() => setProcSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                >
+                  {procSortDir === 'asc' ? '↑ Asc' : '↓ Desc'}
+                </button>
+                <span className="text-[11px] tabular-nums text-slate-400">
+                  {filteredProcs.length}{q ? ` / ${allProcs.length}` : ''}
+                </span>
+              </div>
+            }
+          >
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="text-left text-slate-400">
+                  <tr className="border-b border-ink-800">
+                    <th className="py-1.5 pr-3">
+                      <button type="button" className="hover:text-slate-200" onClick={() => toggleProcSort('pid')}>PID{sortArrow('pid')}</button>
+                    </th>
+                    <th className="py-1.5 pr-3">
+                      <button type="button" className="hover:text-slate-200" onClick={() => toggleProcSort('name')}>Name{sortArrow('name')}</button>
+                    </th>
+                    <th className="py-1.5 pr-3">
+                      <button type="button" className="hover:text-slate-200" onClick={() => toggleProcSort('user')}>User{sortArrow('user')}</button>
+                    </th>
+                    <th className="py-1.5 pr-3">
+                      <button type="button" className="hover:text-slate-200" onClick={() => toggleProcSort('cpu')}>CPU %{sortArrow('cpu')}</button>
+                    </th>
+                    <th className="py-1.5 pr-3">
+                      <button type="button" className="hover:text-slate-200" onClick={() => toggleProcSort('mem')}>Mem %{sortArrow('mem')}</button>
+                    </th>
+                    <th className="py-1.5 pr-3">
+                      <button type="button" className="hover:text-slate-200" onClick={() => toggleProcSort('rss')}>RSS{sortArrow('rss')}</button>
+                    </th>
+                    <th className="py-1.5 pr-3">
+                      <button type="button" className="hover:text-slate-200" onClick={() => toggleProcSort('threads')}>Threads{sortArrow('threads')}</button>
+                    </th>
+                    <th className="py-1.5 text-right">Signal</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedProcs.map((p) => (
                     <tr key={p.pid} className="border-b border-ink-900/70">
-                      <td className="py-1.5 font-mono text-slate-400">{p.pid}</td>
-                      <td className="py-1.5 font-mono text-slate-200">{p.name}</td>
-                      <td className="py-1.5 text-slate-400">{p.user}</td>
-                      <td className="py-1.5 tabular-nums">{p.cpuPercent.toFixed(1)}%</td>
-                      <td className="py-1.5 tabular-nums">{p.memPercent.toFixed(1)}%</td>
-                      <td className="py-1.5 tabular-nums">{formatBytes(p.rssBytes)}</td>
-                      <td className="py-1.5 tabular-nums">{p.threads}</td>
+                      <td className="py-1.5 pr-3 font-mono text-slate-400">{p.pid}</td>
+                      <td className="py-1.5 pr-3 font-mono text-slate-200">{p.name}</td>
+                      <td className="py-1.5 pr-3 text-slate-400">{p.user}</td>
+                      <td className="py-1.5 pr-3 tabular-nums">{p.cpuPercent.toFixed(1)}%</td>
+                      <td className="py-1.5 pr-3 tabular-nums">{p.memPercent.toFixed(1)}%</td>
+                      <td className="py-1.5 pr-3 tabular-nums">{formatBytes(p.rssBytes)}</td>
+                      <td className="py-1.5 pr-3 tabular-nums">{p.threads}</td>
                       <td className="py-1.5 text-right">
                         <ConfirmButton
                           label="Kill"
@@ -4055,11 +4202,19 @@ function MonitorView({
                       </td>
                     </tr>
                   ))}
-              </tbody>
-            </table>
-          </div>
-        </Section>
-      )}
+                  {sortedProcs.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="py-4 text-center text-slate-400">
+                        {q ? `No processes match "${procFilter.trim()}".` : 'No host processes reported.'}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </Section>
+        );
+      })()}
 
       {tab === 'containers' && (
         <Section title="Container attribution vs. host totals">

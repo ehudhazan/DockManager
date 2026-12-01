@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-12-01T16:35:20Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-12-01T17:48:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -94,11 +94,11 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   [Dashboard metrics & aggregation](/project/dashboard.md). `MonitorView` (`#monitor`) uses
   `InteractiveChart` (with hex SVG `stroke` colors, never Tailwind `stroke-*` utility classes) and
   `TrafficChart` across its tabs: **CPU** (Total/User/System), **Memory** (Memory/Swap %), **Disk**
-  (Read/Write throughput), **Network** (host NICs + `TrafficChart` when host-scoped `/proc/net/dev` is
+  (Read/Write throughput + Mounts table showing `usageReason` when `statvfs` is unavailable), **Network** (host NICs with `role` filter pills `all`/`physical`/`bridge`/`container`/`veth`/`loopback`, `mtu`/`address`, and `TrafficChart` when host-scoped `/proc/1/net/dev` is
   available, or container-aggregated `NetworkSummary` 1h/24h totals, `TrafficChart`, packets/errors/drops,
   and per-container Rx/Tx table plus live **Network I/O** KPI tile fallback when containerized without
-  `/host`), and **Sensors** (Max temperature history), with responsive `grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`
-  KPI tiles and wrapping header controls for narrow mobile and wide PC screens.
+  `/host`), **Sensors** (Max temperature history), and **Processes** (sortable & filterable Host Processes grid — filter by name/user/PID/state, clickable column headers + dropdown + Asc/Desc toggle, **default sorted by `name` ascending**), with responsive `grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`
+  KPI tiles, `ContainerFallback` remediation banner linking to `docs/host-metrics.md`, capability `sourcePath` tooltips, and wrapping header controls for narrow mobile and wide PC screens.
 * **Portal visibility, order, delete & bulk add.** `PortalLandingView` collapses its action buttons,
   subtitle, search/toggles bar, and category filter chips by default behind a single compact **App
   Portal** title line so app panels sit higher on initial load; clicking the **App Portal** title

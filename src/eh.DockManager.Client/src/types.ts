@@ -626,6 +626,17 @@ export interface DockerNetworkInfo {
 export interface CapabilityField {
   available: boolean;
   reason?: string | null;
+  sourcePath?: string | null;
+}
+
+export interface HostMountUsage {
+  sizeBytes: number;
+  usedBytes: number;
+  availBytes: number;
+  usedPercent: number;
+  inodesTotal: number;
+  inodesUsed: number;
+  inodePercent: number;
 }
 
 export interface HostCapabilities {
@@ -665,8 +676,19 @@ export interface HostMetricsSample {
   } | null;
   load?: { load1: number; load5: number; load15: number; runningThreads: number; totalThreads: number; pidMax: number } | null;
   diskIo?: { device: string; readBps: number; writeBps: number; readIops: number; writeIops: number; busyPercent: number; avgQueue: number; awaitMs: number }[] | null;
-  mounts?: { path: string; device: string; fsType: string; sizeBytes: number; usedBytes: number; availBytes: number; usedPercent: number; inodePercent: number; warn: boolean; crit: boolean }[] | null;
-  network?: { interface: string; rxBps: number; txBps: number; rxPps: number; txPps: number; rxErrors: number; txErrors: number; rxDrops: number; txDrops: number; speedMbps?: number | null; operState: string; isDefaultRoute: boolean }[] | null;
+  mounts?: {
+    path: string; device: string; fsType: string;
+    sizeBytes: number; usedBytes: number; availBytes: number;
+    usedPercent: number; inodePercent: number; warn: boolean; crit: boolean;
+    options?: string | null; majorMinor?: string | null;
+    usage?: HostMountUsage | null; usageReason?: string | null;
+  }[] | null;
+  network?: {
+    interface: string; rxBps: number; txBps: number; rxPps: number; txPps: number;
+    rxErrors: number; txErrors: number; rxDrops: number; txDrops: number;
+    speedMbps?: number | null; operState: string; isDefaultRoute: boolean;
+    role?: string; mtu?: number | null; address?: string | null;
+  }[] | null;
   sensors?: { name: string; type: string; valueCelsius: number; highCelsius?: number | null; criticalCelsius?: number | null }[] | null;
   identity?: { uptimeSeconds: number; kernel?: string | null; distro?: string | null; hostname?: string | null; virtualization?: string | null; bootTimeUtc?: string | null } | null;
   processes?: { pid: number; ppid: number; name: string; user: string; state: string; cpuPercent: number; memPercent: number; rssBytes: number; threads: number; startTimeTicks: number }[] | null;

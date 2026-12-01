@@ -1153,6 +1153,130 @@ try
         Assert(brokenTools.Count == 0, $"Routes mapped to missing MCP tools:\n  {string.Join("\n  ", brokenTools)}");
     });
 
+    // ── 32. HostRoot metrics: procfs 0-byte reader, Mounts, Network, Capabilities & ContainerFallback ──
+    await TestAsync("32. HostRoot metrics (H2–H8): ReadProcText, mountinfo, proc/1/net/dev, capabilities, negative test", async () =>
+    {
+        // (H5) Procfs-safe reader on a real 0-byte st_size procfs file
+        if (OperatingSystem.IsLinux() && File.Exists("/proc/loadavg"))
+        {
+            var fi = new FileInfo("/proc/loadavg");
+            Assert(fi.Length == 0, $"Expected /proc/loadavg st_size == 0, got {fi.Length}");
+            var text = LinuxProcHostSource.ReadProcText("/proc/loadavg");
+            Assert(!string.IsNullOrWhiteSpace(text), "ReadProcText must read non-empty content from 0-byte procfs file /proc/loadavg");
+        }
+
+        // (H8a) Fixture tests: mountinfo unescaping & pseudo-fs filtering + interface role classification
+        var fixtureMountInfo = new[]
+        {
+            "27 32 0:24 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw",
+            "28 32 0:25 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw",
+            "29 32 0:26 / /dev/shm rw,nosuid,nodev shared:4 - tmpfs tmpfs rw",
+            "30 32 0:27 / /sys/fs/cgroup rw,nosuid,nodev,noexec shared:8 - cgroup2 cgroup2 rw",
+            "31 32 0:28 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw",
+            "32 0 252:0 / / rw,relatime shared:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw",
+            "104 32 8:2 / /boot rw,relatime shared:58 - ext4 /dev/sda2 rw",
+            "107 104 8:1 / /boot/efi rw,relatime shared:60 - vfat /dev/sda1 rw,fmask=0022",
+            "108 32 8:16 / /mnt/my\\040media rw,relatime shared:61 - ext4 /dev/sdb1 rw"
+        };
+        var parsedMounts = LinuxProcHostSource.ParseMountInfoLines(fixtureMountInfo);
+        Assert(parsedMounts.Count == 4, $"Expected 4 real mounts, got {parsedMounts.Count}");
+        Assert(parsedMounts.Any(m => m.MountPoint == "/" && m.MajorMinor == "252:0" && m.FsType == "ext4"), "Missing / mount");
+        Assert(parsedMounts.Any(m => m.MountPoint == "/boot" && m.Source == "/dev/sda2"), "Missing /boot mount");
+        Assert(parsedMounts.Any(m => m.MountPoint == "/boot/efi" && m.FsType == "vfat"), "Missing /boot/efi mount");
+        Assert(parsedMounts.Any(m => m.MountPoint == "/mnt/my media" && m.Source == "/dev/sdb1"), "Failed to unescape \\040 in mountinfo");
+
+        Assert(LinuxProcHostSource.ClassifyInterfaceRole("lo") == "loopback", "lo must be loopback");
+        Assert(LinuxProcHostSource.ClassifyInterfaceRole("veth9a8b7c") == "veth", "veth* must be veth");
+        Assert(LinuxProcHostSource.ClassifyInterfaceRole("docker0") == "container", "docker0 must be container");
+        Assert(LinuxProcHostSource.ClassifyInterfaceRole("hassio") == "container", "hassio must be container");
+        Assert(LinuxProcHostSource.ClassifyInterfaceRole("br-461b6ea3aeb3") == "bridge", "br-* must be bridge");
+        Assert(LinuxProcHostSource.ClassifyInterfaceRole("eno1") == "physical", "eno1 must be physical");
+
+        // (H8b) Integration test with synthetic EHDM_HOST_ROOT tree
+        var fakeRoot = Path.Combine(tempRoot, "fake-host-root");
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "proc", "1", "net"));
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "proc", "100"));
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "proc", "pressure"));
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "proc", "sys", "kernel"));
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "sys", "class", "net", "eno1", "device"));
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "sys", "class", "thermal", "thermal_zone0"));
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "etc"));
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "boot", "efi"));
+
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "stat"), "cpu  100 0 50 1000 10 0 0 0 0 0\ncpu0 50 0 25 500 5 0 0 0 0 0\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "cpuinfo"), "processor\t: 0\nmodel name\t: Intel Test CPU\ncpu MHz\t\t: 2400.0\nphysical id\t: 0\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "meminfo"), "MemTotal: 16384000 kB\nMemFree: 8192000 kB\nMemAvailable: 10240000 kB\nBuffers: 100000 kB\nCached: 500000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "loadavg"), "0.25 0.30 0.35 1/200 1234\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "uptime"), "3600.5 7200.0\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "sys", "kernel", "osrelease"), "6.8.0-test\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "sys", "kernel", "pid_max"), "4194304\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "pressure", "cpu"), "some avg10=0.12 avg60=0.08 avg300=0.05 total=12345\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "diskstats"), "   8       0 sda 100 0 2000 50 50 0 1000 25 0 40 75\n");
+        await File.WriteAllLinesAsync(Path.Combine(fakeRoot, "proc", "1", "mountinfo"), fixtureMountInfo);
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "1", "net", "dev"),
+            "Inter-|   Receive                                                |  Transmit\n" +
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n" +
+            "    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n" +
+            "  eno1: 500000 400 0 1 0 0 0 0 250000 200 0 0 0 0 0 0\n" +
+            "docker0: 20000 20 0 0 0 0 0 0 10000 10 0 0 0 0 0 0\n" +
+            "br-461b6ea3aeb3: 100 1 0 0 0 0 0 0 200 2 0 0 0 0 0 0\n" +
+            "veth1234: 50 1 0 0 0 0 0 0 50 1 0 0 0 0 0 0\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "1", "net", "route"),
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n" +
+            "eno1\t00000000\t01010A0A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "sys", "class", "net", "eno1", "operstate"), "up\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "sys", "class", "net", "eno1", "speed"), "1000\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "sys", "class", "net", "eno1", "mtu"), "1500\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "sys", "class", "net", "eno1", "address"), "aa:bb:cc:dd:ee:ff\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "sys", "class", "thermal", "thermal_zone0", "type"), "pch_skylake\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "sys", "class", "thermal", "thermal_zone0", "temp"), "57500\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "etc", "hostname"), "nuc-hap\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "etc", "os-release"), "PRETTY_NAME=\"Ubuntu 24.04 LTS\"\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "etc", "passwd"), "root:x:0:0:root:/root:/bin/bash\nhermes:x:10000:10000::/home/hermes:/bin/bash\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "100", "stat"), "100 (hermes) S 1 100 100 0 -1 4194304 0 0 0 0 50 10 0 0 20 0 4 0 1000 1048576 256 18446744073709551615\n");
+        await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "100", "status"), "Name:\thermes\nUid:\t10000\t10000\t10000\t10000\n");
+
+        var hostSrc = new LinuxProcHostSource(fakeRoot, isDirectHost: false);
+        Assert(hostSrc.SourceKind == "HostRoot", $"Expected HostRoot, got {hostSrc.SourceKind}");
+        var hostCaps = hostSrc.GetCapabilities();
+        foreach (var cf in new[] { hostCaps.Cpu, hostCaps.Memory, hostCaps.Pressure, hostCaps.Load, hostCaps.DiskIo, hostCaps.Mounts, hostCaps.Network, hostCaps.Sensors, hostCaps.Identity, hostCaps.Processes })
+        {
+            Assert(cf.Available == (cf.Reason is null), $"Capability invariant violated: Available={cf.Available}, Reason={cf.Reason}");
+            Assert(cf.Available, $"Expected all capabilities available on fake host root, got Reason={cf.Reason}");
+            Assert(cf.SourcePath is not null && cf.SourcePath.StartsWith(fakeRoot, StringComparison.Ordinal),
+                $"Expected SourcePath under fakeRoot, got '{cf.SourcePath}'");
+        }
+
+        var s1 = await hostSrc.SampleAsync(1, CancellationToken.None);
+        Assert(s1.Mounts is not null && s1.Mounts.Count == 4, $"Expected 4 mounts (3 accessible + 1 missing with usage=null), got {s1.Mounts?.Count}");
+        var missingMnt = s1.Mounts!.Single(m => m.Path == "/mnt/my media");
+        Assert(missingMnt.Usage is null && !string.IsNullOrEmpty(missingMnt.UsageReason),
+            "Inaccessible mount must be retained with Usage == null and a UsageReason");
+        var rootMnt = s1.Mounts!.Single(m => m.Path == "/");
+        Assert(rootMnt.Usage is not null && rootMnt.SizeBytes > 0, "Accessible / mount must report statvfs Usage");
+
+        Assert(s1.Network is not null && s1.Network.Count == 5, $"Expected all 5 interfaces reported, got {s1.Network?.Count}");
+        Assert(!s1.Network!.Any(n => n.Interface == "eth0"), "Container NIC eth0 must never appear in HostRoot network list");
+        var eno1 = s1.Network!.Single(n => n.Interface == "eno1");
+        Assert(eno1.IsDefaultRoute && eno1.Role == "physical" && eno1.SpeedMbps == 1000 && eno1.Mtu == 1500 && eno1.Address == "aa:bb:cc:dd:ee:ff",
+            $"Unexpected eno1 metadata: {eno1}");
+        Assert(s1.Identity?.Hostname == "nuc-hap", $"Expected hostname nuc-hap, got {s1.Identity?.Hostname}");
+        Assert(s1.Sensors is { Count: 1 } && Math.Abs(s1.Sensors[0].ValueCelsius - 57.5) < 0.1, "Expected thermal_zone0 57.5C");
+        Assert(s1.Processes is { Count: 1 } && s1.Processes[0].Name == "hermes" && s1.Processes[0].User == "hermes", "Expected host process hermes");
+
+        // (H8c) Negative test: ContainerFallback (no host root)
+        var fbSrc = new LinuxProcHostSource(hostRoot: null, isDirectHost: false);
+        Assert(fbSrc.SourceKind == "ContainerFallback", $"Expected ContainerFallback, got {fbSrc.SourceKind}");
+        var fbCaps = fbSrc.GetCapabilities();
+        foreach (var cf in new[] { fbCaps.Cpu, fbCaps.Memory, fbCaps.Pressure, fbCaps.Load, fbCaps.DiskIo, fbCaps.Mounts, fbCaps.Network, fbCaps.Sensors, fbCaps.Identity, fbCaps.Processes })
+            Assert(cf.Available == (cf.Reason is null), $"ContainerFallback capability invariant violated: Available={cf.Available}, Reason={cf.Reason}");
+        Assert(!fbCaps.Mounts.Available && fbCaps.Mounts.Reason is not null, "Mounts must be unavailable in ContainerFallback");
+        Assert(!fbCaps.Network.Available && fbCaps.Network.Reason is not null, "Network must be unavailable in ContainerFallback");
+        var fbSample = await fbSrc.SampleAsync(1, CancellationToken.None);
+        Assert(fbSample.Mounts is null, "Mounts must be null in ContainerFallback");
+        Assert(fbSample.Network is null, "Network must be null in ContainerFallback (no container NIC leak)");
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

@@ -45,8 +45,19 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./data:/data
-      # Read-only host root mount for native Host Monitor (mounts, network, identity, processes).
-      - /:/host:ro,rslave
+      # Read-only host root for the Monitor page (mounts, network, identity,
+      # processes, sensors). Without it DockManager falls back to container-
+      # relative values and marks those sections unavailable.
+      # Security note: read-only access to `/` exposes host files readable by
+      # uid 64198 (see docs/host-metrics.md). Remove this bind to opt out.
+      - type: bind
+        source: /
+        target: /host
+        read_only: true
+      # Optional: if your host uses shared mount propagation and needs hot-plug
+      # mounts to appear without recreating the container, replace the bind
+      # above with:
+      # - /:/host:ro,rslave
     # Must match the host's `docker` group GID (`getent group docker | cut -d: -f3`).
     group_add:
       - "${DOCKER_GID:-999}"

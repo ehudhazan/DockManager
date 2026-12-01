@@ -1577,24 +1577,10 @@ system.MapGet("/backup", async (HttpContext ctx, CancellationToken ct) =>
 {
     var tempDir = Path.Combine(Path.GetTempPath(), $"ehdm-backup-{Guid.NewGuid():N}");
     Directory.CreateDirectory(tempDir);
-    var snapshotDb = Path.Combine(tempDir, "dockmanager.db");
     var zipPath = Path.Combine(tempDir, "dockmanager-backup.zip");
     try
     {
-        await store.CreateBackupSnapshotAsync(snapshotDb, ct);
-        using (var zip = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create))
-        {
-            zip.CreateEntryFromFile(snapshotDb, "dockmanager.db", System.IO.Compression.CompressionLevel.Optimal);
-            var stacksDir = EhConstants.StacksDir;
-            if (Directory.Exists(stacksDir))
-            {
-                foreach (var file in Directory.EnumerateFiles(stacksDir, "*", SearchOption.AllDirectories))
-                {
-                    var rel = Path.GetRelativePath(EhConstants.DataDir, file).Replace('\\', '/');
-                    zip.CreateEntryFromFile(file, rel, System.IO.Compression.CompressionLevel.Optimal);
-                }
-            }
-        }
+        await SystemBackupService.CreateBackupZipAsync(store, zipPath, ct);
         var bytes = await File.ReadAllBytesAsync(zipPath, ct);
         await store.AddAuditAsync(new AuditLog
         {
@@ -1627,12 +1613,9 @@ system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime life
         await using (var fs = File.Create(zipPath))
             await ctx.Request.Body.CopyToAsync(fs, ct);
 
-        using var archive = System.IO.Compression.ZipFile.OpenRead(zipPath);
-        var entries = archive.Entries.Select(e => e.FullName.Replace('\\', '/')).ToList();
-        var dbEntry = archive.Entries.FirstOrDefault(e =>
-            string.Equals(e.FullName.Replace('\\', '/'), "dockmanager.db", StringComparison.OrdinalIgnoreCase));
-        if (dbEntry is null)
-            return Results.BadRequest(new { error = "Backup archive must contain dockmanager.db at root." });
+        var validation = await SystemBackupService.ValidateBackupZipAsync(zipPath, ct);
+        if (!validation.Valid)
+            return Results.BadRequest(new { error = validation.Error });
 
         if (!confirm)
         {
@@ -1640,47 +1623,17 @@ system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime life
             {
                 dryRun = true,
                 action = "system_restore",
-                entryCount = entries.Count,
-                entries = entries.Take(100),
+                hasDatabase = validation.HasDatabase,
+                hasConfig = validation.HasConfig,
+                entryCount = validation.EntryCount,
+                entries = validation.Entries,
                 message = "Pass confirm=true to restore this backup and restart DockManager."
             });
         }
 
         if (await RequireStepUpResultAsync(ctx, "restore system backup", ct) is { } stepUp) return stepUp;
 
-        var extractedDb = Path.Combine(tempDir, "dockmanager.db");
-        dbEntry.ExtractToFile(extractedDb, overwrite: true);
-        // Validate SQLite header magic bytes before replacing the live DB.
-        var header = new byte[16];
-        await using (var checkFs = File.OpenRead(extractedDb))
-        {
-            var read = await checkFs.ReadAsync(header, ct);
-            if (read < 16 || !Encoding.ASCII.GetString(header, 0, 15).Equals("SQLite format 3", StringComparison.Ordinal))
-                return Results.BadRequest(new { error = "dockmanager.db in archive is not a valid SQLite database." });
-        }
-
-        var preRestorePath = store.DatabasePath + $".pre-restore-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
-        await store.CreateBackupSnapshotAsync(preRestorePath, ct);
-
-        // Extract stacks/* safely (prevent path traversal).
-        foreach (var entry in archive.Entries)
-        {
-            var norm = entry.FullName.Replace('\\', '/').TrimStart('/');
-            if (!norm.StartsWith("stacks/", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(entry.Name))
-                continue;
-            var dest = Path.GetFullPath(Path.Combine(EhConstants.DataDir, norm));
-            if (!dest.StartsWith(Path.GetFullPath(EhConstants.StacksDir), StringComparison.Ordinal))
-                continue;
-            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            entry.ExtractToFile(dest, overwrite: true);
-        }
-
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        File.Copy(extractedDb, store.DatabasePath, overwrite: true);
-        var wal = store.DatabasePath + "-wal";
-        var shm = store.DatabasePath + "-shm";
-        if (File.Exists(wal)) File.Delete(wal);
-        if (File.Exists(shm)) File.Delete(shm);
+        var restored = await SystemBackupService.RestoreBackupZipAsync(store, zipPath, ct);
 
         _ = Task.Run(async () =>
         {
@@ -1691,7 +1644,7 @@ system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime life
         return Results.Json(new
         {
             restored = true,
-            preRestoreBackup = Path.GetFileName(preRestorePath),
+            preRestoreBackup = restored.PreRestoreBackup,
             restarting = true
         });
     }
@@ -2760,7 +2713,7 @@ networks.MapPost("/", async (HttpContext ctx, CancellationToken ct) =>
     if (body is null || string.IsNullOrWhiteSpace(body.Name))
         return Results.BadRequest(new { error = "name is required" });
     var client = await ClientForAsync(ctx, ct);
-    using var doc = await client.CreateNetworkAsync(body.Name.Trim(), body.Driver, body.Internal, body.Attachable, body.Subnet, body.Gateway, ct);
+    using var doc = await client.CreateNetworkAsync(body.Name.Trim(), body.Driver, body.Internal, body.Attachable, body.Subnet, body.Gateway, ct: ct);
     await store.AddAuditAsync(new AuditLog
     {
         Actor = ActorKind.WebUi,
@@ -2778,7 +2731,7 @@ networks.MapPost("/{id}/connect", async (string id, HttpContext ctx, Cancellatio
     if (body is null || string.IsNullOrWhiteSpace(body.ContainerId))
         return Results.BadRequest(new { error = "containerId is required" });
     var client = await ClientForAsync(ctx, ct);
-    await client.ConnectNetworkAsync(id, body.ContainerId.Trim(), body.Ipv4Address, ct);
+    await client.ConnectNetworkAsync(id, body.ContainerId.Trim(), body.Ipv4Address, ct: ct);
     await store.AddAuditAsync(new AuditLog
     {
         Actor = ActorKind.WebUi,
@@ -2901,6 +2854,10 @@ hosts.MapPost("/", async (HttpContext ctx) =>
 });
 hosts.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
+    var existing = await store.GetDockerHostByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound(new { error = $"Host #{id} not found." });
+    if (existing.Kind == DockerHostKind.UnixSocket)
+        return Results.Conflict(new { error = "The local Docker host that owns DockManager cannot be deleted." });
     if (await RequireStepUpResultAsync(ctx, $"delete Docker host #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteDockerHostAsync(id, ct);
     dockerFactory.Invalidate(id);

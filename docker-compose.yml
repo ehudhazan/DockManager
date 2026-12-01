@@ -45,11 +45,14 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./data:/data
+      # Read-only host root mount for native Host Monitor (mounts, network, identity, processes).
+      - /:/host:ro,rslave
     # Must match the host's `docker` group GID (`getent group docker | cut -d: -f3`).
     group_add:
       - "${DOCKER_GID:-999}"
     environment:
       - EHDM_DATA_DIR=/data
+      - EHDM_HOST_ROOT=/host
       - EHDM_HTTP_PORT=80
       - EHDM_PORTAL_PORT=443
       - EHDM_ADMIN_PORT=8443

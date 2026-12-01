@@ -62,13 +62,13 @@
   <ItemGroup>
     <!-- Strictly Audited Tier-1 NuGet Allowlist -->
     <PackageReference Include="Yarp.ReverseProxy" Version="2.3.0" />
-    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.0" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0-*" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="11.0.0-*" />
-    <PackageReference Include="Fido2.AspNet" Version="4.3.2" />
-    <PackageReference Include="KubernetesClient" Version="18.0.13" />
-    <PackageReference Include="ITfoxtec.Identity.Saml2" Version="4.21.0" />
-    <PackageReference Include="System.Security.Cryptography.Xml" Version="10.0.12" />
+    <PackageReference Include="Fido2.AspNet" Version="4.3.3" />
+    <PackageReference Include="KubernetesClient" Version="21.0.41" />
+    <PackageReference Include="ITfoxtec.Identity.Saml2" Version="4.22.3" />
+    <PackageReference Include="System.Security.Cryptography.Xml" Version="11.0.0" />
     <PackageReference Include="Microsoft.IdentityModel.Tokens.Saml" Version="8.23.0" />
   </ItemGroup>
 

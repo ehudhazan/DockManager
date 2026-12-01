@@ -4,7 +4,7 @@ title: MCP server permissions & audit
 description: How the built-in MCP server authenticates scoped bearer keys, the resource:action[:target] scope grammar it enforces, the tool surface it exposes, and how every MCP action is attributed in the audit log.
 tags: [mcp, security, permissions, audit, api, scopes]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-12-01T13:10:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-12-01T17:18:00Z }
 sources:
   - id: mcp-src
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
@@ -86,7 +86,7 @@ provenance feed shows who changed which key. Because the key **name** is what ap
 
 # Tool surface
 
-**136 tools** cover the control plane, grouped by resource. Every Docker-backed container, image, and
+**142 tools** cover the control plane, grouped by resource. Every Docker-backed container, image, and
 stack-runtime tool (`list_containers`, `get_container`, `container_action`, `get_container_logs`,
 `exec_command`, `create_container`, `list_container_files`, `read_container_file`, `write_container_file`,
 `download_container_file`, `get_container_stats`, `get_container_metrics`, `get_container_network`,
@@ -115,12 +115,12 @@ never return stored secrets or signing passwords.
 | `volume` | `list_volumes`, `inspect_volume`, `create_volume`, `remove_volume`, `prune_volumes` |
 | `network` | `list_networks`, `inspect_network`, `create_network`, `connect_container`, `disconnect_container`, `remove_network` |
 | `registry` | list, save, delete |
-| `host` | list, test, wake, `save_host`, `delete_host`, `enroll_host_agent`, `get_host_metrics`, `get_host_history`, `list_host_processes`, `list_host_sensors`, `get_host_disks`, `get_host_network`, `get_host_capabilities`, `signal_host_process` |
-| `cluster` | list, `save_cluster`, `delete_cluster`, `test_cluster`, namespaces, `create_k8s_namespace`, pods, `delete_pod`, deployments, `delete_deployment`, `set_deployment_image`, services, `list_k8s_httproutes`, `list_k8s_statefulsets`, `restart_statefulset`, `list_k8s_daemonsets`, `list_k8s_jobs`, `list_k8s_cronjobs`, `list_k8s_configmaps`, `list_k8s_secrets` (metadata only), `list_k8s_ingresses`, `list_k8s_nodes`, `list_k8s_pvcs`, `list_k8s_events`, `get_k8s_pod_logs`, restart, scale, apply manifest |
+| `host` | list, test, wake, `save_host`, `delete_host` (dry-run without `confirm`; refuses local `UnixSocket` host with `-32003`), `enroll_host_agent`, `get_host_metrics`, `get_host_history`, `list_host_processes`, `list_host_sensors`, `get_host_disks`, `get_host_network`, `get_host_capabilities`, `signal_host_process`, `get_host_alert_rules`, `update_host_alert_rules` |
+| `cluster` | list, `save_cluster`, `delete_cluster` (dry-run without `confirm`), `test_cluster`, namespaces, `create_k8s_namespace`, pods, `delete_pod`, deployments, `delete_deployment`, `set_deployment_image`, services, `list_k8s_httproutes`, `list_k8s_statefulsets`, `restart_statefulset`, `list_k8s_daemonsets`, `list_k8s_jobs`, `list_k8s_cronjobs`, `list_k8s_configmaps`, `list_k8s_secrets` (metadata only), `list_k8s_ingresses`, `list_k8s_nodes`, `list_k8s_pvcs`, `list_k8s_events`, `get_k8s_pod_logs`, restart, scale, apply manifest |
 | `webhook` | list, save, delete, test |
 | `portal` | list, save, delete, refresh, `list_portal_candidates`, `bulk_add_portal_apps`, `reorder_portal_apps`, `get_portal_app_logs`, `get_portal_landing` |
 | `user` | `list_users`, `get_user`, `create_user`, `update_user`, `delete_user` — **all non-admin users only** |
-| `system` | `get_settings`, `update_settings`, `get_system_info`, `get_system_health`, `get_system_dashboard`, `get_system_network`, `regenerate_certificate`, `get_certificate_download`, `get_acme_settings`, `update_acme_settings`, `issue_acme_certificate`, `get_self_update`, `update_self_update`, `check_self_update`, `apply_self_update`, `get_oidc_provider`, `save_oidc_provider`, `get_saml_sp`, `save_saml_sp`, `get_saml_idp`, `save_saml_idp` |
+| `system` | `get_settings`, `update_settings` (portal-domain subset), `get_system_settings`, `update_system_settings` (full `/api/system/settings` shape), `create_backup` (writes to `EHDM_BACKUP_DIR`, returns `{path, bytes, sha256}`, auto-pruned after 1 h unless pinned), `restore_backup` (dry-run without `confirm`, pre-restore copy + restart), `get_system_info`, `get_system_health`, `get_system_dashboard`, `get_system_network`, `regenerate_certificate`, `get_certificate_download`, `get_acme_settings`, `update_acme_settings`, `issue_acme_certificate`, `get_self_update`, `update_self_update`, `check_self_update`, `apply_self_update`, `get_oidc_provider`, `save_oidc_provider`, `get_saml_sp`, `save_saml_sp`, `get_saml_idp`, `save_saml_idp` |
 | `audit` | `list_audit`, `get_events` |
 
 ## Portal: DockManager's own entry protected

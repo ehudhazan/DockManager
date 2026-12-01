@@ -8,7 +8,24 @@ using eh.DockManager.Server.Models;
 
 namespace eh.DockManager.Server.Docker;
 
-public sealed record CapabilityField(bool Available, string? Reason = null);
+public sealed record CapabilityField
+{
+    public bool Available { get; }
+    public string? Reason { get; }
+
+    [System.Text.Json.Serialization.JsonConstructor]
+    public CapabilityField(bool available, string? reason = null)
+    {
+        Available = available;
+        // Invariant (P6.18): Available == (Reason == null).
+        Reason = available
+            ? null
+            : (string.IsNullOrWhiteSpace(reason) ? "Unavailable" : reason);
+    }
+
+    public static CapabilityField Create(bool available, string? unavailableReason)
+        => available ? new CapabilityField(true, null) : new CapabilityField(false, unavailableReason ?? "Unavailable");
+}
 
 public sealed record HostCapabilities(
     string SourceKind,
@@ -186,16 +203,16 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
 
         return new HostCapabilities(
             SourceKind,
-            new CapabilityField(linux && File.Exists(ProcPath("stat")), linux ? null : "Requires Linux /proc/stat"),
-            new CapabilityField(linux && File.Exists(ProcPath("meminfo")), linux ? null : "Requires Linux /proc/meminfo"),
-            new CapabilityField(linux && Directory.Exists(ProcPath("pressure")), linux ? "PSI not enabled in kernel" : "Requires Linux"),
-            new CapabilityField(linux && File.Exists(ProcPath("loadavg")), linux ? null : "Requires Linux /proc/loadavg"),
-            new CapabilityField(linux && File.Exists(ProcPath("diskstats")), linux ? null : "Requires Linux /proc/diskstats"),
-            new CapabilityField(HasHostNamespace, nsReason),
-            new CapabilityField(HasHostNamespace, nsReason),
-            new CapabilityField(linux && (Directory.Exists(SysPath("class/thermal")) || Directory.Exists(SysPath("class/hwmon"))), "No thermal/hwmon sysfs"),
-            new CapabilityField(HasHostNamespace, nsReason),
-            new CapabilityField(HasHostNamespace, nsReason));
+            CapabilityField.Create(linux && File.Exists(ProcPath("stat")), linux ? "Missing /proc/stat" : "Requires Linux /proc/stat"),
+            CapabilityField.Create(linux && File.Exists(ProcPath("meminfo")), linux ? "Missing /proc/meminfo" : "Requires Linux /proc/meminfo"),
+            CapabilityField.Create(linux && Directory.Exists(ProcPath("pressure")), linux ? "PSI not enabled in kernel" : "Requires Linux"),
+            CapabilityField.Create(linux && File.Exists(ProcPath("loadavg")), linux ? "Missing /proc/loadavg" : "Requires Linux /proc/loadavg"),
+            CapabilityField.Create(linux && File.Exists(ProcPath("diskstats")), linux ? "Missing /proc/diskstats" : "Requires Linux /proc/diskstats"),
+            CapabilityField.Create(HasHostNamespace, nsReason),
+            CapabilityField.Create(HasHostNamespace, nsReason),
+            CapabilityField.Create(linux && (Directory.Exists(SysPath("class/thermal")) || Directory.Exists(SysPath("class/hwmon"))), linux ? "No thermal/hwmon sysfs" : "Requires Linux sysfs"),
+            CapabilityField.Create(HasHostNamespace, nsReason),
+            CapabilityField.Create(HasHostNamespace, nsReason));
     }
 
     public Task<HostMetricsSample> SampleAsync(long hostId, CancellationToken ct)
@@ -863,6 +880,10 @@ public sealed class HostMetricsCollector : BackgroundService
             _hostRoot = configured.TrimEnd('/');
         else if (Directory.Exists("/host/proc"))
             _hostRoot = "/host";
+
+        var probe = new LinuxProcHostSource(_hostRoot);
+        _log.LogInformation("Host metrics collector initialized: local source kind = {SourceKind} (hostRoot={HostRoot}).",
+            probe.SourceKind, _hostRoot ?? "<none>");
     }
 
     public IHostMetricsSource GetSourceFor(DockerHost? host, DockerSocketClient? client)

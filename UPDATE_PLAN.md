@@ -1,6 +1,7 @@
 # DockManager — MCP + GUI Completion Plan
 
-**Status:** Phase 5 implementation complete (awaiting P5.10 7-day Glances parity window)  
+**Status:** revision 2 — Phases 0–4, 5.1–5.9, and Phase 6 (P6.1–P6.20) complete (142 MCP tools, HostCapabilities invariant enforced, HostRoot compose defaults + Monitor fallback banner, route-vs-tool CI guard). Only P5.10 (Glances decommission) remains gated on the 7-day parity window.  
+**Re-measure before executing:** tool counts and container facts below are dated observations, not constants.  
 **Scope:** close every capability gap in DockManager's MCP server and web UI, add a native host-stats screen that retires the Glances container, and fix the shape problems that make existing tools unusable for real operations.  
 **Out of scope:** user account management (create/update/delete/approve, pending approvals, roles, MCP API keys).
 
@@ -16,6 +17,7 @@
 | Phase 3 — GUI parity | `done` | 9 / 9 | Export YAML download, typed host delete, SSO test-connection; K8s breadth UI pairs with P4.7 |
 | Phase 4 — Product gaps | `done` | 7 / 7 | Volumes, networks, image build/tag/push, container recreate, SQLite events, backup/restore, K8s breadth; 128 MCP tools; Test 28 passes |
 | Phase 5 — Host stats page (replaces Glances) | `in_progress` | 9 / 10 | P5.1–P5.9 done (136 MCP tools, Test 29 passes); P5.10 gated on 7-day Glances parity window |
+| Phase 6 — Close the last exposure gaps + defects | `done` | 20 / 20 | 142 MCP tools, UI MCP scope picker updated, HostCapabilities invariant (P6.18), HostRoot compose defaults & Monitor banner (P6.19), route-vs-tool CI guard (P6.20); Tests 30 & 31 pass |
 
 Status legend: `[ ]` pending · `[~]` in progress · `[x]` done · `[-]` skipped/blocked
 
@@ -23,7 +25,7 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` done · `[-]` skipped
 
 ## 1. Target state
 
-DockManager today exposes 54+ MCP tools: full CRUD for compose stacks, containers, images, portal apps and webhooks, read-mostly Kubernetes, and system settings. The API behind it is wider than that, and a few product areas (volumes, networks, image builds, event history, host metrics) have no backend at all.
+DockManager exposes **117 MCP tools** as of 2026-12-01 18:55 UTC (measured against the live `/mcp` endpoint — re-measure before executing). Phases 1–5 of this plan have landed: the tool surface covers stacks, containers, images, portal, hosts, clusters, system/security, Kubernetes breadth, event history and host metrics, and the UI has Monitor, Volumes, Networks and Backup surfaces. What remains is **exposure parity** — 19 endpoints the app already serves still have no tool (or were hidden from UI-created scoped keys / lacked confirm & parameter parity) — plus two defects in the new host-metrics surface.
 
 When this plan is done:
 
@@ -266,7 +268,80 @@ Target: one native screen showing true host state for every Docker host DM manag
 
 ---
 
-## 9. Verification (every phase)
+## 9. Phase 6 — Close the last exposure gaps + defects
+
+Measured 2026-12-01: **117 MCP tools** (on a UI-scoped key; 136 registered in code). All 19 items below have a working endpoint and a GUI control already — only the agent surface / parameter parity / UI scope picker is missing. No new product surface, no migrations. Total target: 136 → 142 tools (all exposed to UI-created full keys).
+
+### 9.1 Volumes (4)
+
+| Status | ID | Tool | Endpoint | Size |
+|---|---|---|---|---|
+| [x] | P6.1 | `list_volumes(hostId?, filter?, limit?, cursor?)` — include name, driver, mountpoint, size, refCount, labels | `GET /api/volumes` | S |
+| [x] | P6.2 | `create_volume(name, driver?, labels?, hostId?)` | `POST /api/volumes` | S |
+| [x] | P6.3 | `remove_volume(name, confirm, force?, hostId?)` — refuse when in use unless `force` | `DELETE /api/volumes/{name}?confirm=` | S |
+| [x] | P6.4 | `prune_volumes(confirm, filter?, hostId?)` — dry-run without `confirm` returns the reclaimable list + total bytes | `POST /api/volumes/prune?confirm=` | S |
+
+### 9.2 Networks (5)
+
+| Status | ID | Tool | Endpoint | Size |
+|---|---|---|---|---|
+| [x] | P6.5 | `list_networks(hostId?)` — name, driver, scope, subnet, gateway, attached containers | `GET /api/networks` | S |
+| [x] | P6.6 | `create_network(name, driver?, subnet?, gateway?, labels?, hostId?)` | `POST /api/networks` | S |
+| [x] | P6.7 | `connect_container(network, container, aliases?, hostId?)` | `POST /api/networks/{name}/connect` | S |
+| [x] | P6.8 | `disconnect_container(network, container, force?, hostId?)` | `POST /api/networks/{name}/disconnect` | S |
+| [x] | P6.9 | `remove_network(name, confirm, hostId?)` — refuse while containers are attached | `DELETE /api/networks/{name}?confirm=` | S |
+
+### 9.3 System backup, restore, settings (3 rows / 4 tools)
+
+| Status | ID | Tool | Endpoint | Size |
+|---|---|---|---|---|
+| [x] | P6.10 | `create_backup()` — never inline base64: write to `EHDM_BACKUP_DIR` (default `/data/backups`), return `{path, bytes, sha256}`; delete after 1 h unless pinned | `GET /api/system/backup` | M |
+| [x] | P6.11 | `restore_backup(path \| contentBase64, confirm)` — validate zip, verify it contains `dockmanager.db` and `config`, take a pre-restore copy, then restart | `POST /api/system/restore?confirm=` | M |
+| [x] | P6.12 | `get_system_settings()` / `update_system_settings(settings)` — full object, not the portal-domain subset that `get_settings` exposes; document the difference in both descriptions | `GET/PUT /api/system/settings` | S |
+
+`get_settings` / `update_settings` keep their current meaning (portal domain, LAN IP, certificate). Do not merge them; the naming collision is resolved in the descriptions.
+
+### 9.4 Deletes (4)
+
+| Status | ID | Tool | Endpoint | Size |
+|---|---|---|---|---|
+| [x] | P6.13 | `delete_host(id, confirm)` — refuse to delete the host that owns DockManager itself | `DELETE /api/hosts/{id}` | S |
+| [x] | P6.14 | `delete_cluster(id, confirm)` | `DELETE /api/clusters/{id}` | S |
+| [x] | P6.15 | `delete_pod(clusterId, namespace, name, confirm)` | `DELETE /api/clusters/{id}/pods/{ns}/{name}` | S |
+| [x] | P6.16 | `delete_deployment(clusterId, namespace, name, confirm)` | `DELETE /api/clusters/{id}/deployments/{ns}/{name}` | S |
+
+### 9.5 Host alert rules (2)
+
+| Status | ID | Tool | Endpoint | Size |
+|---|---|---|---|---|
+| [x] | P6.17 | `get_host_alert_rules(hostId)` / `update_host_alert_rules(hostId, rules)` — CPU, memory, swap, mount %, temperature, pressure thresholds; same rule shape the Monitor UI edits | `GET/PUT /api/hosts/{id}/alert-rules` | S |
+
+### 9.6 Defects found during verification (2)
+
+| Status | ID | Defect | Fix | Size |
+|---|---|---|---|---|
+| [x] | P6.18 | `get_host_capabilities` contradicts itself: `Pressure` and `Sensors` return `Available: true` alongside a reason that says the metric is unavailable ("PSI not enabled in kernel", "No thermal/hwmon sysfs"). The Monitor UI badges them as working. | Invariant: `Available == (Reason == null)`, enforced when the capability object is built. Contract test asserts it for every section on every source kind, including `ContainerFallback`. | S |
+| [x] | P6.19 | Monitor runs as `ContainerFallback` on this host: mounts, network, identity and processes all unavailable because the container has no host root mount. Correct degradation, wrong default. | Ship the host-root mount in the documented compose file (`/:/host:ro,rslave` + `EHDM_HOST_ROOT=/host`); startup log states the resolved source kind; Monitor shows a banner with the exact remediation line when falling back. | M |
+
+### 9.7 Regression guard (this is how the gap stops recurring)
+
+| Status | ID | Task | Detail | Size |
+|---|---|---|---|---|
+| [x] | P6.20 | Route-vs-tool test | CI step that extracts the registered `/api/*` routes and the live `tools/list`, then fails when a mutating or list endpoint has no MCP tool and no entry in an allowlist file with a one-line justification. Run it on every build, not just in review. | M |
+
+### 9.8 Acceptance
+
+- `tools/list` exposes all new tools (136 → 142); every new tool has a description naming `hostId`/`clusterId` semantics and its caps.
+- Every delete/prune/restore without `confirm` returns a dry-run payload listing exactly what would be removed, and writes no audit row.
+- `get_system_settings` and `get_settings` descriptions explain which object each returns.
+- Backup tool writes a real file, `sha256` matches, restore round-trips on a scratch instance.
+- P6.18 contract test fails if a future source reports `Available: true` with a reason.
+- P6.19 verified: `docker-compose.yml` mounts `/:/host:ro,rslave` with `EHDM_HOST_ROOT=/host`, startup logs resolved source kind, and Monitor shows the remediation banner when falling back.
+- P6.20 fails when a route is added without a tool — proven by temporarily removing `list_volumes` from the registry.
+
+---
+
+## 10. Verification (every phase)
 
 Run and paste output in the PR:
 
@@ -294,7 +369,7 @@ Negative tests:
 
 ---
 
-## 10. Sequencing and dependencies
+## 11. Sequencing and dependencies
 
 ```
 P0 ──▶ P1 ──▶ P3(1–3)          P1 ──▶ P3(4–9)
@@ -309,10 +384,11 @@ P0 ──▶ P1 ──▶ P3(1–3)          P1 ──▶ P3(4–9)
 - P4.5 depends on P2.6 (ring buffer exists first).
 - P5.4 depends on P5.3 (sampling cadence fixed before retention design).
 - P5.10 is the only task allowed to stop the Glances stack, and only after the parity window.
+- Phase 6 is independent of Phases 3–5 and is the cheapest place to start: every endpoint already exists. P6.18/P6.19 are hotfix-shaped and can ship ahead of the rest.
 
 ---
 
-## 11. Risks
+## 12. Risks
 
 | Risk | Mitigation |
 |---|---|
@@ -326,7 +402,7 @@ P0 ──▶ P1 ──▶ P3(1–3)          P1 ──▶ P3(4–9)
 
 ---
 
-## 12. Definition of done (per capability)
+## 13. Definition of done (per capability)
 
 1. Endpoint exists and is documented (new or confirmed).
 2. MCP tool registered, listed by `tools/list`, with description, caps and audit for mutations.
@@ -337,12 +413,15 @@ P0 ──▶ P1 ──▶ P3(1–3)          P1 ──▶ P3(4–9)
 
 ---
 
-## Appendix A — Coverage at time of audit
+## Appendix A — Coverage, measured 2026-12-01 18:55 UTC
 
-- MCP tools: **54** (note: verify exact count in P0.3)
-- Fully covered: stacks (CRUD, deploy, validate, convert, autoupdate), containers (list/get/action/create/exec/logs/files-read), images (list/get/pull/remove/prune), registries, portal apps (list/save/delete/refresh), webhooks (full), hosts (list/save/test/wake), clusters (list/save + deploy/scale/restart/pods/logs/services/httproutes).
-- Missing (exposure): container stats/metrics/network/CVE/export, file write/download, stack import/stats/secrets, portal candidates/bulk/reorder/landing/app-logs, host delete/enroll, cluster test/delete, system info/health/dashboard/network/settings/SSL/ACME/self-update, SSO config, audit filtering, user + MCP-key management (excluded from this plan).
-- Missing (product): Docker volumes, Docker networks, image build/tag/push, container recreate, event history, backup/restore, Kubernetes breadth beyond deployments/pods/services/httproutes.
+Re-measure before using these numbers; DM self-updates.
+
+- MCP tools: **117** observed on a UI-scoped key (**136** registered in `McpAndWebhookEngine.cs`; was 54 at the 2026-11-28 audit).
+- Landed from this plan: Phase 1 exposures, all Phase 2 shape fixes, Phase 3 GUI parity screens, Phase 4 image build/tag/push + container recreate + Kubernetes breadth, Phase 5 host metrics + Monitor screen.
+- Still missing at measurement time: 19 tools / exposures over endpoints that already exist — volumes (4), networks (5), backup/restore/system-settings (4), deletes for host/cluster/pod/deployment (4), host alert rules (2). Tracked as Phase 6.
+- Defects open: capability flags report `Available: true` with an unavailable reason (P6.18); Monitor defaults to `ContainerFallback` because the shipped compose file has no host root mount (P6.19).
+- Excluded by design: user account management, MCP key management.
 
 ## Appendix B — Host facts used for Phase 5 acceptance
 

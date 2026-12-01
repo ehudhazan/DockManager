@@ -696,7 +696,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 136, $"Expected 136 MCP tools after Phase 5, got {tools.Count}");
+        Assert(tools.Count == 142, $"Expected 142 MCP tools after Phase 6, got {tools.Count}");
         foreach (var t in tools)
         {
             var name = t?["name"]?.GetValue<string>();
@@ -911,6 +911,246 @@ try
         var drySigResp = await mcp.HandleAsync(drySig.RootElement, key, CancellationToken.None);
         Assert(drySigResp!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("\"dryRun\":true", StringComparison.Ordinal),
             "signal_host_process without confirm must return dryRun:true");
+    });
+
+    // ── 30. Phase 6: HostCapabilities invariant (P6.18), backup/restore, system settings, alert rules, delete guards ──
+    await TestAsync("30. Phase 6: HostCapabilities invariant, backup/restore, system settings, alert rules & delete guards", async () =>
+    {
+        // P6.18: CapabilityField invariant Available == (Reason == null)
+        var forcedTrue = new CapabilityField(true, "should be cleared");
+        Assert(forcedTrue.Available && forcedTrue.Reason is null, "CapabilityField(true, reason) must clear Reason");
+        var forcedFalse = new CapabilityField(false, null);
+        Assert(!forcedFalse.Available && !string.IsNullOrWhiteSpace(forcedFalse.Reason), "CapabilityField(false, null) must provide a Reason");
+
+        void AssertCapInvariant(HostCapabilities c, string label)
+        {
+            var fields = new (string Name, CapabilityField Field)[]
+            {
+                ("Cpu", c.Cpu), ("Memory", c.Memory), ("Pressure", c.Pressure), ("Load", c.Load),
+                ("DiskIo", c.DiskIo), ("Mounts", c.Mounts), ("Network", c.Network),
+                ("Sensors", c.Sensors), ("Identity", c.Identity), ("Processes", c.Processes)
+            };
+            foreach (var (name, f) in fields)
+                Assert(f.Available == (f.Reason is null), $"{label}.{name}: Available={f.Available} contradicts Reason='{f.Reason}'");
+        }
+
+        AssertCapInvariant(new LinuxProcHostSource(hostRoot: null, isDirectHost: false).GetCapabilities(), "ContainerFallback");
+        AssertCapInvariant(new LinuxProcHostSource(hostRoot: null, isDirectHost: true).GetCapabilities(), "DirectProc");
+        var fakeHostRoot = Path.Combine(tempRoot, "fake-host-root");
+        Directory.CreateDirectory(Path.Combine(fakeHostRoot, "proc"));
+        await File.WriteAllTextAsync(Path.Combine(fakeHostRoot, "proc", "stat"), "cpu  0 0 0 0 0 0 0 0 0 0\n");
+        var hostRootCaps = new LinuxProcHostSource(hostRoot: fakeHostRoot, isDirectHost: false).GetCapabilities();
+        Assert(hostRootCaps.SourceKind == "HostRoot", $"Expected HostRoot, got {hostRootCaps.SourceKind}");
+        AssertCapInvariant(hostRootCaps, "HostRoot");
+        AssertCapInvariant(new AgentHostMetricsSource(new DockerHost { Id = 99, Name = "remote" }, null!).GetCapabilities(), "Agent");
+
+        // Phase 6 MCP surface tests on an isolated scratch store + backup dir
+        var p6Dir = Path.Combine(tempRoot, "p6-data");
+        Directory.CreateDirectory(p6Dir);
+        var backupDir = Path.Combine(p6Dir, "backups");
+        Environment.SetEnvironmentVariable("EHDM_BACKUP_DIR", backupDir);
+
+        var p6Store = new SqliteWalStore(Path.Combine(p6Dir, "dockmanager.db"));
+        await p6Store.InitializeAsync();
+        var p6Vault = new CryptoVault(Path.Combine(p6Dir, ".master.key"));
+        var p6Certs = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(p6Dir, "certs"));
+        var p6Docker = new DockerClientFactory(p6Store, p6Vault, p6Certs, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var p6Parser = new ComposeParser();
+        var p6Compose = new ComposeStackService(p6Store, p6Docker, p6Vault, p6Parser, loggerFactory.CreateLogger<ComposeStackService>());
+        var p6Validator = new ComposeSchemaValidator();
+        var p6Kube = new KubeClusterService(p6Store, p6Vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var p6Portal = new PortalProxyConfigurator(p6Store, new DynamicProxyConfigProvider(),
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        var p6Wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp = new McpServer(p6Compose, p6Parser, p6Validator, p6Docker, p6Kube, p6Store, p6Portal, null!,
+            p6Certs, p6Vault, null!, p6Wol, loggerFactory.CreateLogger<McpServer>());
+        var fullKey = new McpApiKey { Id = 1, Name = "p6-admin", Scopes = "*:*", Enabled = true };
+
+        // Tool count & descriptions
+        using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+        var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
+        var tools = listResp!["result"]!["tools"]!.AsArray();
+        Assert(tools.Count == 142, $"Expected 142 MCP tools, got {tools.Count}");
+        var byName = tools.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!["description"]!.GetValue<string>());
+        Assert(byName["get_settings"].Contains("get_system_settings", StringComparison.Ordinal), "get_settings description must clarify difference from get_system_settings");
+        Assert(byName["get_system_settings"].Contains("get_settings", StringComparison.Ordinal), "get_system_settings description must clarify difference from get_settings");
+
+        // get_system_settings & update_system_settings
+        using var updSysReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"update_system_settings\",\"arguments\":{\"settings\":{\"portalDomain\":\"p6.test.lan\",\"lanIp\":\"10.10.2.5\"}}}}");
+        var updSysResp = await mcp.HandleAsync(updSysReq.RootElement, fullKey, CancellationToken.None);
+        Assert(updSysResp!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("p6.test.lan", StringComparison.Ordinal), "update_system_settings must apply portalDomain");
+
+        using var getSysReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_system_settings\",\"arguments\":{}}}");
+        var getSysResp = await mcp.HandleAsync(getSysReq.RootElement, fullKey, CancellationToken.None);
+        var getSysText = getSysResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(getSysText.Contains("portalDomainSource", StringComparison.Ordinal) && getSysText.Contains("p6.test.lan", StringComparison.Ordinal),
+            "get_system_settings must return full settings object");
+
+        // get_host_alert_rules & update_host_alert_rules
+        using var updRulesReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_host_alert_rules\",\"arguments\":{\"hostId\":0,\"rules\":{\"cpuWarnPercent\":77,\"tempWarnCelsius\":75,\"forwardToWebhooks\":true}}}}");
+        var updRulesResp = await mcp.HandleAsync(updRulesReq.RootElement, fullKey, CancellationToken.None);
+        Assert(updRulesResp!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("\"saved\":true", StringComparison.Ordinal), "update_host_alert_rules must succeed");
+
+        using var getRulesReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_host_alert_rules\",\"arguments\":{\"hostId\":0}}}");
+        var getRulesResp = await mcp.HandleAsync(getRulesReq.RootElement, fullKey, CancellationToken.None);
+        var getRulesText = getRulesResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(getRulesText.Contains("77", StringComparison.Ordinal) && getRulesText.Contains("75", StringComparison.Ordinal),
+            "get_host_alert_rules must return persisted thresholds");
+
+        // create_backup & restore_backup (dry-run + confirm round-trip)
+        using var bkReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"create_backup\",\"arguments\":{\"pin\":true}}}");
+        var bkResp = await mcp.HandleAsync(bkReq.RootElement, fullKey, CancellationToken.None);
+        var bkJson = JsonNode.Parse(bkResp!["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+        var bkPath = bkJson["path"]!.GetValue<string>();
+        var bkSha = bkJson["sha256"]!.GetValue<string>();
+        Assert(File.Exists(bkPath), $"Backup file must exist at {bkPath}");
+        var actualSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await File.ReadAllBytesAsync(bkPath))).ToLowerInvariant();
+        Assert(bkSha == actualSha, $"Backup sha256 mismatch: {bkSha} vs {actualSha}");
+
+        var auditBeforeDry = (await p6Store.GetAuditLogsAsync(100)).Count;
+        using var dryResReq = JsonDocument.Parse(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 7, method = "tools/call", @params = new { name = "restore_backup", arguments = new { path = bkPath } } }));
+        var dryResResp = await mcp.HandleAsync(dryResReq.RootElement, fullKey, CancellationToken.None);
+        var dryResText = dryResResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(dryResText.Contains("\"dryRun\":true", StringComparison.Ordinal) && dryResText.Contains("\"hasConfig\":true", StringComparison.Ordinal),
+            "restore_backup without confirm must return dryRun:true and hasConfig:true");
+        Assert((await p6Store.GetAuditLogsAsync(100)).Count == auditBeforeDry, "restore_backup dry-run must not write an audit row");
+
+        // Mutate a config value, then restore and confirm it reverts
+        await p6Store.SetConfigAsync("portal.lanIp", "10.99.99.99");
+        using var doResReq = JsonDocument.Parse(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 8, method = "tools/call", @params = new { name = "restore_backup", arguments = new { path = bkPath, confirm = true } } }));
+        var doResResp = await mcp.HandleAsync(doResReq.RootElement, fullKey, CancellationToken.None);
+        var doResText = doResResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(doResText.Contains("\"restored\":true", StringComparison.Ordinal) && doResText.Contains(".pre-restore-", StringComparison.Ordinal),
+            "restore_backup with confirm must succeed and create pre-restore backup");
+        var restoredIp = await p6Store.GetConfigAsync("portal.lanIp");
+        Assert(restoredIp == "10.10.2.5", $"Expected restored lanIp '10.10.2.5', got '{restoredIp}'");
+
+        // delete_host: local UnixSocket refused (-32003), remote requires confirm
+        var localHost = new DockerHost { Name = "local", Endpoint = "unix:///var/run/docker.sock", Kind = DockerHostKind.UnixSocket, Enabled = true };
+        await p6Store.UpsertDockerHostAsync(localHost);
+        var remoteHost = new DockerHost { Name = "remote-1", Endpoint = "https://10.10.2.99:2376", Kind = DockerHostKind.AgentMtls, Enabled = true };
+        await p6Store.UpsertDockerHostAsync(remoteHost);
+
+        using var delLocalReq = JsonDocument.Parse(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 9, method = "tools/call", @params = new { name = "delete_host", arguments = new { id = localHost.Id, confirm = true } } }));
+        var delLocalResp = await mcp.HandleAsync(delLocalReq.RootElement, fullKey, CancellationToken.None);
+        Assert(delLocalResp!["error"]!["code"]!.GetValue<int>() == -32003, "delete_host on local UnixSocket host must return -32003");
+
+        using var delRemoteDry = JsonDocument.Parse(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 10, method = "tools/call", @params = new { name = "delete_host", arguments = new { id = remoteHost.Id } } }));
+        var delRemoteDryResp = await mcp.HandleAsync(delRemoteDry.RootElement, fullKey, CancellationToken.None);
+        Assert(delRemoteDryResp!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("\"dryRun\":true", StringComparison.Ordinal), "delete_host without confirm must return dryRun:true");
+        Assert(await p6Store.GetDockerHostByIdAsync(remoteHost.Id) is not null, "delete_host dry-run must not delete host");
+
+        using var delRemoteDo = JsonDocument.Parse(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 11, method = "tools/call", @params = new { name = "delete_host", arguments = new { id = remoteHost.Id, confirm = true } } }));
+        await mcp.HandleAsync(delRemoteDo.RootElement, fullKey, CancellationToken.None);
+        Assert(await p6Store.GetDockerHostByIdAsync(remoteHost.Id) is null, "delete_host with confirm must delete remote host");
+
+        // delete_cluster: dry-run without confirm, deletes with confirm
+        var cluster = new KubeCluster { Name = "test-k8s", Enabled = true };
+        await p6Store.UpsertKubeClusterAsync(cluster);
+        using var delClDry = JsonDocument.Parse(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 12, method = "tools/call", @params = new { name = "delete_cluster", arguments = new { id = cluster.Id } } }));
+        var delClDryResp = await mcp.HandleAsync(delClDry.RootElement, fullKey, CancellationToken.None);
+        Assert(delClDryResp!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("\"dryRun\":true", StringComparison.Ordinal), "delete_cluster without confirm must return dryRun:true");
+        Assert(await p6Store.GetKubeClusterByIdAsync(cluster.Id) is not null, "delete_cluster dry-run must not delete cluster");
+
+        using var delClDo = JsonDocument.Parse(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 13, method = "tools/call", @params = new { name = "delete_cluster", arguments = new { id = cluster.Id, confirm = true } } }));
+        await mcp.HandleAsync(delClDo.RootElement, fullKey, CancellationToken.None);
+        Assert(await p6Store.GetKubeClusterByIdAsync(cluster.Id) is null, "delete_cluster with confirm must delete cluster");
+    });
+
+    // ── 31. Phase 6 (P6.20): Route-vs-MCP-tool CI regression guard ───────────
+    await TestAsync("31. Phase 6 (P6.20): Route-vs-MCP-tool CI regression guard", async () =>
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? repoRoot = null;
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "src", "eh.DockManager.Server", "Program.cs")))
+            {
+                repoRoot = dir.FullName;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert(repoRoot is not null, "Could not locate repository root containing src/eh.DockManager.Server/Program.cs");
+
+        var programCs = await File.ReadAllTextAsync(Path.Combine(repoRoot!, "src", "eh.DockManager.Server", "Program.cs"));
+        var allowlistPath = Path.Combine(repoRoot!, "tests", "eh.DockManager.Server.Tests", "route-tool-allowlist.json");
+        Assert(File.Exists(allowlistPath), $"Missing allowlist file at {allowlistPath}");
+
+        using var allowDoc = JsonDocument.Parse(await File.ReadAllTextAsync(allowlistPath));
+        var routeToTool = allowDoc.RootElement.GetProperty("routeToTool").EnumerateObject()
+            .ToDictionary(p => p.Name, p => p.Value.GetString()!, StringComparer.Ordinal);
+        var allowlist = allowDoc.RootElement.GetProperty("allowlist").EnumerateObject()
+            .ToDictionary(p => p.Name, p => p.Value.GetString()!, StringComparer.Ordinal);
+
+        // Extract MapGroup prefixes and all /api/* routes from Program.cs
+        var groups = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (System.Text.RegularExpressions.Match gm in System.Text.RegularExpressions.Regex.Matches(
+                     programCs, @"var\s+(\w+)\s*=\s*app\.MapGroup\(""([^""]+)""\)"))
+            groups[gm.Groups[1].Value] = gm.Groups[2].Value;
+
+        var discoveredRoutes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (System.Text.RegularExpressions.Match rm in System.Text.RegularExpressions.Regex.Matches(
+                     programCs, @"\b(\w+)\.Map(Get|Post|Put|Delete|Patch)\(""([^""]+)"""))
+        {
+            var varName = rm.Groups[1].Value;
+            var method = rm.Groups[2].Value.ToUpperInvariant();
+            var path = rm.Groups[3].Value;
+            string? full = null;
+            if (varName == "app" && path.StartsWith("/api/", StringComparison.Ordinal))
+                full = path;
+            else if (groups.TryGetValue(varName, out var prefix) && prefix.StartsWith("/api", StringComparison.Ordinal))
+                full = prefix.TrimEnd('/') + (path is "" or "/" ? "" : "/" + path.TrimStart('/'));
+            if (full is not null)
+                discoveredRoutes.Add($"{method} {full}");
+        }
+        Assert(discoveredRoutes.Count >= 160, $"Expected >= 160 /api/* routes, parsed {discoveredRoutes.Count}");
+
+        // Query live tools/list from McpServer
+        var guardStore = new SqliteWalStore(Path.Combine(tempRoot, "p6-guard.db"));
+        await guardStore.InitializeAsync();
+        var gVault = new CryptoVault(Path.Combine(tempRoot, "p6-guard.key"));
+        var gCerts = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(tempRoot, "p6-guard-certs"));
+        var gDocker = new DockerClientFactory(guardStore, gVault, gCerts, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var gParser = new ComposeParser();
+        var gCompose = new ComposeStackService(guardStore, gDocker, gVault, gParser, loggerFactory.CreateLogger<ComposeStackService>());
+        var gValidator = new ComposeSchemaValidator();
+        var gKube = new KubeClusterService(guardStore, gVault, loggerFactory.CreateLogger<KubeClusterService>());
+        var gPortal = new PortalProxyConfigurator(guardStore, new DynamicProxyConfigProvider(),
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        var gWol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp = new McpServer(gCompose, gParser, gValidator, gDocker, gKube, guardStore, gPortal, null!,
+            gCerts, gVault, null!, gWol, loggerFactory.CreateLogger<McpServer>());
+        var fullKey = new McpApiKey { Id = 1, Name = "guard", Scopes = "*:*", Enabled = true };
+
+        using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+        var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
+        var liveTools = listResp!["result"]!["tools"]!.AsArray()
+            .Select(t => t!["name"]!.GetValue<string>())
+            .ToHashSet(StringComparer.Ordinal);
+
+        var uncovered = new List<string>();
+        var brokenTools = new List<string>();
+        foreach (var route in discoveredRoutes.OrderBy(r => r, StringComparer.Ordinal))
+        {
+            if (routeToTool.TryGetValue(route, out var toolName))
+            {
+                if (!liveTools.Contains(toolName))
+                    brokenTools.Add($"{route} -> missing MCP tool '{toolName}'");
+            }
+            else if (allowlist.TryGetValue(route, out var justification))
+            {
+                if (string.IsNullOrWhiteSpace(justification))
+                    uncovered.Add($"{route} (empty allowlist justification)");
+            }
+            else
+            {
+                uncovered.Add(route);
+            }
+        }
+
+        Assert(uncovered.Count == 0, $"Unmapped /api/* routes without MCP tool or allowlist entry:\n  {string.Join("\n  ", uncovered)}");
+        Assert(brokenTools.Count == 0, $"Routes mapped to missing MCP tools:\n  {string.Join("\n  ", brokenTools)}");
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

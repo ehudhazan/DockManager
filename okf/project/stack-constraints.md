@@ -4,7 +4,7 @@ title: Stack constraints
 description: Binding dependency, build, container, port, and storage constraints for eh.DockManager, including the audited NuGet allowlist and banned packages.
 tags: [constraints, dependencies, build, security]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T08:15:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-12-01T17:12:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -40,9 +40,10 @@ bearing and must not be removed:
 | `<TrimmerRootAssembly Include="…" />` for `YamlDotNet`, `Fido2`, `Fido2.Models`, `Fido2.AspNet`, `ITfoxtec.Identity.Saml2`, `KubernetesClient`, `Microsoft.IdentityModel.Tokens.Saml`, `System.ServiceModel.Primitives`, `SQLitePCLRaw.batteries_v2`, `SQLitePCLRaw.core` | Keeps the reflection-driven libraries intact under `TrimMode=partial` |
 | `<TrimmerRootDescriptor Include="ILLink.Descriptors.xml" />` | `SignedXml` resolves its digest/signature algorithms via `CryptoConfig` at run time; the descriptor preserves the `*Managed` hash shims and the RSA PKCS#1 formatters, without which SAML metadata / AuthnRequest signing throws `Could not create hash algorithm object` (see [SAML 2.0 SSO](/project/saml-sso.md) and dotnet/runtime#97274) |
 
-Trim analysis still emits IL2026/IL2104 warnings, and NuGet audit still flags the
-SDK-mandated `System.Security.Cryptography.Xml` `10.0.12`; both are warnings, not build
-failures, and are accepted per the allowlist below.
+Trim analysis still emits IL2026/IL2104 warnings; these are accepted warnings, not build
+failures. Upgrading `System.Security.Cryptography.Xml` to `11.0.0` cleared all `NU1903`
+vulnerability warnings (`dotnet list package --vulnerable --include-transitive` reports 0
+vulnerable packages).
 
 # Container baselines
 
@@ -107,13 +108,13 @@ the users table is empty.
 | Package | Version | Role |
 |---------|---------|------|
 | `Yarp.ReverseProxy` | `2.3.0` | Port 443 reverse proxy, SNI routing, WebSockets, scale-to-zero request holding |
-| `YamlDotNet` | `16.3.0` | YAML 1.2 parsing/emitting for `docker-compose.yml` (anchors, multiline blocks) |
+| `YamlDotNet` | `18.1.0` | YAML 1.2 parsing/emitting for `docker-compose.yml` (anchors, multiline blocks) |
 | `Microsoft.Data.Sqlite` | `11.0.0-*` | ACID persistence, `PRAGMA journal_mode = WAL;` at `/data/dockmanager.db` |
 | `Microsoft.AspNetCore.Authentication.OpenIdConnect` | `11.0.0-*` | Google & Microsoft OAuth2 / OIDC |
-| `Fido2.AspNet` | `4.3.2` | WebAuthn / passkey passwordless login |
-| `KubernetesClient` | `18.0.13` (or later) | Multi-cluster Kubernetes management; `>= 18.0.13` carries the CVE-2025-9708 mTLS CA validation fix |
-| `ITfoxtec.Identity.Saml2` | `4.21.0` | SAML 2.0 SP & IdP |
-| `System.Security.Cryptography.Xml` | `10.0.12` | SAML hardening (patched against CVE-2026-47304, CVE-2026-50648) |
+| `Fido2.AspNet` | `4.3.3` | WebAuthn / passkey passwordless login |
+| `KubernetesClient` | `21.0.41` (or later) | Multi-cluster Kubernetes management; `>= 18.0.13` carries the CVE-2025-9708 mTLS CA validation fix |
+| `ITfoxtec.Identity.Saml2` | `4.22.3` | SAML 2.0 SP & IdP |
+| `System.Security.Cryptography.Xml` | `11.0.0` | SAML hardening (resolves `GHSA-r955-8q5j-3h83`, `GHSA-7hqp-7c5m-4vq6`, `GHSA-c399-9853-6jmj` on `10.0.12`) |
 | `Microsoft.IdentityModel.Tokens.Saml` | `8.23.0` | SAML token handling (patched against CVE-2026-50653) |
 
 **Banned:** `Docker.DotNet`, `Sustainsys.Saml2`, `Newtonsoft.Json`, and any third-party TOTP

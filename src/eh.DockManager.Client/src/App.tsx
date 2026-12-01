@@ -3603,6 +3603,14 @@ function MonitorView({
       />
 
       {error && <Callout tone="bad" title="Host metrics error">{error}</Callout>}
+      {caps?.sourceKind === 'ContainerFallback' && (
+        <Callout tone="warn" title="Running in ContainerFallback mode (host root not mounted)">
+          Mounts, host network interfaces, identity, and host processes are unavailable. Add{' '}
+          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">- /:/host:ro,rslave</code> and{' '}
+          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">EHDM_HOST_ROOT=/host</code> to your{' '}
+          <code className="rounded bg-ink-900 px-1 py-0.5 font-mono text-[11px]">docker-compose.yml</code> and recreate the container.
+        </Callout>
+      )}
       {alerts.length > 0 && (
         <Callout tone="warn" title="Active host threshold alerts">
           {alerts.join(' · ')}
@@ -8756,9 +8764,20 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
                   <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const online = (await api.testHost(host.id)).online; notify(online ? `${host.name} is online` : `${host.name} is unreachable`, online ? 'success' : 'error'); }}><Icon name="activity" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Test</span></button>
                   {host.wakeOnLanMac && <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const sent = (await api.wakeHost(host.id)).sent; notify(sent ? 'Magic packet sent' : 'Failed to send', sent ? 'success' : 'error'); }}><Icon name="wifi" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Wake</span></button>}
                   <button className="btn-ghost px-2 py-1 text-xs" onClick={() => { setEditing(host); setPendingCerts(undefined); }}><Icon name="pencil" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Edit</span></button>
-                  <button className="btn-danger px-2 py-1 text-xs" onClick={() => { setDeleteTarget(host); setDeleteConfirmText(''); }}>
-                    <Icon name="trash" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Remove</span>
-                  </button>
+                  {host.kind !== 'UnixSocket' ? (
+                    <button className="btn-danger px-2 py-1 text-xs" onClick={() => { setDeleteTarget(host); setDeleteConfirmText(''); }}>
+                      <Icon name="trash" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Remove</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs opacity-50"
+                      disabled
+                      title="The local Docker host that owns DockManager cannot be deleted."
+                    >
+                      <Icon name="lock" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Local</span>
+                    </button>
+                  )}
                 </>
               }
             >
@@ -9281,17 +9300,19 @@ const MCP_ACTIONS: McpAction[] = ['list', 'read', 'write', 'delete'];
 
 const MCP_RESOURCES: { key: string; label: string; hint: string; actions: McpAction[] }[] = [
   { key: 'stack', label: 'Stacks', hint: 'Deploy, start/stop/restart/down, edit YAML, auto-update, delete.', actions: ['list', 'read', 'write', 'delete'] },
-  { key: 'container', label: 'Containers', hint: 'List, inspect, start/stop/restart/pause, remove and read logs.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'container', label: 'Containers', hint: 'List, inspect, start/stop/restart/pause, recreate, remove and read logs.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'exec', label: 'Exec', hint: 'Run a command inside a container.', actions: ['write'] },
-  { key: 'image', label: 'Images', hint: 'List, pull, remove and prune unused images.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'image', label: 'Images', hint: 'List, build, tag, push, pull, remove and prune unused images.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'volume', label: 'Volumes', hint: 'List, inspect, create, remove and prune Docker volumes.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'network', label: 'Networks', hint: 'List, inspect, create, connect/disconnect containers and remove Docker networks.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'registry', label: 'Registries', hint: 'Private registry credentials.', actions: ['list', 'write', 'delete'] },
-  { key: 'host', label: 'Docker hosts', hint: 'List hosts, test connectivity and Wake-on-LAN.', actions: ['list', 'read', 'write'] },
-  { key: 'cluster', label: 'Kubernetes', hint: 'Namespaces, pods, deployments, services, scale, restart, apply manifests.', actions: ['list', 'read', 'write'] },
+  { key: 'host', label: 'Docker hosts', hint: 'List hosts, metrics, alert rules, test connectivity, Wake-on-LAN and delete remote hosts.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'cluster', label: 'Kubernetes', hint: 'Namespaces, pods, deployments, services, scale, restart, apply manifests and deletes.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'webhook', label: 'Webhooks', hint: 'Notification targets.', actions: ['list', 'write', 'delete'] },
   { key: 'portal', label: 'Portal apps', hint: 'List, edit, hide, reorder, delete and rediscover published apps.', actions: ['list', 'read', 'write', 'delete'] },
-  { key: 'user', label: 'Users', hint: 'List accounts only — MCP can never create, edit or delete users.', actions: ['list'] },
-  { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP and certificate regeneration.', actions: ['read', 'write'] },
-  { key: 'audit', label: 'Audit log', hint: 'Read the activity log.', actions: ['list'] },
+  { key: 'user', label: 'Users', hint: 'Non-admin user management — Admin accounts are always protected.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update and certificate regeneration.', actions: ['read', 'write'] },
+  { key: 'audit', label: 'Audit & events', hint: 'Read the activity log and event history.', actions: ['list', 'read'] },
   { key: 'convert', label: 'Converters', hint: 'docker run ↔ Compose ↔ Kubernetes conversion.', actions: ['read'] }
 ];
 

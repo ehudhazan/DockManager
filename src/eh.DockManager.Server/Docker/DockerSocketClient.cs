@@ -464,7 +464,8 @@ public sealed class DockerSocketClient : IDisposable
         => await GetJsonOrNullAsync($"/networks/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
 
     public async Task<JsonDocument> CreateNetworkAsync(string name, string? driver = null, bool isInternal = false,
-        bool attachable = true, string? subnet = null, string? gateway = null, CancellationToken ct = default)
+        bool attachable = true, string? subnet = null, string? gateway = null,
+        IDictionary<string, string>? labels = null, CancellationToken ct = default)
     {
         object? ipam = null;
         if (!string.IsNullOrWhiteSpace(subnet))
@@ -481,18 +482,30 @@ public sealed class DockerSocketClient : IDisposable
             Driver = string.IsNullOrWhiteSpace(driver) ? "bridge" : driver,
             Internal = isInternal,
             Attachable = attachable,
-            IPAM = ipam
+            IPAM = ipam,
+            Labels = labels is { Count: > 0 } ? labels : null
         });
         var body = await PostAsync("/networks/create", payload, ct).ConfigureAwait(false);
         return JsonDocument.Parse(body);
     }
 
-    public Task ConnectNetworkAsync(string networkId, string containerId, string? ipv4Address = null, CancellationToken ct = default)
+    public Task ConnectNetworkAsync(string networkId, string containerId, string? ipv4Address = null,
+        IEnumerable<string>? aliases = null, CancellationToken ct = default)
     {
+        var aliasList = aliases?.Where(a => !string.IsNullOrWhiteSpace(a)).Select(a => a.Trim()).ToArray();
+        object? endpointConfig = null;
+        if (!string.IsNullOrWhiteSpace(ipv4Address) || aliasList is { Length: > 0 })
+        {
+            endpointConfig = new
+            {
+                IPAMConfig = string.IsNullOrWhiteSpace(ipv4Address) ? null : new { IPv4Address = ipv4Address.Trim() },
+                Aliases = aliasList is { Length: > 0 } ? aliasList : null
+            };
+        }
         var payload = JsonSerializer.Serialize(new
         {
             Container = containerId,
-            EndpointConfig = string.IsNullOrWhiteSpace(ipv4Address) ? null : new { IPAMConfig = new { IPv4Address = ipv4Address.Trim() } }
+            EndpointConfig = endpointConfig
         });
         return PostAsync($"/networks/{Uri.EscapeDataString(networkId)}/connect", payload, ct);
     }

@@ -9482,19 +9482,20 @@ type McpAction = 'list' | 'read' | 'write' | 'delete';
 const MCP_ACTIONS: McpAction[] = ['list', 'read', 'write', 'delete'];
 
 const MCP_RESOURCES: { key: string; label: string; hint: string; actions: McpAction[] }[] = [
-  { key: 'stack', label: 'Stacks', hint: 'Deploy, start/stop/restart/down, edit YAML, auto-update, delete.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'stack', label: 'Stacks', hint: 'Deploy, start/stop/restart/down, edit YAML, settings, auto-update, secrets and delete.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'container', label: 'Containers', hint: 'List, inspect, start/stop/restart/pause, recreate, remove and read logs.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'exec', label: 'Exec', hint: 'Run a command inside a container.', actions: ['write'] },
   { key: 'image', label: 'Images', hint: 'List, build, tag, push, pull, remove and prune unused images.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'volume', label: 'Volumes', hint: 'List, inspect, create, remove and prune Docker volumes.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'network', label: 'Networks', hint: 'List, inspect, create, connect/disconnect containers and remove Docker networks.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'registry', label: 'Registries', hint: 'Private registry credentials.', actions: ['list', 'write', 'delete'] },
-  { key: 'host', label: 'Docker hosts', hint: 'List hosts, metrics, alert rules, test connectivity, Wake-on-LAN and delete remote hosts.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'host', label: 'Docker hosts', hint: 'List hosts, metrics, alerts, alert rules, test connectivity, Wake-on-LAN and delete remote hosts.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'cluster', label: 'Kubernetes', hint: 'Namespaces, pods, deployments, services, scale, restart, apply manifests and deletes.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'webhook', label: 'Webhooks', hint: 'Notification targets.', actions: ['list', 'write', 'delete'] },
-  { key: 'portal', label: 'Portal apps', hint: 'List, edit, hide, reorder, delete and rediscover published apps.', actions: ['list', 'read', 'write', 'delete'] },
-  { key: 'user', label: 'Users', hint: 'Non-admin user management — Admin accounts are always protected.', actions: ['list', 'read', 'write', 'delete'] },
-  { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update, MCP keys and certificate regeneration.', actions: ['read', 'write', 'delete'] },
+  { key: 'portal', label: 'Portal apps', hint: 'List, edit, hide, reorder, proxy logs (read/clear), delete and rediscover published apps.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'user', label: 'Users', hint: 'Non-admin user management (list, pending, approve, create, edit, delete) — Admin accounts are always protected.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'mcp_key', label: 'MCP API keys', hint: 'List, create, edit, rotate and revoke scoped MCP bearer tokens (self-delete is always blocked).', actions: ['list', 'write', 'delete'] },
+  { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update and certificate regeneration.', actions: ['read', 'write'] },
   { key: 'audit', label: 'Audit & events', hint: 'Read the activity log and event history.', actions: ['list', 'read'] },
   { key: 'convert', label: 'Converters', hint: 'docker run ↔ Compose ↔ Kubernetes conversion.', actions: ['read'] }
 ];

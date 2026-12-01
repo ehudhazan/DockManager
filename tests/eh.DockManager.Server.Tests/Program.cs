@@ -1460,9 +1460,17 @@ try
             Assert(toolsArr.Count >= 149, $"Expected >= 149 MCP tools, got {toolsArr.Count}");
         }
 
-        // Non-admin key refused on admin MCP key tool
+        // Non-admin / system-only key refused on mcp_key tools; mcp_key:list allows list only
         var denied = await CallP8(readOnlyKey, "list_mcp_keys");
         Assert(denied!["error"]!["code"]!.GetValue<int>() == -32003, "Non-admin key must be refused on list_mcp_keys (-32003)");
+        var (sysOnlyKey, _) = await keySvcP8.CreateAsync("sys-only", "system:read+write");
+        var sysDenied = await CallP8(sysOnlyKey, "list_mcp_keys");
+        Assert(sysDenied!["error"]!["code"]!.GetValue<int>() == -32003, "system:read+write must not implicitly grant mcp_key access");
+        var (mcpListKey, _) = await keySvcP8.CreateAsync("mcp-list", "mcp_key:list");
+        var mcpListOk = await CallP8(mcpListKey, "list_mcp_keys");
+        Assert(mcpListOk!["error"] is null, "mcp_key:list must allow list_mcp_keys");
+        var mcpCreateDenied = await CallP8(mcpListKey, "create_mcp_key", new { name = "nope" });
+        Assert(mcpCreateDenied!["error"]!["code"]!.GetValue<int>() == -32003, "mcp_key:list must refuse create_mcp_key");
 
         // create_mcp_key returns token once; list_mcp_keys never leaks secret/hash
         var createdResp = await CallP8(callerKey, "create_mcp_key", new { name = "temp-agent", scopes = new[] { "stack:read", "container:list" } });

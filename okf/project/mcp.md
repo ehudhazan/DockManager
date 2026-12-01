@@ -4,7 +4,7 @@ title: MCP server permissions & audit
 description: How the built-in MCP server authenticates scoped bearer keys, the resource:action[:target] scope grammar it enforces, the tool surface it exposes, and how every MCP action is attributed in the audit log.
 tags: [mcp, security, permissions, audit, api, scopes]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-12-01T19:30:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-12-01T19:35:00Z }
 sources:
   - id: mcp-src
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
@@ -120,7 +120,8 @@ never return stored secrets or signing passwords.
 | `webhook` | list, save, delete, test |
 | `portal` | list, save, delete, refresh, `list_portal_candidates`, `bulk_add_portal_apps`, `reorder_portal_apps`, `get_portal_app_logs`, `clear_portal_app_logs` (dry-run without `confirm`), `get_portal_landing` |
 | `user` | `list_users`, `list_pending_users`, `get_user`, `create_user`, `update_user`, `approve_user`, `delete_user` (dry-run without `confirm`) — **all non-admin users only** |
-| `system` | `get_settings`, `update_settings` (portal-domain subset), `get_system_settings`, `update_system_settings` (full `/api/system/settings` shape), `list_mcp_keys`, `create_mcp_key` (secret returned once), `update_mcp_key`, `rotate_mcp_key` (new secret returned once), `delete_mcp_key` (refuses self-delete; dry-run without `confirm`), `create_backup` (writes to `EHDM_BACKUP_DIR`, returns `{path, bytes, sha256}`, auto-pruned after 1 h unless pinned), `restore_backup` (dry-run without `confirm`, pre-restore copy + restart), `get_system_info`, `get_system_health`, `get_system_dashboard`, `get_system_network`, `regenerate_certificate`, `get_certificate_download`, `get_acme_settings`, `update_acme_settings`, `issue_acme_certificate`, `get_self_update`, `update_self_update`, `check_self_update`, `apply_self_update`, `get_oidc_provider`, `save_oidc_provider`, `get_saml_sp`, `save_saml_sp`, `get_saml_idp`, `save_saml_idp` |
+| `mcp_key` | `list_mcp_keys`, `create_mcp_key` (secret returned once), `update_mcp_key`, `rotate_mcp_key` (new secret returned once), `delete_mcp_key` (refuses self-delete; dry-run without `confirm`) |
+| `system` | `get_settings`, `update_settings` (portal-domain subset), `get_system_settings`, `update_system_settings` (full `/api/system/settings` shape), `create_backup` (writes to `EHDM_BACKUP_DIR`, returns `{path, bytes, sha256}`, auto-pruned after 1 h unless pinned), `restore_backup` (dry-run without `confirm`, pre-restore copy + restart), `get_system_info`, `get_system_health`, `get_system_dashboard`, `get_system_network`, `regenerate_certificate`, `get_certificate_download`, `get_acme_settings`, `update_acme_settings`, `issue_acme_certificate`, `get_self_update`, `update_self_update`, `check_self_update`, `apply_self_update`, `get_oidc_provider`, `save_oidc_provider`, `get_saml_sp`, `save_saml_sp`, `get_saml_idp`, `save_saml_idp` |
 | `audit` | `list_audit`, `get_events` |
 
 ## Portal: DockManager's own entry protected

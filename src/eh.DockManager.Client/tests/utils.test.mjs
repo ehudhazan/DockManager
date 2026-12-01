@@ -2,6 +2,9 @@
 import assert from 'node:assert/strict';
 import {
   chartHoverIndex,
+  computeXAxisIndices,
+  computeYAxisTicks,
+  formatAxisTimestamp,
   formatChartTimestamp,
   formatPullEvent,
   isSensitiveEnvKey,
@@ -90,6 +93,26 @@ test('formatChartTimestamp handles valid and invalid timestamps', () => {
   const formatted = formatChartTimestamp(nowIso);
   assert.equal(typeof formatted, 'string');
   assert.ok(formatted.length > 0);
+});
+
+test('computeYAxisTicks returns descending evenly spaced ticks', () => {
+  assert.deepEqual(computeYAxisTicks(0, 100, 5), [100, 75, 50, 25, 0]);
+  assert.deepEqual(computeYAxisTicks(0, 0, 3), [1, 0.5, 0]);
+});
+
+test('computeXAxisIndices includes endpoints and deduplicates short series', () => {
+  assert.deepEqual(computeXAxisIndices(0, 5), []);
+  assert.deepEqual(computeXAxisIndices(2, 5), [0, 1]);
+  assert.deepEqual(computeXAxisIndices(5, 5), [0, 1, 2, 3, 4]);
+  assert.deepEqual(computeXAxisIndices(13, 5), [0, 3, 6, 9, 12]);
+});
+
+test('formatAxisTimestamp formats short and multi-day spans', () => {
+  assert.equal(formatAxisTimestamp(undefined, 1000), '');
+  assert.equal(formatAxisTimestamp('bad', 1000), '');
+  const iso = '2026-12-01T12:34:56.000Z';
+  assert.ok(formatAxisTimestamp(iso, 5 * 60 * 1000).length > 0);
+  assert.ok(formatAxisTimestamp(iso, 3 * 24 * 3600 * 1000).includes(' '));
 });
 
 console.log(`utils.test.mjs: ${passed} checks passed`);

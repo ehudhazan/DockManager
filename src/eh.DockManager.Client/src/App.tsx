@@ -3450,6 +3450,7 @@ function MonitorView({
   const [alerts, setAlerts] = useState<string[]>([]);
   const [history, setHistory] = useState<HostHistoryPoint[]>([]);
   const [containers, setContainers] = useState<DashboardContainerInfo[]>([]);
+  const [netSummary, setNetSummary] = useState<NetworkSummary | null>(null);
   const [range, setRange] = useState<'10m' | '1h' | '24h' | '7d'>('10m');
   const [tab, setTab] = useState<'cpu' | 'memory' | 'disk' | 'network' | 'sensors' | 'processes' | 'containers'>('cpu');
   const [paused, setPaused] = useState(false);
@@ -3474,6 +3475,7 @@ function MonitorView({
       setAlerts(m.alerts ?? []);
       setHistory(h.points ?? []);
       if (dash?.containers) setContainers(dash.containers);
+      if (dash?.network) setNetSummary(dash.network);
       setError(null);
     } catch (e) {
       setError((e as Error).message);
@@ -3506,9 +3508,10 @@ function MonitorView({
     const effective = Math.max(2, refresh);
     const timer = window.setInterval(() => {
       void api.hostHistory(hostId, range).then((h) => setHistory(h.points ?? [])).catch(() => undefined);
+      void api.network(activeHost).then(setNetSummary).catch(() => undefined);
     }, effective * 1000);
     return () => window.clearInterval(timer);
-  }, [hostId, range, paused, refresh]);
+  }, [hostId, activeHost, range, paused, refresh]);
 
   const caps = sample?.capabilities;
   const cpu = sample?.cpu;
@@ -3519,6 +3522,12 @@ function MonitorView({
   const netList = sample?.network ?? [];
   const totalRxBps = netList.reduce((s, n) => s + n.rxBps, 0);
   const totalTxBps = netList.reduce((s, n) => s + n.txBps, 0);
+  const lastSummaryPoint = netSummary?.history?.at(-1);
+  const netSummaryRxBps = lastSummaryPoint?.rxBytesPerSec ?? 0;
+  const netSummaryTxBps = lastSummaryPoint?.txBytesPerSec ?? 0;
+  const netSummaryRxSeries = (netSummary?.history ?? []).map((p) => p.rxBytesPerSec);
+  const netSummaryTxSeries = (netSummary?.history ?? []).map((p) => p.txBytesPerSec);
+  const netSummaryTimestamps = (netSummary?.history ?? []).map((p) => p.timestamp);
   const sensors = sample?.sensors ?? [];
   const maxTemp = sensors.length > 0 ? Math.max(...sensors.map((s) => s.valueCelsius)) : null;
 
@@ -3636,8 +3645,20 @@ function MonitorView({
         />
         <StatTile
           label="Network I/O"
-          value={caps?.network.available ? `${formatRate(totalRxBps)} / ${formatRate(totalTxBps)}` : '—'}
-          hint={caps?.network.available ? `${netList.length} interface(s)` : (caps?.network.reason ?? 'Unavailable')}
+          value={
+            caps?.network.available
+              ? `${formatRate(totalRxBps)} / ${formatRate(totalTxBps)}`
+              : netSummary
+                ? `${formatRate(netSummaryRxBps)} / ${formatRate(netSummaryTxBps)}`
+                : '—'
+          }
+          hint={
+            caps?.network.available
+              ? `${netList.length} interface(s)`
+              : netSummary
+                ? `Container aggregate · 1h ${formatBytes(netSummary.rxLast1hBytes + netSummary.txLast1hBytes)}`
+                : (caps?.network.reason ?? 'Unavailable')
+          }
           icon="network"
         />
         <StatTile
@@ -3665,6 +3686,7 @@ function MonitorView({
                   height={120}
                   timestamps={timestamps}
                   strokeWidth={1.8}
+                  yAxisLabel="CPU utilization (%)"
                 />
                 <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-400">
                   <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-sky-400" /> Total</span>
@@ -3724,6 +3746,7 @@ function MonitorView({
                 height={120}
                 timestamps={timestamps}
                 strokeWidth={1.8}
+                yAxisLabel="Memory & Swap (%)"
               />
               <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-400">
                 <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" /> Memory %</span>
@@ -3754,7 +3777,7 @@ function MonitorView({
       {tab === 'disk' && (
         <div className="space-y-4">
           <Section title={`Disk I/O throughput (${range})`}>
-            <TrafficChart inData={diskReadSeries} outData={diskWriteSeries} inLabel="Read" outLabel="Write" timestamps={timestamps} />
+            <TrafficChart inData={diskReadSeries} outData={diskWriteSeries} inLabel="Read" outLabel="Write" timestamps={timestamps} yAxisLabel="Disk throughput (rate)" />
           </Section>
 
           <Section title="Block device I/O">
@@ -3814,12 +3837,17 @@ function MonitorView({
       )}
 
       {tab === 'network' && (
-        <Section title={`Host network interfaces (${range})`}>
-          {!caps?.network.available ? (
-            <div className="text-xs text-slate-400">{caps?.network.reason ?? 'Unavailable'}</div>
-          ) : (
-            <>
-              <TrafficChart inData={netRxSeries} outData={netTxSeries} inLabel="Rx" outLabel="Tx" timestamps={timestamps} />
+        <div className="space-y-4">
+          {caps?.network.available ? (
+            <Section title={`Host network interfaces (${range})`}>
+              <TrafficChart
+                inData={netRxSeries}
+                outData={netTxSeries}
+                inLabel="Rx"
+                outLabel="Tx"
+                timestamps={timestamps}
+                yAxisLabel="Host network throughput (rate)"
+              />
               <div className="mt-3 overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="text-left text-slate-400">
@@ -3843,9 +3871,92 @@ function MonitorView({
                   </tbody>
                 </table>
               </div>
-            </>
+            </Section>
+          ) : (
+            <Section
+              title="Container network traffic"
+              description={caps?.network.reason ?? 'Host NIC counters unavailable; showing container-aggregated Docker network metrics.'}
+            >
+              {netSummary ? (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="rounded-lg border border-ink-800 bg-ink-900/50 p-2.5 text-xs">
+                      <div className="text-[11px] text-slate-400">Received (1h)</div>
+                      <div className="mt-0.5 font-semibold tabular-nums text-sky-300">{formatBytes(netSummary.rxLast1hBytes)}</div>
+                    </div>
+                    <div className="rounded-lg border border-ink-800 bg-ink-900/50 p-2.5 text-xs">
+                      <div className="text-[11px] text-slate-400">Sent (1h)</div>
+                      <div className="mt-0.5 font-semibold tabular-nums text-emerald-300">{formatBytes(netSummary.txLast1hBytes)}</div>
+                    </div>
+                    <div className="rounded-lg border border-ink-800 bg-ink-900/50 p-2.5 text-xs">
+                      <div className="text-[11px] text-slate-400">Received (24h)</div>
+                      <div className="mt-0.5 font-semibold tabular-nums text-sky-300">{formatBytes(netSummary.rxLast24hBytes)}</div>
+                    </div>
+                    <div className="rounded-lg border border-ink-800 bg-ink-900/50 p-2.5 text-xs">
+                      <div className="text-[11px] text-slate-400">Sent (24h)</div>
+                      <div className="mt-0.5 font-semibold tabular-nums text-emerald-300">{formatBytes(netSummary.txLast24hBytes)}</div>
+                    </div>
+                  </div>
+
+                  <TrafficChart
+                    inData={netSummaryRxSeries}
+                    outData={netSummaryTxSeries}
+                    inLabel="Rx"
+                    outLabel="Tx"
+                    timestamps={netSummaryTimestamps}
+                    yAxisLabel="Container network throughput (rate)"
+                  />
+
+                  <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                    <div>Packets Rx/Tx: <strong className="tabular-nums">{formatNumber(netSummary.rxPackets)} / {formatNumber(netSummary.txPackets)}</strong></div>
+                    <div>Errors Rx/Tx: <strong className="tabular-nums">{formatNumber(netSummary.rxErrors)} / {formatNumber(netSummary.txErrors)}</strong></div>
+                    <div>Drops Rx/Tx: <strong className="tabular-nums">{formatNumber(netSummary.rxDropped)} / {formatNumber(netSummary.txDropped)}</strong></div>
+                    <div>Live Rx/Tx: <strong className="tabular-nums">{formatRate(netSummaryRxBps)} / {formatRate(netSummaryTxBps)}</strong></div>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-xs text-slate-400">Collecting container network samples…</div>
+              )}
+
+              {containers.length > 0 && (
+                <div className="mt-4 overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="text-left text-slate-400">
+                      <tr className="border-b border-ink-800">
+                        <th className="py-1.5 pr-3">Container</th>
+                        <th className="py-1.5 pr-3">Rx total</th>
+                        <th className="py-1.5 pr-3">Tx total</th>
+                        <th className="py-1.5">Errors / Drops</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[...containers]
+                        .sort((a, b) => (b.networkRxBytes + b.networkTxBytes) - (a.networkRxBytes + a.networkTxBytes))
+                        .map((c) => (
+                          <tr key={c.id} className="border-b border-ink-900/70">
+                            <td className="py-1.5 pr-3">
+                              <button
+                                type="button"
+                                className="font-mono text-sky-300 hover:underline"
+                                onClick={() => inspect(c.id, c.name, 'stats')}
+                              >
+                                {c.name}
+                              </button>
+                            </td>
+                            <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{formatBytes(c.networkRxBytes)}</td>
+                            <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{formatBytes(c.networkTxBytes)}</td>
+                            <td className="whitespace-nowrap py-1.5 tabular-nums text-slate-400">
+                              {c.networkRxErrors + c.networkTxErrors} err · {c.networkRxDropped + c.networkTxDropped} drop
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Section>
           )}
-        </Section>
+        </div>
       )}
 
       {tab === 'sensors' && (
@@ -3859,6 +3970,7 @@ function MonitorView({
                     height={110}
                     timestamps={tempTimestamps}
                     strokeWidth={1.8}
+                    yAxisLabel="Temperature (°C)"
                   />
                   <div className="mt-1.5 flex items-center gap-3 text-[10px] text-slate-400">
                     <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-orange-400" /> Max temp</span>
@@ -6210,11 +6322,11 @@ function ContainerStatsPanel({
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="card p-3">
           <div className="flex items-baseline justify-between text-xs text-slate-400"><span>CPU</span><span>{formatPercent(cpu[cpu.length - 1] ?? 0)}</span></div>
-          <Sparkline data={cpu} stroke="#38bdf8" height={70} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} />
+          <Sparkline data={cpu} stroke="#38bdf8" height={70} label="CPU" timestamps={timestamps} formatValue={(v) => formatPercent(v)} yAxisLabel="CPU (%)" />
         </div>
         <div className="card p-3">
           <div className="flex items-baseline justify-between text-xs text-slate-400"><span>Memory</span><span>{formatBytes((ram[ram.length - 1] ?? 0) * 1024 * 1024)}</span></div>
-          <Sparkline data={ram} stroke="#34d399" height={70} label="Memory" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} />
+          <Sparkline data={ram} stroke="#34d399" height={70} label="Memory" timestamps={timestamps} formatValue={(v) => formatBytes(v * 1024 * 1024)} yAxisLabel="Memory" />
         </div>
       </div>
 

@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-12-01T16:07:30Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-12-01T16:35:20Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -26,7 +26,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
 |------|------|
 | `src/App.tsx` | App shell (sidebar, top bar, bottom nav, command palette) plus every view and the terminal drawer |
 | `src/yaml.ts` | Compose schema tree, completion engine, smart Enter/Tab indentation and the local enum lint behind `YamlEditor` |
-| `src/utils.ts` | Pure client helpers: incremental SSE parser (`parseSseLines`) for `POST /api/images/pull`, pull-progress formatter (`formatPullEvent`), ANSI SGR log tokenizer (`parseAnsiSegments`), sensitive env key matcher (`isSensitiveEnvKey`), text download helper (`downloadTextFile`), and chart hover/summary helpers (`chartHoverIndex`, `summarizeSeries`, `formatChartTimestamp`) |
+| `src/utils.ts` | Pure client helpers: incremental SSE parser (`parseSseLines`) for `POST /api/images/pull`, pull-progress formatter (`formatPullEvent`), ANSI SGR log tokenizer (`parseAnsiSegments`), sensitive env key matcher (`isSensitiveEnvKey`), text download helper (`downloadTextFile`), and chart hover/axis/summary helpers (`chartHoverIndex`, `summarizeSeries`, `formatChartTimestamp`, `computeYAxisTicks`, `computeXAxisIndices`, `formatAxisTimestamp`) |
 | `src/ui.tsx` | Shared atoms: `InfoTip`, `StatusPill`, `RoleBadge`, `PageHeader`, `Section`, `StatTile`, `EmptyState`, `InteractiveChart`, `Sparkline`, `TrafficChart`, `MiniMetric`, `Tabs`, `Toggle`, `Field`, `ConfirmButton`, `Modal`, `Callout`, `Skeleton`, `Expand`, `MetricRow`, `NetworkPair`, `RefreshControl`, `counterRate`, `usePersistentState`, `classNames`, `formatBytes`, `formatNumber`, `formatPercent`, `formatRate`, `formatDuration`, `intervalLabel`, `roleBlurb`, and the `Notify`/`OpenTerminal`/`ChartSeries` prop types |
 | `src/icons.tsx` | Dependency-free 24x24 line-icon set (`Icon` + `IconName`), replacing the original emoji |
 | `src/index.css` | Tailwind layers plus focus rings, background gradient, thin mobile scrollbars, and min touch heights |
@@ -94,8 +94,10 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   [Dashboard metrics & aggregation](/project/dashboard.md). `MonitorView` (`#monitor`) uses
   `InteractiveChart` (with hex SVG `stroke` colors, never Tailwind `stroke-*` utility classes) and
   `TrafficChart` across its tabs: **CPU** (Total/User/System), **Memory** (Memory/Swap %), **Disk**
-  (Read/Write throughput), **Network** (Rx/Tx throughput, always shown with a `collecting samples…`
-  fallback), and **Sensors** (Max temperature history), with responsive `grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`
+  (Read/Write throughput), **Network** (host NICs + `TrafficChart` when host-scoped `/proc/net/dev` is
+  available, or container-aggregated `NetworkSummary` 1h/24h totals, `TrafficChart`, packets/errors/drops,
+  and per-container Rx/Tx table plus live **Network I/O** KPI tile fallback when containerized without
+  `/host`), and **Sensors** (Max temperature history), with responsive `grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`
   KPI tiles and wrapping header controls for narrow mobile and wide PC screens.
 * **Portal visibility, order, delete & bulk add.** `PortalLandingView` collapses its action buttons,
   subtitle, search/toggles bar, and category filter chips by default behind a single compact **App
@@ -178,12 +180,14 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   load and process counters. Two shared atoms keep them consistent — `MiniMetric` (label + value +
   `Sparkline`) and `counterRate` (cumulative counter → per-second rate, 0 on a counter reset). The same
   pattern is the default for any new operational surface.
-* **Interactive chart hover tooltips.** Every `Sparkline`, `MiniMetric`, and `TrafficChart` delegates to
+* **Interactive chart hover tooltips & axes.** Every `Sparkline`, `MiniMetric`, and `TrafficChart` delegates to
   the shared `InteractiveChart` atom: hovering moves a vertical pointing line and circular series markers
   across the samples and opens a portalled (`document.body`, `z-[65]`, viewport-clamped) tooltip showing
   the sample timestamp (or sample index) plus the formatted value, `min`, `avg`, and `peak` for **every**
   series in the chart. Pointing lines and dots use HTML overlays so `preserveAspectRatio="none"` SVGs
-  never stretch circular markers into ovals.
+  never stretch circular markers into ovals. Full-size charts (`height >= 56`, or `showAxes`) also render
+  Y-axis tick labels with horizontal dashed gridlines (`computeYAxisTicks`) and X-axis time ticks with
+  axis labels (`computeXAxisIndices`, `formatAxisTimestamp`).
 * **Log timestamps.** The container-inspector log view has a **Show timestamps** checkbox (persisted as
   `ehdm.logs.timestamps`, default on) that maps to Docker's `timestamps` flag; stack/pod logs honour the
   same preference.

@@ -3,7 +3,14 @@ import { cloneElement, isValidElement, useCallback, useEffect, useId, useLayoutE
 import { createPortal } from 'react-dom';
 import type { ReactElement, ReactNode } from 'react';
 import { Icon, type IconName } from './icons';
-import { chartHoverIndex, formatChartTimestamp, summarizeSeries } from './utils';
+import {
+  chartHoverIndex,
+  computeXAxisIndices,
+  computeYAxisTicks,
+  formatAxisTimestamp,
+  formatChartTimestamp,
+  summarizeSeries
+} from './utils';
 import {
   INDENT,
   enterInsertion,
@@ -407,12 +414,18 @@ export function InteractiveChart({
   series,
   height = 30,
   timestamps,
-  strokeWidth = 1.6
+  strokeWidth = 1.6,
+  showAxes,
+  yAxisLabel,
+  xAxisLabel
 }: {
   series: ChartSeries[];
   height?: number;
   timestamps?: string[];
   strokeWidth?: number;
+  showAxes?: boolean;
+  yAxisLabel?: string;
+  xAxisLabel?: string;
 }) {
   const length = Math.max(0, ...series.map((s) => s.data.length));
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -475,11 +488,19 @@ export function InteractiveChart({
 
   const xPct = activeIndex !== null ? (activeIndex / (length - 1)) * 100 : 0;
   const tsLabel = activeIndex !== null ? formatChartTimestamp(timestamps?.[activeIndex]) : null;
+  const axes = showAxes ?? height >= 56;
+  const fmtY = series[0]?.formatValue ?? ((v: number) => v.toFixed(1));
+  const yTickCount = height >= 100 ? 5 : 3;
+  const yTicks = axes ? computeYAxisTicks(min, max, yTickCount) : [];
+  const xIndices = axes ? computeXAxisIndices(length, 5) : [];
+  const firstMs = timestamps?.[0] ? new Date(timestamps[0]).getTime() : Number.NaN;
+  const lastMs = timestamps?.[length - 1] ? new Date(timestamps[length - 1]).getTime() : Number.NaN;
+  const spanMs = Number.isFinite(firstMs) && Number.isFinite(lastMs) ? Math.max(0, lastMs - firstMs) : 0;
 
-  return (
+  const plotElement = (
     <div
       ref={wrapRef}
-      className="relative select-none"
+      className={classNames('relative select-none', axes && 'min-w-0 flex-1 border-b border-l border-ink-700/80')}
       style={{ height }}
       onMouseMove={(event) => {
         const rect = event.currentTarget.getBoundingClientRect();
@@ -489,6 +510,19 @@ export function InteractiveChart({
       }}
       onMouseLeave={() => setHoverIndex(null)}
     >
+      {axes &&
+        yTicks.map((_, idx) => {
+          const topPct = yTicks.length > 1 ? (idx / (yTicks.length - 1)) * 100 : 0;
+          return (
+            <div
+              key={`grid-${idx}`}
+              className="pointer-events-none absolute inset-x-0 border-t border-dashed border-ink-800/70"
+              style={{ top: `${topPct}%` }}
+            >
+              <span className="absolute -left-1 -top-px h-px w-1 bg-ink-600" />
+            </div>
+          );
+        })}
       <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" preserveAspectRatio="none">
         {series.map((s) =>
           s.fill && s.data.length >= 2 ? <polygon key={`${s.label}-fill`} points={toArea(s.data)} fill={s.fill} /> : null
@@ -559,6 +593,61 @@ export function InteractiveChart({
       )}
     </div>
   );
+
+  if (!axes) return plotElement;
+
+  const resolvedXLabel = xAxisLabel ?? (timestamps && timestamps.length > 0 ? `Time (${length} samples)` : `Samples (${length})`);
+
+  return (
+    <div className="select-none">
+      {yAxisLabel && (
+        <div className="mb-1 text-[10px] font-medium text-slate-400">{yAxisLabel}</div>
+      )}
+      <div className="flex items-stretch">
+        <div
+          className="flex w-14 shrink-0 flex-col justify-between pr-2 text-right text-[10px] leading-none tabular-nums text-slate-400 sm:w-16"
+          style={{ height }}
+        >
+          {yTicks.map((tick, idx) => (
+            <span key={`y-${idx}`} className="truncate">
+              {fmtY(tick)}
+            </span>
+          ))}
+        </div>
+        {plotElement}
+      </div>
+      <div className="flex">
+        <div className="w-14 shrink-0 sm:w-16" />
+        <div className="relative min-w-0 flex-1 pt-1.5">
+          {xIndices.map((idx, i) => {
+            const leftPct = length > 1 ? (idx / (length - 1)) * 100 : 0;
+            const tickLabel = (timestamps?.[idx] ? formatAxisTimestamp(timestamps[idx], spanMs) : '') || `#${idx + 1}`;
+            const alignClass =
+              i === 0 ? 'translate-x-0 text-left' : i === xIndices.length - 1 ? '-translate-x-full text-right' : '-translate-x-1/2 text-center';
+            return (
+              <div
+                key={`x-${idx}`}
+                className={classNames('pointer-events-none absolute top-0', alignClass)}
+                style={{ left: `${leftPct}%` }}
+              >
+                <span
+                  className={classNames(
+                    'block h-1 w-px bg-ink-600',
+                    i === 0 ? 'mr-auto' : i === xIndices.length - 1 ? 'ml-auto' : 'mx-auto'
+                  )}
+                />
+                <span className="block whitespace-nowrap text-[10px] leading-tight tabular-nums text-slate-400">
+                  {tickLabel}
+                </span>
+              </div>
+            );
+          })}
+          <div className="h-3.5" aria-hidden="true" />
+          <div className="mt-0.5 text-center text-[10px] text-slate-500">{resolvedXLabel}</div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export function Sparkline({
@@ -567,7 +656,10 @@ export function Sparkline({
   height = 30,
   label = 'Value',
   timestamps,
-  formatValue
+  formatValue,
+  showAxes,
+  yAxisLabel,
+  xAxisLabel
 }: {
   data: number[];
   stroke?: string;
@@ -575,9 +667,22 @@ export function Sparkline({
   label?: string;
   timestamps?: string[];
   formatValue?: (value: number) => string;
+  showAxes?: boolean;
+  yAxisLabel?: string;
+  xAxisLabel?: string;
 }) {
   if (data.length < 2) return <div style={{ height }} className="text-[10px] text-slate-400">awaiting samples…</div>;
-  return <InteractiveChart series={[{ label, data, stroke, formatValue }]} height={height} timestamps={timestamps} strokeWidth={1.6} />;
+  return (
+    <InteractiveChart
+      series={[{ label, data, stroke, formatValue }]}
+      height={height}
+      timestamps={timestamps}
+      strokeWidth={1.6}
+      showAxes={showAxes}
+      yAxisLabel={yAxisLabel}
+      xAxisLabel={xAxisLabel}
+    />
+  );
 }
 
 /** A labelled sparkline row for dense operational panels (portal cards, stacks, inspectors). */
@@ -984,7 +1089,9 @@ export function TrafficChart({
   inLabel = 'In',
   outLabel = 'Out',
   timestamps,
-  formatValue = formatRate
+  formatValue = formatRate,
+  yAxisLabel = 'Throughput (rate)',
+  xAxisLabel
 }: {
   inData: number[];
   outData: number[];
@@ -993,6 +1100,8 @@ export function TrafficChart({
   outLabel?: string;
   timestamps?: string[];
   formatValue?: (value: number) => string;
+  yAxisLabel?: string;
+  xAxisLabel?: string;
 }) {
   const length = Math.max(inData.length, outData.length);
   if (length < 2) {
@@ -1013,6 +1122,9 @@ export function TrafficChart({
         height={height}
         timestamps={timestamps}
         strokeWidth={1.8}
+        showAxes
+        yAxisLabel={yAxisLabel}
+        xAxisLabel={xAxisLabel}
       />
       <div className="mt-1 flex items-center justify-end gap-3 text-[10px] text-slate-400">
         <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-sky-400" /> {inLabel}</span>

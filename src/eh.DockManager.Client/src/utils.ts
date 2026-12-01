@@ -174,3 +174,45 @@ export function formatChartTimestamp(input: string | undefined): string | null {
   const day = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
   return `${day}, ${time}`;
 }
+
+/** Computes evenly spaced Y-axis tick values from top (max) to bottom (min). */
+export function computeYAxisTicks(min: number, max: number, count: number): number[] {
+  const safeCount = Math.max(2, Math.floor(count));
+  const lo = Number.isFinite(min) ? min : 0;
+  const hi = Number.isFinite(max) && max > lo ? max : lo + 1;
+  const step = (hi - lo) / (safeCount - 1);
+  return Array.from({ length: safeCount }, (_, i) => hi - i * step);
+}
+
+/** Picks evenly spaced sample indices along [0..length-1] for X-axis ticks. */
+export function computeXAxisIndices(length: number, maxTicks = 5): number[] {
+  if (length <= 0) return [];
+  if (length === 1) return [0];
+  const count = Math.min(length, Math.max(2, Math.floor(maxTicks)));
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const idx = Math.round((i / (count - 1)) * (length - 1));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      out.push(idx);
+    }
+  }
+  return out;
+}
+
+/** Formats an ISO timestamp concisely for X-axis ticks based on total chart time span. */
+export function formatAxisTimestamp(input: string | undefined, spanMs: number): string {
+  if (!input) return '';
+  const date = new Date(input);
+  if (Number.isNaN(date.getTime())) return '';
+  if (spanMs > 24 * 3600 * 1000) {
+    const day = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    return `${day} ${time}`;
+  }
+  if (spanMs > 15 * 60 * 1000) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}

@@ -9493,8 +9493,7 @@ const MCP_RESOURCES: { key: string; label: string; hint: string; actions: McpAct
   { key: 'cluster', label: 'Kubernetes', hint: 'Namespaces, pods, deployments, services, scale, restart, apply manifests and deletes.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'webhook', label: 'Webhooks', hint: 'Notification targets.', actions: ['list', 'write', 'delete'] },
   { key: 'portal', label: 'Portal apps', hint: 'List, edit, hide, reorder, proxy logs (read/clear), delete and rediscover published apps.', actions: ['list', 'read', 'write', 'delete'] },
-  { key: 'user', label: 'Users', hint: 'Non-admin user management (list, pending, approve, create, edit, delete) — Admin accounts are always protected.', actions: ['list', 'read', 'write', 'delete'] },
-  { key: 'mcp_key', label: 'MCP API keys', hint: 'List, create, edit, rotate and revoke scoped MCP bearer tokens (self-delete is always blocked).', actions: ['list', 'write', 'delete'] },
+  { key: 'user', label: 'Users', hint: 'Non-admin user management (list, pending, create, update, disable only — cannot activate, approve or delete users; Admin accounts are protected).', actions: ['list', 'read', 'write'] },
   { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update and certificate regeneration.', actions: ['read', 'write'] },
   { key: 'audit', label: 'Audit & events', hint: 'Read the activity log and event history.', actions: ['list', 'read'] },
   { key: 'convert', label: 'Converters', hint: 'docker run ↔ Compose ↔ Kubernetes conversion.', actions: ['read'] }

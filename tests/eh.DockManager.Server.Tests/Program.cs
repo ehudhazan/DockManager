@@ -696,7 +696,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 152, $"Expected 152 MCP tools after Phase 8, got {tools.Count}");
+        Assert(tools.Count == 145, $"Expected 145 MCP tools after security policy, got {tools.Count}");
         foreach (var t in tools)
         {
             var name = t?["name"]?.GetValue<string>();
@@ -970,7 +970,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 152, $"Expected 152 MCP tools, got {tools.Count}");
+        Assert(tools.Count == 145, $"Expected 145 MCP tools, got {tools.Count}");
         var byName = tools.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!["description"]!.GetValue<string>());
         Assert(byName["get_settings"].Contains("get_system_settings", StringComparison.Ordinal), "get_settings description must clarify difference from get_system_settings");
         Assert(byName["get_system_settings"].Contains("get_settings", StringComparison.Ordinal), "get_system_settings description must clarify difference from get_settings");
@@ -1415,8 +1415,8 @@ try
         }
     });
 
-    // ── 34. Phase 8: MCP exposure residue (MCP keys, pending/approve/delete user, stack settings, clear portal logs) ──
-    await TestAsync("34. Phase 8 (P8.1–P8.12): MCP keys CRUD/self-delete, pending/approve users, stack settings & portal logs clear", async () =>
+    // ── 34. Phase 8 + security policy: disable-only users, no user delete/activate, no MCP token tools, stack settings & portal logs clear ──
+    await TestAsync("34. Phase 8 + security policy: disable-only users, no user delete/activate, no MCP token tools, stack settings & portal logs clear", async () =>
     {
         var dbP8 = Path.Combine(tempRoot, "p8.db");
         var storeP8 = new SqliteWalStore(dbP8);
@@ -1443,7 +1443,6 @@ try
             kubeP8, storeP8, portalCfgP8, null!, certs, vaultP8, notifierP8, wolP8, NullLogger<McpServer>.Instance, spP8);
 
         var (callerKey, _) = await keySvcP8.CreateAsync("caller-admin", "*:*");
-        var (readOnlyKey, _) = await keySvcP8.CreateAsync("readonly-key", "stack:list");
 
         async Task<JsonNode?> CallP8(McpApiKey k, string tool, object? argObj = null)
         {
@@ -1452,76 +1451,51 @@ try
             return await mcpP8.HandleAsync(doc.RootElement, k, CancellationToken.None);
         }
 
-        // tools/list count >= 149
+        // tools/list count == 145 and forbidden tools must not exist
         using (var listDoc = JsonDocument.Parse("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""))
         {
             var listRes = await mcpP8.HandleAsync(listDoc.RootElement, callerKey, CancellationToken.None);
             var toolsArr = listRes!["result"]!["tools"]!.AsArray();
-            Assert(toolsArr.Count >= 149, $"Expected >= 149 MCP tools, got {toolsArr.Count}");
+            var toolNames = toolsArr.Select(t => t!["name"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+            Assert(toolsArr.Count == 145, $"Expected 145 MCP tools, got {toolsArr.Count}");
+            foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key" })
+                Assert(!toolNames.Contains(forbidden), $"Forbidden tool '{forbidden}' must not be exposed via MCP");
         }
 
-        // Non-admin / system-only key refused on mcp_key tools; mcp_key:list allows list only
-        var denied = await CallP8(readOnlyKey, "list_mcp_keys");
-        Assert(denied!["error"]!["code"]!.GetValue<int>() == -32003, "Non-admin key must be refused on list_mcp_keys (-32003)");
-        var (sysOnlyKey, _) = await keySvcP8.CreateAsync("sys-only", "system:read+write");
-        var sysDenied = await CallP8(sysOnlyKey, "list_mcp_keys");
-        Assert(sysDenied!["error"]!["code"]!.GetValue<int>() == -32003, "system:read+write must not implicitly grant mcp_key access");
-        var (mcpListKey, _) = await keySvcP8.CreateAsync("mcp-list", "mcp_key:list");
-        var mcpListOk = await CallP8(mcpListKey, "list_mcp_keys");
-        Assert(mcpListOk!["error"] is null, "mcp_key:list must allow list_mcp_keys");
-        var mcpCreateDenied = await CallP8(mcpListKey, "create_mcp_key", new { name = "nope" });
-        Assert(mcpCreateDenied!["error"]!["code"]!.GetValue<int>() == -32003, "mcp_key:list must refuse create_mcp_key");
+        // Calling forbidden tools must return an error
+        foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key" })
+        {
+            var errResp = await CallP8(callerKey, forbidden, new { id = 1 });
+            Assert(errResp!["error"] is not null, $"Calling forbidden tool '{forbidden}' must return an error");
+        }
 
-        // create_mcp_key returns token once; list_mcp_keys never leaks secret/hash
-        var createdResp = await CallP8(callerKey, "create_mcp_key", new { name = "temp-agent", scopes = new[] { "stack:read", "container:list" } });
-        var createdJson = createdResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-        using var createdDoc = JsonDocument.Parse(createdJson);
-        var newKeyId = createdDoc.RootElement.GetProperty("Id").GetInt64();
-        var firstToken = createdDoc.RootElement.GetProperty("token").GetString()!;
-        Assert(firstToken.StartsWith("ehdm_", StringComparison.Ordinal), "create_mcp_key must return ehdm_ token");
-
-        var listKeysText = (await CallP8(callerKey, "list_mcp_keys"))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-        Assert(!listKeysText.Contains(firstToken, StringComparison.Ordinal) && !listKeysText.Contains("TokenHash", StringComparison.OrdinalIgnoreCase),
-            "list_mcp_keys must never expose token or hash");
-
-        // update_mcp_key
-        var updText = (await CallP8(callerKey, "update_mcp_key", new { id = newKeyId, name = "temp-agent-v2", enabled = true }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-        Assert(updText.Contains("temp-agent-v2", StringComparison.Ordinal) && !updText.Contains(firstToken, StringComparison.Ordinal) && !updText.Contains("TokenHash", StringComparison.OrdinalIgnoreCase),
-            "update_mcp_key must update name without leaking token");
-
-        // rotate_mcp_key invalidates old token immediately
-        var rotText = (await CallP8(callerKey, "rotate_mcp_key", new { id = newKeyId }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-        using var rotDoc = JsonDocument.Parse(rotText);
-        var rotatedToken = rotDoc.RootElement.GetProperty("token").GetString()!;
-        Assert(rotatedToken != firstToken && rotatedToken.StartsWith("ehdm_", StringComparison.Ordinal), "rotate_mcp_key must issue a new token");
-        Assert(await keySvcP8.ValidateAsync(firstToken) is null, "Old token must stop working immediately after rotate");
-        Assert(await keySvcP8.ValidateAsync(rotatedToken) is not null, "Rotated token must authenticate");
-
-        // delete_mcp_key refuses self-delete (-32003), dry-runs without confirm, deletes with confirm
-        var selfDel = await CallP8(callerKey, "delete_mcp_key", new { id = callerKey.Id, confirm = true });
-        Assert(selfDel!["error"]!["code"]!.GetValue<int>() == -32003, "delete_mcp_key must refuse deleting the calling key");
-        var dryDel = (await CallP8(callerKey, "delete_mcp_key", new { id = newKeyId }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-        Assert(dryDel.Contains("\"dryRun\":true", StringComparison.Ordinal), "delete_mcp_key without confirm must dry-run");
-        Assert(await storeP8.GetMcpApiKeyByIdAsync(newKeyId) is not null, "Dry-run must not delete key");
-        await CallP8(callerKey, "delete_mcp_key", new { id = newKeyId, confirm = true });
-        Assert(await storeP8.GetMcpApiKeyByIdAsync(newKeyId) is null, "delete_mcp_key with confirm must delete key");
-
-        // Users: list_pending_users, approve_user (refuses Admin), delete_user dry-run + confirm
-        var pendingUser = new User { Username = "newbie", Email = "n@example.com", Role = UserRole.Pending, Approved = false, Provider = IdentityProvider.Local };
+        // Users: list_pending_users works; update_user can disable non-admin, but cannot activate/enable or approve
+        var viewerUser = new User { Username = "alice", Email = "a@example.com", Role = UserRole.Viewer, Approved = true, Disabled = false, Provider = IdentityProvider.Local };
+        await storeP8.UpsertUserAsync(viewerUser);
+        var pendingUser = new User { Username = "newbie", Email = "n@example.com", Role = UserRole.Pending, Approved = false, Disabled = false, Provider = IdentityProvider.Local };
         await storeP8.UpsertUserAsync(pendingUser);
+
         var pendText = (await CallP8(callerKey, "list_pending_users"))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
         Assert(pendText.Contains("newbie", StringComparison.Ordinal) && !pendText.Contains("PasswordHash", StringComparison.OrdinalIgnoreCase),
             "list_pending_users must include newbie without hash");
-        var adminApprove = await CallP8(callerKey, "approve_user", new { id = pendingUser.Id, role = "Admin" });
-        Assert(adminApprove!["error"]!["code"]!.GetValue<int>() == -32003, "approve_user must refuse Admin promotion via MCP");
-        await CallP8(callerKey, "approve_user", new { id = pendingUser.Id, role = "Viewer" });
-        var approvedUser = await storeP8.GetUserByIdAsync(pendingUser.Id);
-        Assert(approvedUser is { Approved: true, Role: UserRole.Viewer }, "approve_user must approve as Viewer");
-        var dryDelUser = (await CallP8(callerKey, "delete_user", new { id = pendingUser.Id }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-        Assert(dryDelUser.Contains("\"dryRun\":true", StringComparison.Ordinal), "delete_user without confirm must dry-run");
-        Assert(await storeP8.GetUserByIdAsync(pendingUser.Id) is not null, "Dry-run must not delete user");
-        await CallP8(callerKey, "delete_user", new { id = pendingUser.Id, confirm = true });
-        Assert(await storeP8.GetUserByIdAsync(pendingUser.Id) is null, "delete_user with confirm must delete user");
+
+        // Disable viewer succeeds
+        var disableOk = await CallP8(callerKey, "update_user", new { id = viewerUser.Id, disabled = true });
+        Assert(disableOk!["error"] is null, "MCP must be able to disable a non-admin user");
+        var disabledViewer = await storeP8.GetUserByIdAsync(viewerUser.Id);
+        Assert(disabledViewer is { Disabled: true }, "Viewer must be disabled in DB");
+
+        // Activating / re-enabling disabled user is refused (-32003)
+        var enableDenied1 = await CallP8(callerKey, "update_user", new { id = viewerUser.Id, disabled = false });
+        Assert(enableDenied1!["error"]!["code"]!.GetValue<int>() == -32003, "MCP must refuse disabled:false (activating user)");
+        var enableDenied2 = await CallP8(callerKey, "update_user", new { id = viewerUser.Id, enabled = true });
+        Assert(enableDenied2!["error"]!["code"]!.GetValue<int>() == -32003, "MCP must refuse enabled:true (activating user)");
+
+        // Approving/activating pending user via update_user is refused (-32003)
+        var approveDenied1 = await CallP8(callerKey, "update_user", new { id = pendingUser.Id, approved = true });
+        Assert(approveDenied1!["error"]!["code"]!.GetValue<int>() == -32003, "MCP must refuse approved:true");
+        var approveDenied2 = await CallP8(callerKey, "update_user", new { id = pendingUser.Id, role = "Viewer" });
+        Assert(approveDenied2!["error"]!["code"]!.GetValue<int>() == -32003, "MCP must refuse promoting Pending to Viewer");
 
         // set_stack_settings
         await CallP8(callerKey, "set_stack_settings", new { name = "demo", startDelayAfterRebootSeconds = 45 });

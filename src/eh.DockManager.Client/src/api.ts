@@ -12,6 +12,12 @@ import type {
   DockerContainerSummary,
   DockerHostInfo,
   DockerImageSummary,
+  DockerNetworkInfo,
+  DockerVolumeInfo,
+  HostAlertRules,
+  HostCapabilities,
+  HostHistoryPoint,
+  HostMetricsSample,
   HealthInfo,
   KubeClusterInfo,
   LandingResponse,
@@ -98,6 +104,43 @@ const post = <T>(path: string, body?: unknown) =>
 const put = <T>(path: string, body?: unknown) =>
   req<T>(path, { method: 'PUT', headers: jsonHeaders, body: body === undefined ? undefined : JSON.stringify(body) });
 const del = <T>(path: string) => req<T>(path, { method: 'DELETE' });
+
+async function streamPostSse(
+  path: string,
+  payload: unknown,
+  onEvent: (raw: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const response = await fetch(path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    const body = text ? safeParse(text) : undefined;
+    const msg = (body && (body.error || body.title)) || `${response.status} ${response.statusText}`;
+    throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return;
+  const decoder = new TextDecoder();
+  let carry = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });
+    const parsed = parseSseLines(chunk, carry);
+    carry = parsed.carry;
+    for (const evt of parsed.events) onEvent(evt);
+  }
+  if (carry.trim()) {
+    const tail = parseSseLines(`${carry}\n\n`, '');
+    for (const evt of tail.events) onEvent(evt);
+  }
+}
 
 export const api = {
   // ── Auth ────────────────────────────────────────────────────────────────
@@ -295,46 +338,57 @@ export const api = {
     post<ConvertResult>(`/api/containers/${encodeURIComponent(id)}/export-compose${hostId ? `?hostId=${hostId}` : ''}`),
   cveScan: (id: string, hostId?: number) =>
     post<CveFinding[]>(`/api/containers/${encodeURIComponent(id)}/cve-scan${hostId ? `?hostId=${hostId}` : ''}`),
+  recreateContainer: (id: string, payload: { image?: string; env?: string[]; ports?: string[]; restartPolicy?: string }, hostId?: number) =>
+    post<{ recreated: boolean; id: string; backupName: string; wasRunning: boolean }>(
+      `/api/containers/${encodeURIComponent(id)}/recreate${hostId ? `?hostId=${hostId}` : ''}`,
+      payload
+    ),
 
   // ── Images & registries ─────────────────────────────────────────────────
   images: (hostId?: number) =>
     get<DockerImageSummary[]>(`/api/images${hostId ? `?hostId=${hostId}` : ''}`),
   pruneImages: (dangling: boolean, hostId?: number) =>
     post<{ ImagesDeleted?: unknown[]; SpaceReclaimed?: number }>(`/api/images/prune?dangling=${dangling}${hostId ? `&hostId=${hostId}` : ''}`),
-  pullImageStream: async (
+  volumes: (hostId?: number) =>
+    get<{ volumes: DockerVolumeInfo[] }>(`/api/volumes${hostId ? `?hostId=${hostId}` : ''}`),
+  createVolume: (payload: { name: string; driver?: string }, hostId?: number) =>
+    post<Record<string, unknown>>(`/api/volumes${hostId ? `?hostId=${hostId}` : ''}`, payload),
+  removeVolume: (name: string, confirm: boolean, hostId?: number) =>
+    del<{ removed?: boolean; dryRun?: boolean }>(`/api/volumes/${encodeURIComponent(name)}?confirm=${confirm}${hostId ? `&hostId=${hostId}` : ''}`),
+  pruneVolumes: (confirm: boolean, hostId?: number) =>
+    post<{ dryRun?: boolean; count?: number; reclaimableBytes?: number; volumes?: { name: string; sizeBytes: number }[]; VolumesDeleted?: string[]; SpaceReclaimed?: number }>(
+      `/api/volumes/prune?confirm=${confirm}${hostId ? `&hostId=${hostId}` : ''}`
+    ),
+  networks: (hostId?: number) =>
+    get<DockerNetworkInfo[]>(`/api/networks${hostId ? `?hostId=${hostId}` : ''}`),
+  createNetwork: (payload: { name: string; driver?: string; internal?: boolean; attachable?: boolean; subnet?: string; gateway?: string }, hostId?: number) =>
+    post<Record<string, unknown>>(`/api/networks${hostId ? `?hostId=${hostId}` : ''}`, payload),
+  connectNetwork: (id: string, payload: { containerId: string; ipv4Address?: string }, hostId?: number) =>
+    post<{ connected: boolean }>(`/api/networks/${encodeURIComponent(id)}/connect${hostId ? `?hostId=${hostId}` : ''}`, payload),
+  disconnectNetwork: (id: string, payload: { containerId: string; force?: boolean }, hostId?: number) =>
+    post<{ disconnected: boolean }>(`/api/networks/${encodeURIComponent(id)}/disconnect${hostId ? `?hostId=${hostId}` : ''}`, payload),
+  removeNetwork: (id: string, confirm: boolean, hostId?: number) =>
+    del<{ removed?: boolean; dryRun?: boolean }>(`/api/networks/${encodeURIComponent(id)}?confirm=${confirm}${hostId ? `&hostId=${hostId}` : ''}`),
+  pullImageStream: (
     payload: { image: string; tag?: string; registryId?: number },
     hostId: number | undefined,
     onEvent: (raw: string) => void,
     signal?: AbortSignal
-  ): Promise<void> => {
-    const response = await fetch(`/api/images/pull${hostId ? `?hostId=${hostId}` : ''}`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: jsonHeaders,
-      body: JSON.stringify(payload),
-      signal
-    });
-    if (!response.ok) {
-      const text = await response.text().catch(() => '');
-      const body = text ? safeParse(text) : undefined;
-      const msg = (body && (body.error || body.title)) || `${response.status} ${response.statusText}`;
-      throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-    }
-    const reader = response.body?.getReader();
-    if (!reader) return;
-    const decoder = new TextDecoder();
-    let carry = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const chunk = decoder.decode(value, { stream: true });
-      const parsed = parseSseLines(chunk, carry);
-      carry = parsed.carry;
-      for (const evt of parsed.events) onEvent(evt);
-    }
-    const tail = parseSseLines('\n\n', carry);
-    for (const evt of tail.events) onEvent(evt);
-  },
+  ) => streamPostSse(`/api/images/pull${hostId ? `?hostId=${hostId}` : ''}`, payload, onEvent, signal),
+  buildImageStream: (
+    payload: { tag: string; dockerfile: string; noCache?: boolean },
+    hostId: number | undefined,
+    onEvent: (raw: string) => void,
+    signal?: AbortSignal
+  ) => streamPostSse(`/api/images/build${hostId ? `?hostId=${hostId}` : ''}`, payload, onEvent, signal),
+  tagImage: (id: string, payload: { repo: string; tag?: string }, hostId?: number) =>
+    post<{ tagged: boolean; repo: string; tag: string }>(`/api/images/${encodeURIComponent(id)}/tag${hostId ? `?hostId=${hostId}` : ''}`, payload),
+  pushImageStream: (
+    payload: { image: string; tag?: string; registryId?: number },
+    hostId: number | undefined,
+    onEvent: (raw: string) => void,
+    signal?: AbortSignal
+  ) => streamPostSse(`/api/images/push${hostId ? `?hostId=${hostId}` : ''}`, payload, onEvent, signal),
   pullImage: (image: string, tag: string, registryId?: number, hostId?: number) =>
     post<unknown>(`/api/images/pull${hostId ? `?hostId=${hostId}` : ''}`, { image, tag, registryId }),
   removeImage: (id: string, hostId?: number) =>
@@ -381,6 +435,37 @@ export const api = {
     get<{ items?: unknown[] }>(`/api/clusters/${id}/services${namespace ? `?namespace=${namespace}` : ''}`),
   httpRoutes: (id: number, namespace = '') =>
     get<{ items?: unknown[] }>(`/api/clusters/${id}/httproutes${namespace ? `?namespace=${namespace}` : ''}`),
+  statefulsets: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/statefulsets${namespace ? `?namespace=${namespace}` : ''}`),
+  daemonsets: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/daemonsets${namespace ? `?namespace=${namespace}` : ''}`),
+  jobs: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/jobs${namespace ? `?namespace=${namespace}` : ''}`),
+  cronjobs: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/cronjobs${namespace ? `?namespace=${namespace}` : ''}`),
+  configmaps: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/configmaps${namespace ? `?namespace=${namespace}` : ''}`),
+  k8sSecrets: (id: number, namespace = '') =>
+    get<{ name: string; namespace: string; type: string; createdAt?: string; keys: string[] }[]>(
+      `/api/clusters/${id}/secrets${namespace ? `?namespace=${namespace}` : ''}`
+    ),
+  ingresses: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/ingresses${namespace ? `?namespace=${namespace}` : ''}`),
+  nodes: (id: number) => get<{ items?: unknown[] }>(`/api/clusters/${id}/nodes`),
+  pvcs: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/pvcs${namespace ? `?namespace=${namespace}` : ''}`),
+  k8sEvents: (id: number, namespace = '') =>
+    get<{ items?: unknown[] }>(`/api/clusters/${id}/events${namespace ? `?namespace=${namespace}` : ''}`),
+  createNamespace: (id: number, name: string) =>
+    post<{ ok: boolean }>(`/api/clusters/${id}/namespaces`, { name }),
+  deletePod: (id: number, ns: string, name: string, confirm = true) =>
+    del<{ ok?: boolean; dryRun?: boolean }>(`/api/clusters/${id}/pods/${encodeURIComponent(ns)}/${encodeURIComponent(name)}?confirm=${confirm}`),
+  deleteDeployment: (id: number, ns: string, name: string, confirm = true) =>
+    del<{ ok?: boolean; dryRun?: boolean }>(`/api/clusters/${id}/deployments/${encodeURIComponent(ns)}/${encodeURIComponent(name)}?confirm=${confirm}`),
+  restartStatefulset: (id: number, ns: string, name: string) =>
+    post<{ ok: boolean }>(`/api/clusters/${id}/statefulsets/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/restart`),
+  setDeploymentImage: (id: number, ns: string, name: string, image: string, container?: string) =>
+    post<{ ok: boolean }>(`/api/clusters/${id}/deployments/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/image`, { image, container }),
   applyManifest: (id: number, yaml: string, namespace = 'default') =>
     post<{ applied: string[] }>(`/api/clusters/${id}/apply`, { yaml, namespace }),
   restartDeployment: (id: number, ns: string, name: string) =>
@@ -428,13 +513,59 @@ export const api = {
     ),
   saveOidcProvider: (provider: string, payload: Record<string, unknown>) =>
     put<{ saved: boolean }>(`/api/security/oidc/${provider}`, payload),
+  testOidcProvider: (provider: string) =>
+    post<{ ok: boolean; statusCode: number; url: string; error?: string }>(`/api/security/oidc/${provider}/test`),
   samlSp: () => get<Record<string, unknown>>('/api/security/saml/sp'),
   saveSamlSp: (payload: Record<string, unknown>) => put<{ saved: boolean }>('/api/security/saml/sp', payload),
+  testSamlSp: () => post<{ ok: boolean; statusCode: number; url: string; error?: string }>('/api/security/saml/sp/test'),
   samlIdp: () => get<Record<string, unknown>>('/api/security/saml/idp'),
   saveSamlIdp: (payload: Record<string, unknown>) => put<{ saved: boolean }>('/api/security/saml/idp', payload),
   samlMetadataUrl: '/api/auth/saml2/metadata',
   samlIdpMetadataUrl: '/api/saml/idp/metadata',
-  ssoLoginUrl: '/api/auth/saml2/login?returnUrl=%2F'
+  ssoLoginUrl: '/api/auth/saml2/login?returnUrl=%2F',
+
+  // ── Events & Backup/Restore (P4.5–P4.6) ────────────────────────────────
+  recentEvents: (params?: { sinceId?: number; limit?: number; kind?: string; level?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.sinceId) qs.set('sinceId', String(params.sinceId));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.kind) qs.set('kind', params.kind);
+    if (params?.level) qs.set('level', params.level);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return get<{
+      latestId: number;
+      truncated: boolean;
+      events: {
+        id: number;
+        level: string;
+        kind: string;
+        actor: string;
+        actorDetail?: string | null;
+        action: string;
+        target?: string | null;
+        detail?: string | null;
+        success: boolean;
+        timestamp: string;
+      }[];
+    }>(`/api/events/recent${suffix}`);
+  },
+  backupUrl: '/api/system/backup',
+  restoreBackup: (file: Blob, confirm: boolean) =>
+    req<{ dryRun?: boolean; restored?: boolean; entryCount?: number; entries?: string[]; preRestoreBackup?: string; restarting?: boolean }>(
+      `/api/system/restore?confirm=${confirm}`,
+      { method: 'POST', body: file }
+    ),
+
+  // ── Host Monitor (P5.5–P5.9) ────────────────────────────────────────────
+  hostCapabilities: (id: number) => get<HostCapabilities>(`/api/hosts/${id}/capabilities`),
+  hostMetrics: (id: number) => get<{ sample: HostMetricsSample; alerts: string[] }>(`/api/hosts/${id}/metrics`),
+  hostHistory: (id: number, range: '10m' | '1h' | '24h' | '7d') =>
+    get<{ hostId: number; range: string; points: HostHistoryPoint[] }>(`/api/hosts/${id}/metrics/history?range=${range}`),
+  hostAlertRules: (id: number) => get<HostAlertRules>(`/api/hosts/${id}/alert-rules`),
+  saveHostAlertRules: (id: number, rules: HostAlertRules) =>
+    put<{ saved: boolean }>(`/api/hosts/${id}/alert-rules`, rules),
+  signalHostProcess: (id: number, pid: number, signal: string, confirm: boolean) =>
+    post<{ ok?: boolean; dryRun?: boolean }>(`/api/hosts/${id}/processes/${pid}/signal`, { signal, confirm })
 };
 
 export type Api = typeof api;

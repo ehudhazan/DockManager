@@ -47,6 +47,16 @@ public sealed class DockerHijackStream : Stream
         => _inner.ReadAsync(buffer, cancellationToken);
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
+
+    /// <summary>Flushes and half-closes the write side so the container receives EOF on stdin.</summary>
+    public async Task CloseInputAsync()
+    {
+        await _inner.FlushAsync().ConfigureAwait(false);
+        if (_inner is NetworkStream ns)
+            ns.Socket.Shutdown(SocketShutdown.Send);
+        else if (_inner is SslStream ssl)
+            await ssl.ShutdownAsync().ConfigureAwait(false);
+    }
     public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         => _inner.WriteAsync(buffer, cancellationToken);
@@ -205,13 +215,19 @@ public sealed class DockerSocketClient : IDisposable
         => await GetJsonAsync("/version", ct).ConfigureAwait(false);
 
     public async Task<JsonDocument> GetJsonAsync(string path, CancellationToken ct = default)
+        => JsonDocument.Parse(await GetRawAsync(path, ct).ConfigureAwait(false));
+
+    public async Task<string> GetRawAsync(string path, CancellationToken ct = default)
     {
         using var resp = await _http.GetAsync(Url(path), ct).ConfigureAwait(false);
         var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
             throw new DockerApiException(resp.StatusCode, path, body);
-        return JsonDocument.Parse(body);
+        return body;
     }
+
+    public Task<string> PostRawAsync(string path, string? jsonBody, CancellationToken ct = default)
+        => PostAsync(path, jsonBody, ct);
 
     private async Task<JsonDocument> GetJsonOrNullAsync(string path, CancellationToken ct)
     {
@@ -296,10 +312,14 @@ public sealed class DockerSocketClient : IDisposable
     }
 
     public async Task<Stream> GetLogsStreamAsync(string id, bool follow, int tail, bool timestamps,
-        CancellationToken ct = default)
-        => await GetStreamAsync(
-            $"/containers/{Uri.EscapeDataString(id)}/logs?stdout=1&stderr=1&follow={(follow ? 1 : 0)}" +
-            $"&tail={tail}&timestamps={(timestamps ? 1 : 0)}", ct).ConfigureAwait(false);
+        CancellationToken ct = default, long? since = null, long? until = null)
+    {
+        var qs = $"/containers/{Uri.EscapeDataString(id)}/logs?stdout=1&stderr=1&follow={(follow ? 1 : 0)}" +
+                 $"&tail={tail}&timestamps={(timestamps ? 1 : 0)}";
+        if (since.HasValue) qs += $"&since={since.Value}";
+        if (until.HasValue) qs += $"&until={until.Value}";
+        return await GetStreamAsync(qs, ct).ConfigureAwait(false);
+    }
 
     public async Task<Stream> GetStatsStreamAsync(string id, bool stream = true, CancellationToken ct = default)
         => await GetStreamAsync($"/containers/{Uri.EscapeDataString(id)}/stats?stream={(stream ? 1 : 0)}", ct)
@@ -362,6 +382,286 @@ public sealed class DockerSocketClient : IDisposable
     {
         var body = await PostAsync("/containers/prune", null, ct).ConfigureAwait(false);
         return JsonDocument.Parse(body);
+    }
+
+    public async Task<Stream> BuildImageAsync(Stream tarContext, string tag, string dockerfile = "Dockerfile",
+        bool noCache = false, CancellationToken ct = default)
+    {
+        var path = $"/build?t={Uri.EscapeDataString(tag)}&dockerfile={Uri.EscapeDataString(dockerfile)}&nocache={(noCache ? 1 : 0)}";
+        var request = new HttpRequestMessage(HttpMethod.Post, Url(path));
+        var content = new StreamContent(tarContext);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-tar");
+        request.Content = content;
+        var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            resp.Dispose();
+            throw new DockerApiException(resp.StatusCode, path, body);
+        }
+        return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+    }
+
+    public Task TagImageAsync(string id, string repo, string tag, CancellationToken ct = default)
+        => PostAsync($"/images/{Uri.EscapeDataString(id)}/tag?repo={Uri.EscapeDataString(repo)}&tag={Uri.EscapeDataString(tag)}", null, ct);
+
+    public async Task<Stream> PushImageAsync(string image, string tag, Registry? registry, CancellationToken ct = default)
+    {
+        var path = $"/images/{Uri.EscapeDataString(image)}/push?tag={Uri.EscapeDataString(string.IsNullOrEmpty(tag) ? "latest" : tag)}";
+        var auth = EncodeRegistryAuth(registry) ?? Convert.ToBase64String(Encoding.UTF8.GetBytes("{}"));
+        var request = new HttpRequestMessage(HttpMethod.Post, Url(path));
+        request.Content = new StringContent(string.Empty);
+        request.Headers.TryAddWithoutValidation("X-Registry-Auth", auth);
+        var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            resp.Dispose();
+            throw new DockerApiException(resp.StatusCode, path, body);
+        }
+        return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+    }
+
+    // ── Volumes ───────────────────────────────────────────────────────────
+
+    public async Task<JsonDocument> ListVolumesAsync(CancellationToken ct = default)
+        => await GetJsonAsync("/volumes", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> InspectVolumeAsync(string name, CancellationToken ct = default)
+        => await GetJsonOrNullAsync($"/volumes/{Uri.EscapeDataString(name)}", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> CreateVolumeAsync(string name, string? driver = null,
+        IDictionary<string, string>? labels = null, IDictionary<string, string>? driverOpts = null,
+        CancellationToken ct = default)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            Name = name,
+            Driver = string.IsNullOrWhiteSpace(driver) ? "local" : driver,
+            Labels = labels,
+            DriverOpts = driverOpts
+        });
+        var body = await PostAsync("/volumes/create", payload, ct).ConfigureAwait(false);
+        return JsonDocument.Parse(body);
+    }
+
+    public Task RemoveVolumeAsync(string name, bool force = false, CancellationToken ct = default)
+        => DeleteAsync($"/volumes/{Uri.EscapeDataString(name)}?force={(force ? 1 : 0)}", ct);
+
+    public async Task<JsonDocument> PruneVolumesAsync(bool danglingOnly = true, CancellationToken ct = default)
+    {
+        var qs = danglingOnly ? "?filters=" + Uri.EscapeDataString("{\"all\":[\"false\"]}") : "?filters=" + Uri.EscapeDataString("{\"all\":[\"true\"]}");
+        var body = await PostAsync($"/volumes/prune{qs}", null, ct).ConfigureAwait(false);
+        return JsonDocument.Parse(body);
+    }
+
+    // ── Networks ──────────────────────────────────────────────────────────
+
+    public async Task<JsonDocument> ListNetworksAsync(CancellationToken ct = default)
+        => await GetJsonAsync("/networks", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> InspectNetworkAsync(string id, CancellationToken ct = default)
+        => await GetJsonOrNullAsync($"/networks/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> CreateNetworkAsync(string name, string? driver = null, bool isInternal = false,
+        bool attachable = true, string? subnet = null, string? gateway = null, CancellationToken ct = default)
+    {
+        object? ipam = null;
+        if (!string.IsNullOrWhiteSpace(subnet))
+        {
+            ipam = new
+            {
+                Driver = "default",
+                Config = new[] { new { Subnet = subnet.Trim(), Gateway = string.IsNullOrWhiteSpace(gateway) ? null : gateway.Trim() } }
+            };
+        }
+        var payload = JsonSerializer.Serialize(new
+        {
+            Name = name,
+            Driver = string.IsNullOrWhiteSpace(driver) ? "bridge" : driver,
+            Internal = isInternal,
+            Attachable = attachable,
+            IPAM = ipam
+        });
+        var body = await PostAsync("/networks/create", payload, ct).ConfigureAwait(false);
+        return JsonDocument.Parse(body);
+    }
+
+    public Task ConnectNetworkAsync(string networkId, string containerId, string? ipv4Address = null, CancellationToken ct = default)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            Container = containerId,
+            EndpointConfig = string.IsNullOrWhiteSpace(ipv4Address) ? null : new { IPAMConfig = new { IPv4Address = ipv4Address.Trim() } }
+        });
+        return PostAsync($"/networks/{Uri.EscapeDataString(networkId)}/connect", payload, ct);
+    }
+
+    public Task DisconnectNetworkAsync(string networkId, string containerId, bool force = false, CancellationToken ct = default)
+    {
+        var payload = JsonSerializer.Serialize(new { Container = containerId, Force = force });
+        return PostAsync($"/networks/{Uri.EscapeDataString(networkId)}/disconnect", payload, ct);
+    }
+
+    public Task RemoveNetworkAsync(string id, CancellationToken ct = default)
+        => DeleteAsync($"/networks/{Uri.EscapeDataString(id)}", ct);
+
+    /// <summary>Builds a tar archive in memory containing a single Dockerfile for <see cref="BuildImageAsync"/>.</summary>
+    public static MemoryStream CreateDockerfileTar(string dockerfileContent)
+    {
+        var ms = new MemoryStream();
+        using (var writer = new System.Formats.Tar.TarWriter(ms, System.Formats.Tar.TarEntryFormat.Ustar, leaveOpen: true))
+        {
+            var bytes = Encoding.UTF8.GetBytes(dockerfileContent);
+            var entry = new System.Formats.Tar.UstarTarEntry(System.Formats.Tar.TarEntryType.RegularFile, "Dockerfile")
+            {
+                DataStream = new MemoryStream(bytes),
+                Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead
+            };
+            writer.WriteEntry(entry);
+        }
+        ms.Position = 0;
+        return ms;
+    }
+
+    /// <summary>
+    /// Recreates a standalone container (stop -> rename-with-suffix -> create -> start/verify -> remove old),
+    /// rolling back to the renamed original container if creation or startup fails.
+    /// </summary>
+    public async Task<(string NewId, string OldBackupName, bool WasRunning)> RecreateContainerAsync(
+        string idOrName, string? newImage = null, IReadOnlyList<string>? newEnv = null,
+        IReadOnlyList<string>? newPorts = null, string? newRestartPolicy = null,
+        CancellationToken ct = default)
+    {
+        using var inspect = await InspectContainerAsync(idOrName, ct).ConfigureAwait(false);
+        var root = inspect.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new DockerApiException(HttpStatusCode.NotFound, "inspect", $"Container '{idOrName}' not found.");
+
+        var origId = root.GetProperty("Id").GetString() ?? idOrName;
+        var origName = (root.TryGetProperty("Name", out var nEl) ? nEl.GetString() : null)?.TrimStart('/') ?? origId[..12];
+        var wasRunning = root.TryGetProperty("State", out var stEl)
+            && stEl.TryGetProperty("Running", out var runEl) && runEl.GetBoolean();
+
+        var cfg = root.GetProperty("Config");
+        var hostCfg = root.TryGetProperty("HostConfig", out var hcEl) ? hcEl : default;
+
+        var image = !string.IsNullOrWhiteSpace(newImage) ? newImage.Trim()
+            : (cfg.TryGetProperty("Image", out var imgEl) ? imgEl.GetString() ?? "" : "");
+        if (string.IsNullOrWhiteSpace(image))
+            throw new InvalidOperationException("Container image could not be determined.");
+
+        var env = newEnv is { Count: > 0 }
+            ? newEnv.ToArray()
+            : (cfg.TryGetProperty("Env", out var envEl) && envEl.ValueKind == JsonValueKind.Array
+                ? envEl.EnumerateArray().Select(x => x.GetString() ?? "").ToArray()
+                : null);
+
+        var cmd = cfg.TryGetProperty("Cmd", out var cmdEl) && cmdEl.ValueKind == JsonValueKind.Array
+            ? cmdEl.EnumerateArray().Select(x => x.GetString() ?? "").ToArray()
+            : null;
+        var entrypoint = cfg.TryGetProperty("Entrypoint", out var epEl) && epEl.ValueKind == JsonValueKind.Array
+            ? epEl.EnumerateArray().Select(x => x.GetString() ?? "").ToArray()
+            : null;
+        var labels = cfg.TryGetProperty("Labels", out var lblEl) && lblEl.ValueKind == JsonValueKind.Object
+            ? lblEl.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString() ?? "")
+            : null;
+        var workdir = cfg.TryGetProperty("WorkingDir", out var wdEl) ? wdEl.GetString() : null;
+        var user = cfg.TryGetProperty("User", out var uEl) ? uEl.GetString() : null;
+
+        object? portBindings = hostCfg.ValueKind == JsonValueKind.Object && hostCfg.TryGetProperty("PortBindings", out var pbEl) && pbEl.ValueKind == JsonValueKind.Object
+            ? JsonSerializer.Deserialize<Dictionary<string, object>>(pbEl.GetRawText())
+            : null;
+        object? exposedPorts = cfg.TryGetProperty("ExposedPorts", out var expEl) && expEl.ValueKind == JsonValueKind.Object
+            ? JsonSerializer.Deserialize<Dictionary<string, object>>(expEl.GetRawText())
+            : null;
+
+        if (newPorts is { Count: > 0 })
+        {
+            var pb = new Dictionary<string, object>();
+            var exp = new Dictionary<string, object>();
+            foreach (var p in newPorts)
+            {
+                var parts = p.Split(':', 2);
+                if (parts.Length != 2) continue;
+                var contPort = parts[1].Contains('/') ? parts[1] : parts[1] + "/tcp";
+                exp[contPort] = new { };
+                pb[contPort] = new[] { new { HostPort = parts[0] } };
+            }
+            portBindings = pb;
+            exposedPorts = exp;
+        }
+
+        var binds = hostCfg.ValueKind == JsonValueKind.Object && hostCfg.TryGetProperty("Binds", out var bEl) && bEl.ValueKind == JsonValueKind.Array
+            ? bEl.EnumerateArray().Select(x => x.GetString() ?? "").ToArray()
+            : null;
+        var networkMode = hostCfg.ValueKind == JsonValueKind.Object && hostCfg.TryGetProperty("NetworkMode", out var nmEl)
+            ? nmEl.GetString()
+            : null;
+        object? restartPolicy = !string.IsNullOrWhiteSpace(newRestartPolicy)
+            ? new { Name = newRestartPolicy.Trim() }
+            : (hostCfg.ValueKind == JsonValueKind.Object && hostCfg.TryGetProperty("RestartPolicy", out var rpEl) && rpEl.ValueKind == JsonValueKind.Object
+                ? JsonSerializer.Deserialize<Dictionary<string, object>>(rpEl.GetRawText())
+                : null);
+
+        var suffix = Guid.NewGuid().ToString("n")[..6];
+        var backupName = $"{origName}__old_{suffix}";
+
+        if (wasRunning)
+            await StopContainerAsync(origId, 10, ct).ConfigureAwait(false);
+
+        await RenameContainerAsync(origId, backupName, ct).ConfigureAwait(false);
+        string? createdId = null;
+        try
+        {
+            var createPayload = JsonSerializer.Serialize(new
+            {
+                Image = image,
+                Env = env,
+                Cmd = cmd,
+                Entrypoint = entrypoint,
+                Labels = labels,
+                WorkingDir = string.IsNullOrWhiteSpace(workdir) ? null : workdir,
+                User = string.IsNullOrWhiteSpace(user) ? null : user,
+                ExposedPorts = exposedPorts,
+                HostConfig = new
+                {
+                    Binds = binds,
+                    PortBindings = portBindings,
+                    RestartPolicy = restartPolicy,
+                    NetworkMode = networkMode
+                }
+            });
+            createdId = await CreateContainerAsync(origName, createPayload, ct).ConfigureAwait(false);
+            if (wasRunning)
+            {
+                await StartContainerAsync(createdId, ct).ConfigureAwait(false);
+                await Task.Delay(750, ct).ConfigureAwait(false);
+                using var check = await InspectContainerAsync(createdId, ct).ConfigureAwait(false);
+                var runningNow = check.RootElement.TryGetProperty("State", out var cst)
+                    && cst.TryGetProperty("Running", out var crun) && crun.GetBoolean();
+                if (!runningNow)
+                    throw new InvalidOperationException("Recreated container exited immediately after start.");
+            }
+            await RemoveContainerAsync(origId, force: true, ct: ct).ConfigureAwait(false);
+            return (createdId, backupName, wasRunning);
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(createdId))
+            {
+                try { await RemoveContainerAsync(createdId, force: true, ct: CancellationToken.None).ConfigureAwait(false); }
+                catch { }
+            }
+            try
+            {
+                await RenameContainerAsync(origId, origName, CancellationToken.None).ConfigureAwait(false);
+                if (wasRunning)
+                    await StartContainerAsync(origId, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch { }
+            throw;
+        }
     }
 
     // ── Events ────────────────────────────────────────────────────────────
@@ -489,17 +789,21 @@ public sealed class DockerSocketClient : IDisposable
 
     public async Task<DockerExecSession> CreateExecAsync(string containerId, IEnumerable<string> command,
         bool tty = true, string? workingDir = null, IDictionary<string, string>? environment = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, string? user = null, bool attachStdin = true, IReadOnlyList<string>? rawEnv = null)
     {
+        var envArray = rawEnv is { Count: > 0 }
+            ? rawEnv.ToArray()
+            : environment?.Select(kv => kv.Key + "=" + kv.Value).ToArray();
         var payload = JsonSerializer.Serialize(new
         {
-            AttachStdin = true,
+            AttachStdin = attachStdin,
             AttachStdout = true,
             AttachStderr = true,
             Tty = tty,
             Cmd = command.ToArray(),
-            WorkingDir = workingDir,
-            Env = environment?.Select(kv => kv.Key + "=" + kv.Value).ToArray()
+            WorkingDir = string.IsNullOrWhiteSpace(workingDir) ? null : workingDir,
+            User = string.IsNullOrWhiteSpace(user) ? null : user,
+            Env = envArray
         });
         var body = await PostAsync($"/containers/{Uri.EscapeDataString(containerId)}/exec", payload, ct)
             .ConfigureAwait(false);
@@ -520,20 +824,90 @@ public sealed class DockerSocketClient : IDisposable
     public async Task<(int ExitCode, string Output)> RunCommandAsync(string containerId, IEnumerable<string> command,
         CancellationToken ct = default)
     {
-        var session = await CreateExecAsync(containerId, command, tty: false, ct: ct).ConfigureAwait(false);
-        var hijack = await StartExecAsync(session, ct).ConfigureAwait(false);
-        var sb = new StringBuilder();
-        await foreach (var (streamType, data) in DockerStreamDemuxer.DemuxAsync(hijack, ct).ConfigureAwait(false))
+        var res = await RunCommandDetailedAsync(containerId, command, ct: ct).ConfigureAwait(false);
+        return (res.ExitCode, res.Output);
+    }
+
+    /// <summary>
+    /// Runs a command inside a container with optional env, workdir, user, stdin and timeout,
+    /// separating stdout/stderr and capping output at 64 KB.
+    /// </summary>
+    public async Task<DockerExecResult> RunCommandDetailedAsync(string containerId, IEnumerable<string> command,
+        IReadOnlyList<string>? env = null, string? workingDir = null, string? user = null,
+        string? stdin = null, int? timeoutSeconds = null, CancellationToken ct = default)
+    {
+        const int maxOutputBytes = 64 * 1024;
+        var hasStdin = stdin is not null;
+        var session = await CreateExecAsync(containerId, command, tty: false, workingDir: workingDir,
+            ct: ct, user: user, attachStdin: hasStdin, rawEnv: env).ConfigureAwait(false);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var effectiveTimeout = timeoutSeconds.HasValue && timeoutSeconds.Value > 0
+            ? Math.Clamp(timeoutSeconds.Value, 1, 300)
+            : 30;
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(effectiveTimeout));
+
+        var hijack = await StartExecAsync(session, timeoutCts.Token).ConfigureAwait(false);
+        await using var _ = hijack.ConfigureAwait(false);
+
+        if (hasStdin)
         {
-            if (streamType is DockerStreamType.Stdout or DockerStreamType.Stderr)
-                sb.Append(Encoding.UTF8.GetString(data));
+            if (stdin!.Length > 0)
+            {
+                var stdinBytes = Encoding.UTF8.GetBytes(stdin);
+                await hijack.WriteAsync(stdinBytes, timeoutCts.Token).ConfigureAwait(false);
+            }
+            await hijack.CloseInputAsync().ConfigureAwait(false);
         }
-        var inspect = await GetJsonOrNullAsync($"/exec/{session.Id}/json", ct).ConfigureAwait(false);
-        int exitCode = 0;
-        if (inspect.RootElement.ValueKind == JsonValueKind.Object
-            && inspect.RootElement.TryGetProperty("ExitCode", out var ec) && ec.ValueKind == JsonValueKind.Number)
-            exitCode = ec.GetInt32();
-        return (exitCode, sb.ToString());
+
+        var stdoutSb = new StringBuilder();
+        var stderrSb = new StringBuilder();
+        var combinedSb = new StringBuilder();
+        var totalBytes = 0;
+        var truncated = false;
+        var timedOut = false;
+
+        try
+        {
+            await foreach (var (streamType, data) in DockerStreamDemuxer.DemuxAsync(hijack, timeoutCts.Token).ConfigureAwait(false))
+            {
+                if (streamType is not (DockerStreamType.Stdout or DockerStreamType.Stderr)) continue;
+                var text = Encoding.UTF8.GetString(data);
+                if (totalBytes + data.Length > maxOutputBytes)
+                {
+                    var remaining = Math.Max(0, maxOutputBytes - totalBytes);
+                    var slice = remaining > 0 ? Encoding.UTF8.GetString(data, 0, remaining) : string.Empty;
+                    if (streamType == DockerStreamType.Stdout) stdoutSb.Append(slice);
+                    else stderrSb.Append(slice);
+                    combinedSb.Append(slice);
+                    truncated = true;
+                    break;
+                }
+                totalBytes += data.Length;
+                if (streamType == DockerStreamType.Stdout) stdoutSb.Append(text);
+                else stderrSb.Append(text);
+                combinedSb.Append(text);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            timedOut = true;
+        }
+
+        int exitCode = timedOut ? -1 : 0;
+        if (!timedOut)
+        {
+            try
+            {
+                var inspect = await GetJsonOrNullAsync($"/exec/{session.Id}/json", ct).ConfigureAwait(false);
+                if (inspect.RootElement.ValueKind == JsonValueKind.Object
+                    && inspect.RootElement.TryGetProperty("ExitCode", out var ec) && ec.ValueKind == JsonValueKind.Number)
+                    exitCode = ec.GetInt32();
+            }
+            catch { /* best effort */ }
+        }
+
+        return new DockerExecResult(exitCode, stdoutSb.ToString(), stderrSb.ToString(), combinedSb.ToString(), timedOut, truncated);
     }
 
     // ── Raw hijack transport ──────────────────────────────────────────────
@@ -845,3 +1219,5 @@ public sealed class DockerCveScanner
 }
 
 public sealed record CveFinding(string Id, string Package, string Version, string? Summary, string? Severity);
+
+public sealed record DockerExecResult(int ExitCode, string Stdout, string Stderr, string Output, bool TimedOut, bool Truncated);

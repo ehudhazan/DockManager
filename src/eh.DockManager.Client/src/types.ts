@@ -602,9 +602,102 @@ export interface DashboardResponse {
   network?: NetworkSummary;
 }
 
+export interface DockerVolumeInfo {
+  name: string;
+  driver: string;
+  mountpoint: string;
+  createdAt?: string | null;
+  scope?: string | null;
+  sizeBytes: number;
+  refCount: number;
+}
+
+export interface DockerNetworkInfo {
+  Id: string;
+  Name: string;
+  Driver: string;
+  Scope: string;
+  Internal: boolean;
+  Attachable: boolean;
+  IPAM?: { Config?: { Subnet?: string; Gateway?: string }[] };
+  Containers?: Record<string, { Name?: string; IPv4Address?: string }>;
+}
+
+export interface CapabilityField {
+  available: boolean;
+  reason?: string | null;
+}
+
+export interface HostCapabilities {
+  sourceKind: string;
+  cpu: CapabilityField;
+  memory: CapabilityField;
+  pressure: CapabilityField;
+  load: CapabilityField;
+  diskIo: CapabilityField;
+  mounts: CapabilityField;
+  network: CapabilityField;
+  sensors: CapabilityField;
+  identity: CapabilityField;
+  processes: CapabilityField;
+}
+
+export interface HostMetricsSample {
+  hostId: number;
+  timestampUtc: string;
+  capabilities: HostCapabilities;
+  cpu?: {
+    total: number; user: number; system: number; nice: number; iowait: number;
+    irq: number; softirq: number; steal: number; guest: number;
+    perCore: { core: number; total: number; user: number; system: number; iowait: number; steal: number }[];
+    physicalCores: number; logicalCores: number; model?: string | null; currentMhz?: number | null;
+  } | null;
+  mem?: {
+    totalBytes: number; usedBytes: number; availableBytes: number; freeBytes: number;
+    buffersBytes: number; cachedBytes: number; sharedBytes: number;
+    swapTotalBytes: number; swapUsedBytes: number; dirtyBytes: number; writebackBytes: number;
+    usedPercent: number; swapPercent: number;
+  } | null;
+  pressure?: {
+    cpuSome10?: number | null; cpuSome60?: number | null;
+    memSome10?: number | null; memFull10?: number | null;
+    ioSome10?: number | null; ioFull10?: number | null;
+  } | null;
+  load?: { load1: number; load5: number; load15: number; runningThreads: number; totalThreads: number; pidMax: number } | null;
+  diskIo?: { device: string; readBps: number; writeBps: number; readIops: number; writeIops: number; busyPercent: number; avgQueue: number; awaitMs: number }[] | null;
+  mounts?: { path: string; device: string; fsType: string; sizeBytes: number; usedBytes: number; availBytes: number; usedPercent: number; inodePercent: number; warn: boolean; crit: boolean }[] | null;
+  network?: { interface: string; rxBps: number; txBps: number; rxPps: number; txPps: number; rxErrors: number; txErrors: number; rxDrops: number; txDrops: number; speedMbps?: number | null; operState: string; isDefaultRoute: boolean }[] | null;
+  sensors?: { name: string; type: string; valueCelsius: number; highCelsius?: number | null; criticalCelsius?: number | null }[] | null;
+  identity?: { uptimeSeconds: number; kernel?: string | null; distro?: string | null; hostname?: string | null; virtualization?: string | null; bootTimeUtc?: string | null } | null;
+  processes?: { pid: number; ppid: number; name: string; user: string; state: string; cpuPercent: number; memPercent: number; rssBytes: number; threads: number; startTimeTicks: number }[] | null;
+}
+
+export interface HostHistoryPoint {
+  timestampUtc: string;
+  cpuMin?: number | null; cpuAvg?: number | null; cpuMax?: number | null;
+  cpuUserAvg?: number | null; cpuSystemAvg?: number | null; cpuIowaitAvg?: number | null; cpuStealAvg?: number | null;
+  memAvg?: number | null; swapAvg?: number | null;
+  load1Avg?: number | null;
+  netRxBpsAvg?: number | null; netTxBpsAvg?: number | null;
+  diskReadBpsAvg?: number | null; diskWriteBpsAvg?: number | null;
+  pressureCpu10Avg?: number | null; maxTempAvg?: number | null;
+}
+
+export interface HostAlertRules {
+  cpuWarnPercent: number;
+  memWarnPercent: number;
+  swapWarnPercent: number;
+  mountWarnPercent: number;
+  mountCritPercent: number;
+  tempWarnCelsius: number;
+  pressureSomeWarn: number;
+  forwardToWebhooks: boolean;
+}
+
 export type ViewKey =
   | 'portal'
   | 'dashboard'
+  | 'monitor'
   | 'audit'
   | 'stacks'
   | 'containers'

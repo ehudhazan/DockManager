@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
@@ -679,6 +680,237 @@ try
         var httpsCluster = provider.GetConfig().Clusters.FirstOrDefault(c => c.ClusterId == "portal-httpssvc");
         Assert(httpsCluster?.Destinations?["primary"].Address == "https://httpssvc:443",
             "HTTPS container target without explicit port should default to https://...:443");
+    });
+
+    await TestAsync("26. Phase 1 MCP tools: catalog completeness, schema snapshot, and secret redaction", async () =>
+    {
+        var validator = new ComposeSchemaValidator();
+        var kube = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var portalCfg = new PortalProxyConfigurator(store, new DynamicProxyConfigProvider(),
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        var wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp = new McpServer(compose, parser, validator, dockerFactory, kube, store, portalCfg, null!,
+            certs, vault, null!, wol, loggerFactory.CreateLogger<McpServer>());
+        var key = new McpApiKey { Id = 1, Name = "phase1-test", Scopes = "*:*", Enabled = true };
+
+        using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+        var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
+        var tools = listResp!["result"]!["tools"]!.AsArray();
+        Assert(tools.Count == 136, $"Expected 136 MCP tools after Phase 5, got {tools.Count}");
+        foreach (var t in tools)
+        {
+            var name = t?["name"]?.GetValue<string>();
+            var desc = t?["description"]?.GetValue<string>();
+            var schema = t?["inputSchema"];
+            Assert(!string.IsNullOrWhiteSpace(name), "Every tool must have a name");
+            Assert(!string.IsNullOrWhiteSpace(desc), $"Tool {name} missing description");
+            Assert(schema is not null && schema["properties"] is not null, $"Tool {name} missing inputSchema.properties");
+        }
+
+        var expectedNewTools = new[]
+        {
+            "get_container_stats", "get_container_metrics", "get_container_network", "scan_container_cves",
+            "export_container_compose", "write_container_file", "download_container_file",
+            "import_stack", "get_stack_stats", "list_stack_secrets", "delete_stack_secret",
+            "list_portal_candidates", "bulk_add_portal_apps", "reorder_portal_apps", "get_portal_app_logs", "get_portal_landing",
+            "enroll_host_agent", "test_cluster",
+            "get_system_info", "get_system_health", "get_system_dashboard", "get_system_network",
+            "regenerate_certificate", "get_certificate_download", "get_acme_settings", "update_acme_settings", "issue_acme_certificate",
+            "get_self_update", "update_self_update", "check_self_update", "apply_self_update",
+            "get_oidc_provider", "save_oidc_provider", "get_saml_sp", "save_saml_sp", "get_saml_idp", "save_saml_idp"
+        };
+        foreach (var expected in expectedNewTools)
+            Assert(tools.Any(t => t?["name"]?.GetValue<string>() == expected), $"Missing Phase 1 tool {expected}");
+
+        // Secret redaction: save_oidc_provider with a secret must never return the secret in get_oidc_provider.
+        using var saveOidcReq = JsonDocument.Parse(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"save_oidc_provider\",\"arguments\":{\"provider\":\"google\",\"enabled\":true,\"clientId\":\"cid-1\",\"clientSecret\":\"super-secret-oidc-val\"}}}");
+        var saveOidcResp = await mcp.HandleAsync(saveOidcReq.RootElement, key, CancellationToken.None);
+        Assert(saveOidcResp!["result"] is not null, "save_oidc_provider should succeed");
+
+        using var getOidcReq = JsonDocument.Parse(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_oidc_provider\",\"arguments\":{\"provider\":\"google\"}}}");
+        var getOidcResp = await mcp.HandleAsync(getOidcReq.RootElement, key, CancellationToken.None);
+        var oidcText = getOidcResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(!oidcText.Contains("super-secret-oidc-val", StringComparison.Ordinal), "get_oidc_provider must not leak clientSecret");
+        Assert(oidcText.Contains("\"hasSecret\":true", StringComparison.Ordinal), "get_oidc_provider should report hasSecret:true");
+
+        // Stack secrets metadata: list_stack_secrets never returns secret values, and delete_stack_secret requires delete grant.
+        await compose.SetStackSecretAsync("p1stack", "API_TOKEN", "secret-token-value");
+        using var listSecReq = JsonDocument.Parse(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_stack_secrets\",\"arguments\":{\"stack\":\"p1stack\"}}}");
+        var listSecResp = await mcp.HandleAsync(listSecReq.RootElement, key, CancellationToken.None);
+        var secText = listSecResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(secText.Contains("API_TOKEN", StringComparison.Ordinal), "list_stack_secrets should include secret name");
+        Assert(!secText.Contains("secret-token-value", StringComparison.Ordinal), "list_stack_secrets must not leak secret value");
+
+        var writeOnlyKey = new McpApiKey { Id = 2, Name = "write-only", Scopes = "stack:write", Enabled = true };
+        using var delSecReq = JsonDocument.Parse(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_stack_secret\",\"arguments\":{\"name\":\"API_TOKEN\",\"stack\":\"p1stack\"}}}");
+        var deniedDel = await mcp.HandleAsync(delSecReq.RootElement, writeOnlyKey, CancellationToken.None);
+        Assert(deniedDel!["error"]!["code"]!.GetValue<int>() == -32003, "delete_stack_secret must require delete grant");
+
+        // Health & info & cert download work without extra host/docker dependencies.
+        using var healthReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"get_system_health\",\"arguments\":{}}}");
+        var healthResp = await mcp.HandleAsync(healthReq.RootElement, key, CancellationToken.None);
+        Assert(healthResp!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("\"status\":\"ok\"", StringComparison.Ordinal),
+            "get_system_health should return ok");
+    });
+
+    await TestAsync("27. Phase 2 shape fixes: pagination, stack revision conflict, audit filters, and event ring", async () =>
+    {
+        // 1. PaginateList: small list without limit/cursor returns plain JsonArray; >500 caps and sets truncated:true.
+        var small = new JsonArray(Enumerable.Range(1, 5).Select(i => (JsonNode)new JsonObject { ["name"] = $"app-{i}", ["state"] = i % 2 == 0 ? "running" : "stopped" }).ToArray());
+        using var emptyArgs = JsonDocument.Parse("{}");
+        var plainResult = McpServer.PaginateList(small, emptyArgs.RootElement, 500, ["name"], ["state"]);
+        Assert(plainResult is JsonArray && plainResult.AsArray().Count == 5, "Default call shape should return plain JsonArray");
+
+        var large = new JsonArray(Enumerable.Range(1, 510).Select(i => (JsonNode)new JsonObject { ["name"] = $"c-{i}", ["state"] = "running" }).ToArray());
+        var capped = McpServer.PaginateList(large, emptyArgs.RootElement, 500, ["name"], ["state"]);
+        Assert(capped is JsonObject && capped["items"]!.AsArray().Count == 500 && capped["truncated"]!.GetValue<bool>() && capped["nextCursor"]!.GetValue<string>() == "500",
+            "Oversized list must be capped at 500 with truncated=true and nextCursor=500");
+
+        using var filteredArgs = JsonDocument.Parse("{\"status\":\"running\",\"limit\":1,\"cursor\":\"1\"}");
+        var paged = McpServer.PaginateList(small, filteredArgs.RootElement, 500, ["name"], ["state"]);
+        Assert(paged is JsonObject && paged["items"]!.AsArray().Count == 1 && paged["items"]![0]!["name"]!.GetValue<string>() == "app-4",
+            "Filter/status/limit/cursor should paginate accurately");
+
+        // 2. Stack revision + hostId validation on save_stack.
+        var validator = new ComposeSchemaValidator();
+        var kube = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var portalCfg = new PortalProxyConfigurator(store, new DynamicProxyConfigProvider(),
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        var wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var ring = new EventRingBuffer(store);
+        var sp = new ServiceCollection().AddSingleton(ring).BuildServiceProvider();
+        var mcp = new McpServer(compose, parser, validator, dockerFactory, kube, store, portalCfg, null!,
+            certs, vault, null!, wol, loggerFactory.CreateLogger<McpServer>(), sp);
+        var key = new McpApiKey { Id = 1, Name = "phase2-test", Scopes = "*:*", Enabled = true };
+
+        using var save1 = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"save_stack\",\"arguments\":{\"name\":\"p2stack\",\"yaml\":\"services:\\n  web:\\n    image: nginx:latest\\n\"}}}");
+        var save1Resp = await mcp.HandleAsync(save1.RootElement, key, CancellationToken.None);
+        var save1Json = JsonNode.Parse(save1Resp!["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+        var rev1 = save1Json["revision"]!.GetValue<string>();
+        Assert(!string.IsNullOrWhiteSpace(rev1), "save_stack should return revision");
+
+        using var badRev = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"save_stack\",\"arguments\":{\"name\":\"p2stack\",\"yaml\":\"services:\\n  web:\\n    image: nginx:alpine\\n\",\"expectedRevision\":\"deadbeef\"}}}");
+        var badRevResp = await mcp.HandleAsync(badRev.RootElement, key, CancellationToken.None);
+        Assert(badRevResp!["error"]!["code"]!.GetValue<int>() == -32602, "Stale expectedRevision must be rejected");
+
+        using var badHost = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"save_stack\",\"arguments\":{\"name\":\"p2stack\",\"yaml\":\"services:\\n  web:\\n    image: nginx:alpine\\n\",\"hostId\":9999}}}");
+        var badHostResp = await mcp.HandleAsync(badHost.RootElement, key, CancellationToken.None);
+        Assert(badHostResp!["error"]!["code"]!.GetValue<int>() == -32602, "Unknown hostId on save_stack must return -32602");
+
+        // 3. list_audit filters + EventRingBuffer + get_events.
+        await store.AddAuditAsync(new AuditLog { Actor = ActorKind.Mcp, ActorDetail = "phase2-test", Action = "container.stop", Target = "p2-box", Timestamp = DateTimeOffset.UtcNow });
+        using var auditReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_audit\",\"arguments\":{\"actor\":\"phase2-test\",\"action\":\"container.stop\",\"limit\":10}}}");
+        var auditResp = await mcp.HandleAsync(auditReq.RootElement, key, CancellationToken.None);
+        var auditText = auditResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(auditText.Contains("p2-box", StringComparison.Ordinal), "list_audit should filter by actor and action");
+
+        using var eventsReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_events\",\"arguments\":{\"kind\":\"container.stop\",\"limit\":10}}}");
+        var eventsResp = await mcp.HandleAsync(eventsReq.RootElement, key, CancellationToken.None);
+        var eventsJson = JsonNode.Parse(eventsResp!["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+        Assert(eventsJson["events"]!.AsArray().Any(e => e?["target"]?.GetValue<string>() == "p2-box"),
+            "get_events should return the container.stop event from the ring");
+    });
+
+    await TestAsync("28. Phase 4: persisted events (level/kind/retention), backup snapshot, and K8s dry-run", async () =>
+    {
+        var ring = new EventRingBuffer(store);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.Mcp,
+            ActorDetail = "p4-key",
+            Action = "volume.remove",
+            Target = "vol-test",
+            Success = true,
+            Timestamp = DateTimeOffset.UtcNow
+        });
+        await Task.Delay(100);
+        await ring.EnsureSeededAsync();
+        var (warnEvents, _, _) = ring.GetRecent(null, 50, "volume", "warn");
+        Assert(warnEvents.Any(e => e.Target == "vol-test" && e.Level == "warn" && e.Kind == "volume"),
+            "EventRingBuffer should classify volume.remove as level=warn, kind=volume");
+
+        var persisted = await store.GetPersistedEventsAsync(50);
+        Assert(persisted.Any(p => p.Log.Target == "vol-test"), "Events table should persist events to SQLite");
+
+        // Backup snapshot creates a valid SQLite file.
+        var backupFile = Path.Combine(tempRoot, "snapshot-test.db");
+        await store.CreateBackupSnapshotAsync(backupFile);
+        Assert(File.Exists(backupFile) && new FileInfo(backupFile).Length > 0, "CreateBackupSnapshotAsync should produce a non-empty SQLite file");
+
+        // K8s destructive tools require confirm: true (dry-run without confirm).
+        var validator = new ComposeSchemaValidator();
+        var kube = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        await store.UpsertKubeClusterAsync(new KubeCluster { Name = "p4-cluster", Enabled = true, ServerUrl = "https://127.0.0.1:6443" });
+        var portalCfg = new PortalProxyConfigurator(store, new DynamicProxyConfigProvider(),
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        var wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp = new McpServer(compose, parser, validator, dockerFactory, kube, store, portalCfg, null!,
+            certs, vault, null!, wol, loggerFactory.CreateLogger<McpServer>());
+        var key = new McpApiKey { Id = 1, Name = "p4-test", Scopes = "*:*", Enabled = true };
+
+        using var dryPod = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_pod\",\"arguments\":{\"cluster\":\"p4-cluster\",\"namespace\":\"default\",\"name\":\"web-0\"}}}");
+        var dryPodResp = await mcp.HandleAsync(dryPod.RootElement, key, CancellationToken.None);
+        var dryPodText = dryPodResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(dryPodText.Contains("\"dryRun\":true", StringComparison.Ordinal), "delete_pod without confirm must return dryRun:true");
+    });
+
+    await TestAsync("29. Phase 5: host metrics capability gating, downsampling, SQLite retention, and alerts", async () =>
+    {
+        // 1. Containerized without host root must return null + explicit reason for namespace-scoped metrics.
+        var noRootSource = new LinuxProcHostSource(hostRoot: null, isDirectHost: false);
+        var noRootCaps = noRootSource.GetCapabilities();
+        Assert(!noRootCaps.Network.Available && !string.IsNullOrWhiteSpace(noRootCaps.Network.Reason),
+            "Network must be unavailable with reason when containerized without host root");
+        Assert(!noRootCaps.Mounts.Available && !noRootCaps.Processes.Available && !noRootCaps.Identity.Available,
+            "Mounts, Processes, and Identity must be unavailable without host root");
+        var noRootSample = await noRootSource.SampleAsync(0, CancellationToken.None);
+        Assert(noRootSample.Network is null && noRootSample.Mounts is null && noRootSample.Processes is null && noRootSample.Identity is null,
+            "Namespace-scoped fields must be null (never container-relative) when host root is missing");
+
+        // 2. Downsampling caps 500 samples to <= 360 points.
+        var baseTime = DateTimeOffset.UtcNow.AddMinutes(-30);
+        var many = Enumerable.Range(0, 500).Select(i => new HostMetricsSample(
+            0, baseTime.AddSeconds(i * 2), noRootCaps,
+            new HostCpuSample(20 + (i % 10), 10, 5, 0, 1, 0, 0, 0, 0, Array.Empty<HostCpuCoreSample>(), 2, 4, "TestCPU", 2400),
+            new HostMemorySample(16_000_000_000, 8_000_000_000, 8_000_000_000, 4_000_000_000, 1_000_000_000, 3_000_000_000, 0, 0, 0, 0, 0, 50, 0),
+            null, null, null, null, null, null, null, null)).ToList();
+        var downsampled = HostMetricsCollector.Downsample(many, 360);
+        Assert(downsampled.Count <= 360 && downsampled.Count > 0, $"Downsample must cap at 360, got {downsampled.Count}");
+
+        // 3. SQLite host_samples_10s / host_samples_1m persistence + query.
+        await store.InsertHostSampleAsync("host_samples_10s", 0, many[^1].TimestampUtc, many[^1]);
+        var queried = await store.QueryHostSamplesAsync("host_samples_10s", 0, baseTime.AddHours(-1));
+        Assert(queried.Count >= 1, "QueryHostSamplesAsync should return inserted host sample");
+
+        // 4. Alert evaluation + signal_host_process dry-run.
+        var collector = new HostMetricsCollector(dockerFactory, store, new WebhookNotifier(store, null!, vault, loggerFactory.CreateLogger<WebhookNotifier>()),
+            loggerFactory.CreateLogger<HostMetricsCollector>());
+        var hotSample = many[^1] with
+        {
+            Cpu = many[^1].Cpu! with { Total = 95 },
+            Mem = many[^1].Mem! with { UsedPercent = 91 }
+        };
+        var triggered = collector.EvaluateAlerts(hotSample, new HostAlertRules(CpuWarnPercent: 85, MemWarnPercent: 85));
+        Assert(triggered.Count >= 2, "EvaluateAlerts should trigger CPU and Memory alerts");
+
+        var validator = new ComposeSchemaValidator();
+        var kube = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var portalCfg = new PortalProxyConfigurator(store, new DynamicProxyConfigProvider(),
+            new ConfigurationBuilder().Build(), loggerFactory.CreateLogger<PortalProxyConfigurator>());
+        var wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var sp = new ServiceCollection().AddSingleton(collector).BuildServiceProvider();
+        var mcp = new McpServer(compose, parser, validator, dockerFactory, kube, store, portalCfg, null!,
+            certs, vault, null!, wol, loggerFactory.CreateLogger<McpServer>(), sp);
+        var key = new McpApiKey { Id = 1, Name = "p5-test", Scopes = "*:*", Enabled = true };
+
+        using var drySig = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"signal_host_process\",\"arguments\":{\"pid\":1234,\"signal\":\"SIGTERM\"}}}");
+        var drySigResp = await mcp.HandleAsync(drySig.RootElement, key, CancellationToken.None);
+        Assert(drySigResp!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("\"dryRun\":true", StringComparison.Ordinal),
+            "signal_host_process without confirm must return dryRun:true");
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

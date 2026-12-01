@@ -60,6 +60,11 @@ import type {
   DockerContainerSummary,
   DockerHostInfo,
   DockerImageSummary,
+  DockerNetworkInfo,
+  DockerVolumeInfo,
+  HostAlertRules,
+  HostHistoryPoint,
+  HostMetricsSample,
   KubeClusterInfo,
   LandingResponse,
   McpKeyInfo,
@@ -101,6 +106,8 @@ const NAV: NavItem[] = [
     blurb: 'The published app launcher and the reverse-proxy front door on port 443.' },
   { key: 'dashboard', label: 'Dashboard', icon: 'gauge', group: 'Overview', adminOnly: false,
     blurb: 'A live health and activity summary. Every tile links to the area it describes.' },
+  { key: 'monitor', label: 'Monitor', icon: 'activity', group: 'Overview', adminOnly: true,
+    blurb: 'True host-level CPU, memory, disk, network, sensors, processes and 7-day history per Docker host.' },
   { key: 'audit', label: 'Activity logs', icon: 'activity', group: 'Overview', adminOnly: true,
     blurb: 'Searchable live audit log of user work, MCP tool calls, auto-updater and CLI actions.' },
   { key: 'stacks', label: 'Stacks', icon: 'layers', group: 'Manage', adminOnly: true,
@@ -196,6 +203,7 @@ export default function App() {
   }, []);
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [eventsOpen, setEventsOpen] = useState(false);
 
   // ── Server connection + version watch ───────────────────────────────────────
   // Polls the anonymous health endpoint: a failed poll raises the "disconnected" banner,
@@ -401,6 +409,7 @@ export default function App() {
           terminalsCount={terminals.length}
           terminalOpen={terminalOpen}
           onOpenTerminals={() => setTerminalOpen(true)}
+          onOpenEvents={() => setEventsOpen(true)}
           onNavigate={setView}
           onLogout={logout}
         />
@@ -425,6 +434,9 @@ export default function App() {
               inspect={openInspector}
               openTerminal={openTerminal}
             />
+          )}
+          {view === 'monitor' && isAdmin && (
+            <MonitorView hosts={hosts} activeHost={activeHost} setActiveHost={setActiveHost} notify={notify} inspect={openInspector} />
           )}
           {view === 'audit' && isAdmin && <AuditLogsView notify={notify} />}
           {view === 'stacks' && (
@@ -522,6 +534,8 @@ export default function App() {
         onClose={(id) => setTerminals((tabs) => tabs.filter((t) => t.id !== id))}
         onReconnect={reconnectTerminal}
       />
+
+      {eventsOpen && <EventsDrawerModal onClose={() => setEventsOpen(false)} notify={notify} />}
 
       {toast && <Toast key={toast.id} toast={toast} onClose={closeToast} />}
     </div>
@@ -781,6 +795,7 @@ function TopBar({
   terminalsCount,
   terminalOpen,
   onOpenTerminals,
+  onOpenEvents,
   onNavigate,
   onLogout
 }: {
@@ -796,6 +811,7 @@ function TopBar({
   terminalsCount: number;
   terminalOpen: boolean;
   onOpenTerminals: () => void;
+  onOpenEvents: () => void;
   onNavigate: (v: ViewKey) => void;
   onLogout: () => void;
 }) {
@@ -863,6 +879,18 @@ function TopBar({
           >
             <Icon name="download" className="h-4 w-4" />
             <span className="hidden sm:inline">Install</span>
+          </button>
+        )}
+        {isAdmin && (
+          <button
+            type="button"
+            className="btn-ghost px-2 py-1.5 text-xs"
+            onClick={onOpenEvents}
+            title="Recent events (7-day history)"
+            aria-label="Recent events"
+          >
+            <Icon name="activity" className="h-4 w-4" />
+            <span className="hidden sm:inline">Events</span>
           </button>
         )}
         <button
@@ -3404,6 +3432,513 @@ function ActorBadge({ actor }: { actor: string }) {
 // ────────────────────────────────────────────────────────────────────────────
 // View 3 — Stacks
 // ────────────────────────────────────────────────────────────────────────────
+function MonitorView({
+  hosts,
+  activeHost,
+  setActiveHost,
+  notify,
+  inspect
+}: {
+  hosts: DockerHostInfo[];
+  activeHost?: number;
+  setActiveHost: (id?: number) => void;
+  notify: Notify;
+  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
+}) {
+  const hostId = activeHost ?? 0;
+  const [sample, setSample] = useState<HostMetricsSample | null>(null);
+  const [alerts, setAlerts] = useState<string[]>([]);
+  const [history, setHistory] = useState<HostHistoryPoint[]>([]);
+  const [containers, setContainers] = useState<DashboardContainerInfo[]>([]);
+  const [range, setRange] = useState<'10m' | '1h' | '24h' | '7d'>('10m');
+  const [tab, setTab] = useState<'cpu' | 'memory' | 'disk' | 'network' | 'sensors' | 'processes' | 'containers'>('cpu');
+  const [paused, setPaused] = useState(false);
+  const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.monitor', 2);
+  const [procSort, setProcSort] = useState<'cpu' | 'mem' | 'threads'>('cpu');
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [rules, setRules] = useState<HostAlertRules>({
+    cpuWarnPercent: 85, memWarnPercent: 85, swapWarnPercent: 70,
+    mountWarnPercent: 85, mountCritPercent: 92, tempWarnCelsius: 80,
+    pressureSomeWarn: 25, forwardToWebhooks: false
+  });
+  const [error, setError] = useState<string | null>(null);
+
+  const loadSnapshot = useCallback(async () => {
+    try {
+      const [m, h, dash] = await Promise.all([
+        api.hostMetrics(hostId),
+        api.hostHistory(hostId, range),
+        api.dashboard(activeHost, false).catch(() => null)
+      ]);
+      setSample(m.sample);
+      setAlerts(m.alerts ?? []);
+      setHistory(h.points ?? []);
+      if (dash?.containers) setContainers(dash.containers);
+      setError(null);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, [hostId, activeHost, range]);
+
+  useEffect(() => {
+    void loadSnapshot();
+    api.hostAlertRules(hostId).then(setRules).catch(() => undefined);
+  }, [loadSnapshot, hostId]);
+
+  useEffect(() => {
+    if (paused) return undefined;
+    const es = new EventSource(`/api/events/stream?hostId=${hostId}`);
+    const onHost = (evt: MessageEvent) => {
+      try {
+        const data = JSON.parse(evt.data) as { hostId: number; sample: HostMetricsSample };
+        if (data.sample) setSample(data.sample);
+      } catch { }
+    };
+    es.addEventListener('host.metrics', onHost as EventListener);
+    return () => {
+      es.removeEventListener('host.metrics', onHost as EventListener);
+      es.close();
+    };
+  }, [hostId, paused]);
+
+  useEffect(() => {
+    if (paused || refresh <= 0) return undefined;
+    const effective = Math.max(2, refresh);
+    const timer = window.setInterval(() => {
+      void api.hostHistory(hostId, range).then((h) => setHistory(h.points ?? [])).catch(() => undefined);
+    }, effective * 1000);
+    return () => window.clearInterval(timer);
+  }, [hostId, range, paused, refresh]);
+
+  const caps = sample?.capabilities;
+  const cpu = sample?.cpu;
+  const mem = sample?.mem;
+  const load = sample?.load;
+  const mounts = sample?.mounts ?? [];
+  const busiestMount = mounts.length > 0 ? mounts.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a), mounts[0]) : null;
+  const netList = sample?.network ?? [];
+  const totalRxBps = netList.reduce((s, n) => s + n.rxBps, 0);
+  const totalTxBps = netList.reduce((s, n) => s + n.txBps, 0);
+  const sensors = sample?.sensors ?? [];
+  const maxTemp = sensors.length > 0 ? Math.max(...sensors.map((s) => s.valueCelsius)) : null;
+
+  const containerCpuSum = containers.reduce((s, c) => s + c.cpuPercent, 0);
+  const containerMemBytes = containers.reduce((s, c) => s + c.memoryMb * 1024 * 1024, 0);
+  const unaccountedCpu = cpu ? Math.max(0, cpu.total - containerCpuSum) : null;
+  const unaccountedMem = mem ? Math.max(0, mem.usedBytes - containerMemBytes) : null;
+
+  const cpuSeries = history.map((p) => p.cpuAvg ?? 0);
+  const memSeries = history.map((p) => p.memAvg ?? 0);
+  const netRxSeries = history.map((p) => p.netRxBpsAvg ?? 0);
+  const netTxSeries = history.map((p) => p.netTxBpsAvg ?? 0);
+
+  const visibleTabs = [
+    { key: 'cpu', label: 'CPU', icon: 'cpu' as IconName },
+    { key: 'memory', label: 'Memory', icon: 'hardDrive' as IconName },
+    { key: 'disk', label: 'Disk', icon: 'disc' as IconName },
+    { key: 'network', label: 'Network', icon: 'network' as IconName },
+    { key: 'sensors', label: 'Sensors', icon: 'activity' as IconName },
+    ...(caps?.processes.available ? [{ key: 'processes', label: 'Processes', icon: 'terminal' as IconName }] : []),
+    { key: 'containers', label: `Containers (${containers.length})`, icon: 'box' as IconName }
+  ];
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="Host Monitor"
+        icon="activity"
+        subtitle={
+          sample?.identity
+            ? `${sample.identity.hostname ?? 'host'} · ${sample.identity.distro ?? 'Linux'} (${sample.identity.kernel ?? '—'}) · up ${formatDuration(sample.identity.uptimeSeconds)}${load ? ` · load ${load.load1.toFixed(2)} / ${load.load5.toFixed(2)} / ${load.load15.toFixed(2)}` : ''}`
+            : 'True host-level metrics per Docker host (7-day retention).'
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              className="input w-44 py-1 text-xs"
+              value={activeHost ?? ''}
+              onChange={(e) => setActiveHost(e.target.value ? Number(e.target.value) : undefined)}
+              aria-label="Monitor host"
+            >
+              <option value="">Local host</option>
+              {hosts.map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}
+            </select>
+            <div className="inline-flex rounded-lg border border-ink-800 bg-ink-900 p-0.5 text-xs">
+              {(['10m', '1h', '24h', '7d'] as const).map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  className={classNames('rounded-md px-2 py-1', range === r ? 'bg-accent text-ink-950 font-medium' : 'text-slate-400 hover:text-slate-200')}
+                  onClick={() => setRange(r)}
+                >{r}</button>
+              ))}
+            </div>
+            <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setPaused((p) => !p)}>
+              <Icon name={paused ? 'play' : 'clock'} className="h-3.5 w-3.5" /> {paused ? 'Resume' : 'Pause'}
+            </button>
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) void loadSnapshot(); }} />
+            <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setRulesOpen(true)}>
+              <Icon name="sliders" className="h-3.5 w-3.5" /> Alerts
+            </button>
+          </div>
+        }
+      />
+
+      {error && <Callout tone="bad" title="Host metrics error">{error}</Callout>}
+      {alerts.length > 0 && (
+        <Callout tone="warn" title="Active host threshold alerts">
+          {alerts.join(' · ')}
+        </Callout>
+      )}
+      {cpu?.model && (
+        <div className="text-xs text-slate-400">
+          Source: <span className="font-mono text-slate-300">{caps?.sourceKind ?? '—'}</span> · CPU: {cpu.model} ({cpu.logicalCores} logical / {cpu.physicalCores} physical{cpu.currentMhz ? ` @ ${cpu.currentMhz} MHz` : ''})
+        </div>
+      )}
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+        <StatTile
+          label="Host CPU"
+          value={cpu ? formatPercent(cpu.total) : '—'}
+          hint={cpu ? `${cpu.logicalCores} cores` : (caps?.cpu.reason ?? 'Unavailable')}
+          icon="cpu"
+          tone={cpu && cpu.total >= rules.cpuWarnPercent ? 'warn' : 'accent'}
+        />
+        <StatTile
+          label="Memory"
+          value={mem ? `${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}` : '—'}
+          hint={mem ? `${formatPercent(mem.usedPercent)} used` : (caps?.memory.reason ?? 'Unavailable')}
+          icon="hardDrive"
+          tone={mem && mem.usedPercent >= rules.memWarnPercent ? 'warn' : 'ok'}
+        />
+        <StatTile
+          label="Swap"
+          value={mem ? (mem.swapTotalBytes > 0 ? `${formatBytes(mem.swapUsedBytes)} / ${formatBytes(mem.swapTotalBytes)}` : '0 B') : '—'}
+          hint={mem ? `${formatPercent(mem.swapPercent)}` : (caps?.memory.reason ?? 'Unavailable')}
+          icon="layers"
+          tone={mem && mem.swapTotalBytes > 0 && mem.swapPercent >= rules.swapWarnPercent ? 'warn' : undefined}
+        />
+        <StatTile
+          label="Busiest mount"
+          value={busiestMount ? formatPercent(busiestMount.usedPercent) : '—'}
+          hint={busiestMount ? busiestMount.path : (caps?.mounts.reason ?? 'Unavailable')}
+          icon="disc"
+          tone={busiestMount?.crit ? 'bad' : busiestMount?.warn ? 'warn' : undefined}
+        />
+        <StatTile
+          label="Network I/O"
+          value={caps?.network.available ? `${formatRate(totalRxBps)} / ${formatRate(totalTxBps)}` : '—'}
+          hint={caps?.network.available ? `${netList.length} interface(s)` : (caps?.network.reason ?? 'Unavailable')}
+          icon="network"
+        />
+        <StatTile
+          label="Max temp"
+          value={maxTemp !== null ? `${maxTemp.toFixed(1)} °C` : '—'}
+          hint={sensors.length > 0 ? `${sensors.length} sensor(s)` : (caps?.sensors.reason ?? 'No sensors')}
+          icon="activity"
+          tone={maxTemp !== null && maxTemp >= rules.tempWarnCelsius ? 'warn' : undefined}
+        />
+      </div>
+
+      <Tabs value={tab} onChange={(k) => setTab(k as typeof tab)} tabs={visibleTabs} />
+
+      {tab === 'cpu' && (
+        <div className="space-y-4">
+          <Section title={`CPU utilization (${range})`} info="Host-wide /proc/stat delta across user, system, iowait and steal.">
+            {cpuSeries.length > 1 ? (
+              <Sparkline data={cpuSeries} stroke="stroke-accent" />
+            ) : (
+              <div className="py-4 text-xs text-slate-400">Collecting samples…</div>
+            )}
+            {cpu && (
+              <div className="mt-3 grid gap-2 sm:grid-cols-4 text-xs">
+                <div>User: <strong>{cpu.user}%</strong></div>
+                <div>System: <strong>{cpu.system}%</strong></div>
+                <div>I/O wait: <strong>{cpu.iowait}%</strong></div>
+                <div>Steal: <strong>{cpu.steal}%</strong></div>
+              </div>
+            )}
+            {sample?.pressure && (
+              <div className="mt-2 text-xs text-slate-400">
+                PSI cpu some10/60: {sample.pressure.cpuSome10 ?? '—'} / {sample.pressure.cpuSome60 ?? '—'}
+              </div>
+            )}
+          </Section>
+          {cpu && cpu.perCore.length > 0 && (
+            <Section title="Per-core utilization">
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {cpu.perCore.map((c) => (
+                  <div key={c.core} className="rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-xs">
+                    <div className="flex justify-between">
+                      <span className="font-mono text-slate-300">cpu{c.core}</span>
+                      <span className="tabular-nums font-medium">{c.total.toFixed(1)}%</span>
+                    </div>
+                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-ink-800">
+                      <div className="h-full bg-accent" style={{ width: `${Math.min(100, c.total)}%` }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Section>
+          )}
+        </div>
+      )}
+
+      {tab === 'memory' && (
+        <Section title={`Memory & Swap (${range})`}>
+          {memSeries.length > 1 && <Sparkline data={memSeries} stroke="stroke-emerald-400" />}
+          {mem ? (
+            <div className="mt-3 grid gap-3 sm:grid-cols-3 text-xs">
+              <div>Used: <strong>{formatBytes(mem.usedBytes)}</strong> ({mem.usedPercent}%)</div>
+              <div>Available: <strong>{formatBytes(mem.availableBytes)}</strong></div>
+              <div>Cached / Buffers: <strong>{formatBytes(mem.cachedBytes)}</strong> / <strong>{formatBytes(mem.buffersBytes)}</strong></div>
+              <div>Shared: <strong>{formatBytes(mem.sharedBytes)}</strong></div>
+              <div>Dirty / Writeback: <strong>{formatBytes(mem.dirtyBytes)}</strong> / <strong>{formatBytes(mem.writebackBytes)}</strong></div>
+              <div>Swap: <strong>{formatBytes(mem.swapUsedBytes)}</strong> / <strong>{formatBytes(mem.swapTotalBytes)}</strong></div>
+            </div>
+          ) : (
+            <div className="text-xs text-slate-400">{caps?.memory.reason ?? 'Unavailable'}</div>
+          )}
+        </Section>
+      )}
+
+      {tab === 'disk' && (
+        <div className="space-y-4">
+          <Section title="Block device I/O">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="text-left text-slate-400">
+                  <tr className="border-b border-ink-800">
+                    <th className="py-1.5">Device</th><th className="py-1.5">Read</th><th className="py-1.5">Write</th>
+                    <th className="py-1.5">R/W IOPS</th><th className="py-1.5">Busy %</th><th className="py-1.5">Await</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(sample?.diskIo ?? []).map((d) => (
+                    <tr key={d.device} className="border-b border-ink-900/70">
+                      <td className="py-1.5 font-mono text-slate-200">{d.device}</td>
+                      <td className="py-1.5 tabular-nums">{formatRate(d.readBps)}</td>
+                      <td className="py-1.5 tabular-nums">{formatRate(d.writeBps)}</td>
+                      <td className="py-1.5 tabular-nums">{d.readIops} / {d.writeIops}</td>
+                      <td className="py-1.5 tabular-nums">{d.busyPercent}%</td>
+                      <td className="py-1.5 tabular-nums">{d.awaitMs} ms</td>
+                    </tr>
+                  ))}
+                  {(sample?.diskIo ?? []).length === 0 && <tr><td colSpan={6} className="py-4 text-center text-slate-400">No block devices reported.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </Section>
+
+          <Section title="Filesystems / Mounts">
+            {!caps?.mounts.available ? (
+              <div className="text-xs text-slate-400">{caps?.mounts.reason ?? 'Unavailable'}</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="text-left text-slate-400">
+                    <tr className="border-b border-ink-800">
+                      <th className="py-1.5">Mount</th><th className="py-1.5">Device / Type</th>
+                      <th className="py-1.5">Used / Size</th><th className="py-1.5">Used %</th><th className="py-1.5">Inodes %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {mounts.map((m) => (
+                      <tr key={m.path} className="border-b border-ink-900/70">
+                        <td className="py-1.5 font-mono text-slate-200">{m.path}</td>
+                        <td className="py-1.5 text-slate-400">{m.device} ({m.fsType})</td>
+                        <td className="py-1.5 tabular-nums">{formatBytes(m.usedBytes)} / {formatBytes(m.sizeBytes)}</td>
+                        <td className={classNames('py-1.5 tabular-nums font-medium', m.crit ? 'text-red-300' : m.warn ? 'text-amber-300' : 'text-slate-200')}>{m.usedPercent}%</td>
+                        <td className="py-1.5 tabular-nums text-slate-400">{m.inodePercent}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Section>
+        </div>
+      )}
+
+      {tab === 'network' && (
+        <Section title={`Host network interfaces (${range})`}>
+          {!caps?.network.available ? (
+            <div className="text-xs text-slate-400">{caps?.network.reason ?? 'Unavailable'}</div>
+          ) : (
+            <>
+              {netRxSeries.length > 1 && <TrafficChart inData={netRxSeries} outData={netTxSeries} />}
+              <div className="mt-3 overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="text-left text-slate-400">
+                    <tr className="border-b border-ink-800">
+                      <th className="py-1.5">Interface</th><th className="py-1.5">Rx / Tx</th>
+                      <th className="py-1.5">PPS</th><th className="py-1.5">Errors / Drops</th><th className="py-1.5">State / Speed</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {netList.map((n) => (
+                      <tr key={n.interface} className="border-b border-ink-900/70">
+                        <td className="py-1.5 font-mono text-slate-200">
+                          {n.interface} {n.isDefaultRoute && <span className="badge border-sky-800/60 bg-sky-950/60 text-[10px] text-sky-300">default</span>}
+                        </td>
+                        <td className="py-1.5 tabular-nums">{formatRate(n.rxBps)} / {formatRate(n.txBps)}</td>
+                        <td className="py-1.5 tabular-nums">{n.rxPps} / {n.txPps}</td>
+                        <td className="py-1.5 tabular-nums text-slate-400">{n.rxErrors + n.txErrors} err · {n.rxDrops + n.txDrops} drop</td>
+                        <td className="py-1.5 text-slate-400">{n.operState}{n.speedMbps ? ` · ${n.speedMbps} Mbps` : ''}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </Section>
+      )}
+
+      {tab === 'sensors' && (
+        <Section title="Thermal & hardware sensors">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+            {sensors.map((s) => (
+              <div key={`${s.type}-${s.name}`} className="flex items-center justify-between rounded-lg border border-ink-800 bg-ink-900/50 p-2.5">
+                <div>
+                  <div className="font-mono text-slate-200">{s.name}</div>
+                  <div className="text-[11px] text-slate-400">{s.type}{s.highCelsius ? ` · high ${s.highCelsius}°C` : ''}{s.criticalCelsius ? ` · crit ${s.criticalCelsius}°C` : ''}</div>
+                </div>
+                <span className={classNames('text-sm font-semibold tabular-nums', s.valueCelsius >= rules.tempWarnCelsius ? 'text-amber-300' : 'text-slate-100')}>
+                  {s.valueCelsius.toFixed(1)} °C
+                </span>
+              </div>
+            ))}
+            {sensors.length === 0 && <div className="text-slate-400">{caps?.sensors.reason ?? 'No thermal sensors detected.'}</div>}
+          </div>
+        </Section>
+      )}
+
+      {tab === 'processes' && caps?.processes.available && (
+        <Section
+          title="Top host processes"
+          actions={
+            <select className="input w-32 py-1 text-xs" value={procSort} onChange={(e) => setProcSort(e.target.value as typeof procSort)}>
+              <option value="cpu">Sort: CPU %</option>
+              <option value="mem">Sort: Mem %</option>
+              <option value="threads">Sort: Threads</option>
+            </select>
+          }
+        >
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-left text-slate-400">
+                <tr className="border-b border-ink-800">
+                  <th className="py-1.5">PID</th><th className="py-1.5">Name</th><th className="py-1.5">User</th>
+                  <th className="py-1.5">CPU %</th><th className="py-1.5">Mem %</th><th className="py-1.5">RSS</th><th className="py-1.5">Threads</th><th className="py-1.5 text-right">Signal</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...(sample?.processes ?? [])]
+                  .sort((a, b) => procSort === 'mem' ? b.memPercent - a.memPercent : procSort === 'threads' ? b.threads - a.threads : b.cpuPercent - a.cpuPercent)
+                  .map((p) => (
+                    <tr key={p.pid} className="border-b border-ink-900/70">
+                      <td className="py-1.5 font-mono text-slate-400">{p.pid}</td>
+                      <td className="py-1.5 font-mono text-slate-200">{p.name}</td>
+                      <td className="py-1.5 text-slate-400">{p.user}</td>
+                      <td className="py-1.5 tabular-nums">{p.cpuPercent.toFixed(1)}%</td>
+                      <td className="py-1.5 tabular-nums">{p.memPercent.toFixed(1)}%</td>
+                      <td className="py-1.5 tabular-nums">{formatBytes(p.rssBytes)}</td>
+                      <td className="py-1.5 tabular-nums">{p.threads}</td>
+                      <td className="py-1.5 text-right">
+                        <ConfirmButton
+                          label="Kill"
+                          confirmLabel={`SIGTERM ${p.pid} (${p.name})`}
+                          onConfirm={async () => {
+                            try {
+                              await api.signalHostProcess(hostId, p.pid, 'SIGTERM', true);
+                              notify(`Sent SIGTERM to ${p.pid} (${p.name})`, 'success');
+                              void loadSnapshot();
+                            } catch (e) { notify((e as Error).message, 'error'); }
+                          }}
+                        />
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </Section>
+      )}
+
+      {tab === 'containers' && (
+        <Section title="Container attribution vs. host totals">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-left text-slate-400">
+                <tr className="border-b border-ink-800">
+                  <th className="py-1.5">Container</th><th className="py-1.5">CPU %</th><th className="py-1.5">Memory</th><th className="py-1.5">Net Rx / Tx</th>
+                </tr>
+              </thead>
+              <tbody>
+                {containers.map((c) => (
+                  <tr key={c.id} className="border-b border-ink-900/70">
+                    <td className="py-1.5">
+                      <button type="button" className="font-mono text-accent hover:underline" onClick={() => inspect(c.id, c.name, 'stats')}>
+                        {c.name}
+                      </button>
+                    </td>
+                    <td className="py-1.5 tabular-nums">{c.cpuPercent.toFixed(1)}%</td>
+                    <td className="py-1.5 tabular-nums">{c.memoryMb.toFixed(1)} MB</td>
+                    <td className="py-1.5 tabular-nums text-slate-400">{formatBytes(c.networkRxBytes)} / {formatBytes(c.networkTxBytes)}</td>
+                  </tr>
+                ))}
+                <tr className="bg-ink-900/60 font-medium text-slate-300">
+                  <td className="py-1.5">Unaccounted host (kernel / host services)</td>
+                  <td className="py-1.5 tabular-nums">{unaccountedCpu !== null ? `${unaccountedCpu.toFixed(1)}%` : '—'}</td>
+                  <td className="py-1.5 tabular-nums">{unaccountedMem !== null ? formatBytes(unaccountedMem) : '—'}</td>
+                  <td className="py-1.5 text-slate-400">—</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </Section>
+      )}
+
+      <div className="rounded-lg border border-ink-800/60 bg-ink-900/30 px-3 py-2 text-[11px] text-slate-500">
+        Glances features intentionally omitted in v1: wifi, ports, folders, amps, alerts-plugin, raid, SMART, irq.
+      </div>
+
+      {rulesOpen && (
+        <Modal title="Host alert threshold rules" onClose={() => setRulesOpen(false)}>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="CPU warn (%)"><input className="input" type="number" value={rules.cpuWarnPercent} onChange={(e) => setRules({ ...rules, cpuWarnPercent: Number(e.target.value) })} /></Field>
+            <Field label="Memory warn (%)"><input className="input" type="number" value={rules.memWarnPercent} onChange={(e) => setRules({ ...rules, memWarnPercent: Number(e.target.value) })} /></Field>
+            <Field label="Swap warn (%)"><input className="input" type="number" value={rules.swapWarnPercent} onChange={(e) => setRules({ ...rules, swapWarnPercent: Number(e.target.value) })} /></Field>
+            <Field label="Mount warn (%)"><input className="input" type="number" value={rules.mountWarnPercent} onChange={(e) => setRules({ ...rules, mountWarnPercent: Number(e.target.value) })} /></Field>
+            <Field label="Temperature warn (°C)"><input className="input" type="number" value={rules.tempWarnCelsius} onChange={(e) => setRules({ ...rules, tempWarnCelsius: Number(e.target.value) })} /></Field>
+            <Field label="CPU PSI warn (%)"><input className="input" type="number" value={rules.pressureSomeWarn} onChange={(e) => setRules({ ...rules, pressureSomeWarn: Number(e.target.value) })} /></Field>
+          </div>
+          <label className="mt-3 flex items-center gap-2 text-xs text-slate-300">
+            <input type="checkbox" checked={rules.forwardToWebhooks} onChange={(e) => setRules({ ...rules, forwardToWebhooks: e.target.checked })} />
+            Forward triggered alerts to configured webhooks (15m cooldown)
+          </label>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" className="btn-ghost" onClick={() => setRulesOpen(false)}>Cancel</button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={async () => {
+                try {
+                  await api.saveHostAlertRules(hostId, rules);
+                  notify('Host alert rules saved', 'success');
+                  setRulesOpen(false);
+                  void loadSnapshot();
+                } catch (e) { notify((e as Error).message, 'error'); }
+              }}
+            >Save rules</button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
 function AuditLogsView({ notify }: { notify: Notify }) {
   const [events, setEvents] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -5826,6 +6361,7 @@ function ContainerInspector({
   const envList = (configObj?.Env as string[] | undefined) ?? [];
   const labelsObj = (configObj?.Labels as Record<string, string> | undefined) ?? {};
   const networksMap = (netObj?.Networks as Record<string, Record<string, unknown>> | undefined) ?? {};
+  const [recreateModal, setRecreateModal] = useState<{ image: string; envText: string; restartPolicy: string; busy: boolean } | null>(null);
   const restartPolicy = (hostCfg?.RestartPolicy as { Name?: string; MaximumRetryCount?: number } | undefined)?.Name;
   const containerState = (stateObj?.Status as string | undefined) ?? undefined;
   const breadcrumbs = path.split('/').filter(Boolean);
@@ -5862,6 +6398,19 @@ function ContainerInspector({
               title="Export container configuration as Compose YAML"
             >
               <Icon name="layers" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Export Compose</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost px-2 py-1 text-xs"
+              onClick={() => setRecreateModal({
+                image: (configObj?.Image as string | undefined) ?? '',
+                envText: envList.join('\n'),
+                restartPolicy: ((hostCfg?.RestartPolicy as Record<string, unknown> | undefined)?.Name as string | undefined) ?? 'unless-stopped',
+                busy: false
+              })}
+              title="Recreate container with updated image, env, or restart policy"
+            >
+              <Icon name="refreshCw" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Recreate</span>
             </button>
             <select className="input w-28 py-1 text-xs" value={shell} onChange={(e) => setShell(e.target.value)} aria-label="Shell to run">
               <option value="/bin/sh">/bin/sh</option>
@@ -6230,6 +6779,57 @@ function ContainerInspector({
         </Modal>
       )}
 
+      {recreateModal && (
+        <Modal title={`Recreate container "${displayName}"`} onClose={() => { if (!recreateModal.busy) setRecreateModal(null); }} wide>
+          <div className="space-y-3">
+            <p className="text-xs text-slate-400">
+              Stops the container, renames it as a rollback backup, creates the replacement with the updated spec, verifies startup, and removes the backup.
+            </p>
+            <Field label="Image">
+              <input className="input font-mono text-xs" value={recreateModal.image} onChange={(e) => setRecreateModal((m) => (m ? { ...m, image: e.target.value } : m))} />
+            </Field>
+            <Field label="Environment variables (one KEY=VALUE per line)">
+              <textarea className="input h-36 font-mono text-xs" value={recreateModal.envText} onChange={(e) => setRecreateModal((m) => (m ? { ...m, envText: e.target.value } : m))} />
+            </Field>
+            <Field label="Restart policy">
+              <select className="input" value={recreateModal.restartPolicy} onChange={(e) => setRecreateModal((m) => (m ? { ...m, restartPolicy: e.target.value } : m))}>
+                <option value="no">no</option>
+                <option value="always">always</option>
+                <option value="unless-stopped">unless-stopped</option>
+                <option value="on-failure">on-failure</option>
+              </select>
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" disabled={recreateModal.busy} onClick={() => setRecreateModal(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={recreateModal.busy || !recreateModal.image.trim()}
+                onClick={async () => {
+                  setRecreateModal((m) => (m ? { ...m, busy: true } : m));
+                  try {
+                    const env = recreateModal.envText.split('\n').map((l) => l.trim()).filter(Boolean);
+                    await api.recreateContainer(id, {
+                      image: recreateModal.image.trim(),
+                      env,
+                      restartPolicy: recreateModal.restartPolicy
+                    }, hostId);
+                    notify(`Recreated ${displayName}`, 'success');
+                    setRecreateModal(null);
+                    onClose();
+                  } catch (e) {
+                    notify((e as Error).message, 'error');
+                    setRecreateModal((m) => (m ? { ...m, busy: false } : m));
+                  }
+                }}
+              >
+                {recreateModal.busy ? 'Recreating…' : 'Recreate container'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {exportModal && (
         <Modal title="Export container to Compose" onClose={() => setExportModal(null)} wide>
           <div className="space-y-3">
@@ -6242,6 +6842,21 @@ function ContainerInspector({
             </Field>
             <pre className="max-h-80 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs text-slate-200">{exportModal.yaml}</pre>
             <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  const blob = new Blob([exportModal.yaml], { type: 'text/yaml;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `${(exportModal.name || 'compose').trim() || 'compose'}.yaml`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                <Icon name="download" className="h-4 w-4" /> Download YAML
+              </button>
               <button
                 type="button"
                 className="btn-ghost"
@@ -6293,7 +6908,11 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
   const [namespaces, setNamespaces] = useState<string[]>([]);
   const [namespaceError, setNamespaceError] = useState<string | null>(null);
   const [namespace, setNamespace] = useState('default');
-  const [viewTab, setViewTab] = useState<'workloads' | 'networking'>('workloads');
+  const [viewTab, setViewTab] = useState<'workloads' | 'networking' | 'resources'>('workloads');
+  const [newNs, setNewNs] = useState('');
+  const [imageTarget, setImageTarget] = useState<{ name: string; ns: string; image: string } | null>(null);
+  const [k8sResourceKind, setK8sResourceKind] = useState<'statefulsets' | 'daemonsets' | 'jobs' | 'cronjobs' | 'configmaps' | 'secrets' | 'ingresses' | 'nodes' | 'pvcs' | 'events'>('statefulsets');
+  const [k8sResources, setK8sResources] = useState<Record<string, unknown>[]>([]);
   const [query, setQuery] = useState('');
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.k8s', 15);
   const [manifest, setManifest] = useState('apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n');
@@ -6351,10 +6970,22 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
       setDeployments((deploymentResult.items as Record<string, unknown>[]) ?? []);
       setServices((svcResult.items as Record<string, unknown>[]) ?? []);
       setHttpRoutes((routeResult.items as Record<string, unknown>[]) ?? []);
+      const resLoader = k8sResourceKind === 'statefulsets' ? api.statefulsets(active, namespace)
+        : k8sResourceKind === 'daemonsets' ? api.daemonsets(active, namespace)
+          : k8sResourceKind === 'jobs' ? api.jobs(active, namespace)
+            : k8sResourceKind === 'cronjobs' ? api.cronjobs(active, namespace)
+              : k8sResourceKind === 'configmaps' ? api.configmaps(active, namespace)
+                : k8sResourceKind === 'secrets' ? api.k8sSecrets(active, namespace).then((items) => ({ items }))
+                  : k8sResourceKind === 'ingresses' ? api.ingresses(active, namespace)
+                    : k8sResourceKind === 'nodes' ? api.nodes(active)
+                      : k8sResourceKind === 'pvcs' ? api.pvcs(active, namespace)
+                        : api.k8sEvents(active, namespace);
+      const resData = await resLoader.catch(() => ({ items: [] }));
+      setK8sResources((resData.items as Record<string, unknown>[]) ?? []);
     } catch (error) {
       notify((error as Error).message, 'error');
     }
-  }, [active, namespace, notify]);
+  }, [active, namespace, k8sResourceKind, notify]);
 
   useEffect(() => {
     void loadWorkloads();
@@ -6430,9 +7061,31 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
         onChange={setViewTab}
         tabs={[
           { key: 'workloads', label: `Workloads (${filteredPods.length} pods · ${filteredDeployments.length} deploys)`, icon: 'box' },
-          { key: 'networking', label: `Networking (${filteredServices.length} svcs · ${filteredRoutes.length} routes)`, icon: 'network' }
+          { key: 'networking', label: `Networking (${filteredServices.length} svcs · ${filteredRoutes.length} routes)`, icon: 'network' },
+          { key: 'resources', label: `Resources & Events`, icon: 'layers' }
         ]}
       />
+      {active !== null && (
+        <div className="flex flex-wrap items-center gap-2">
+          <input className="input w-48 text-xs" placeholder="New namespace name" value={newNs} onChange={(e) => setNewNs(e.target.value)} />
+          <button
+            type="button"
+            className="btn-ghost px-2.5 py-1.5 text-xs"
+            disabled={!newNs.trim()}
+            onClick={async () => {
+              try {
+                await api.createNamespace(active, newNs.trim());
+                notify(`Created namespace ${newNs.trim()}`, 'success');
+                setNamespaces((prev) => [...new Set([...prev, newNs.trim()])].sort());
+                setNamespace(newNs.trim());
+                setNewNs('');
+              } catch (e) { notify((e as Error).message, 'error'); }
+            }}
+          >
+            <Icon name="plus" className="h-3.5 w-3.5" /> Create namespace
+          </button>
+        </div>
+      )}
 
       {viewTab === 'workloads' && (
         <>
@@ -6510,6 +7163,18 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
                         >
                           <Icon name="terminal" className="h-3 w-3" /> Exec
                         </button>
+                        <ConfirmButton
+                          label="Delete"
+                          confirmLabel={`Delete pod ${name}`}
+                          onConfirm={async () => {
+                            if (active === null) return;
+                            try {
+                              await api.deletePod(active, podNs, name, true);
+                              notify(`Deleted pod ${podNs}/${name}`, 'success');
+                              void loadWorkloads();
+                            } catch (e) { notify((e as Error).message, 'error'); }
+                          }}
+                        />
                       </div>
                     </div>
                   );
@@ -6558,6 +7223,28 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
                       >
                         <Icon name="sliders" className="h-3 w-3" /> Scale
                       </button>
+                      <button
+                        type="button"
+                        className="btn-ghost px-2 py-0.5 text-[11px]"
+                        onClick={() => {
+                          const tpl = (spec?.template as { spec?: { containers?: { image?: string }[] } } | undefined);
+                          setImageTarget({ name, ns: depNs, image: tpl?.spec?.containers?.[0]?.image ?? '' });
+                        }}
+                      >
+                        Image
+                      </button>
+                      <ConfirmButton
+                        label="Delete"
+                        confirmLabel={`Delete ${name}`}
+                        onConfirm={async () => {
+                          if (active === null) return;
+                          try {
+                            await api.deleteDeployment(active, depNs, name, true);
+                            notify(`Deleted deployment ${depNs}/${name}`, 'success');
+                            void loadWorkloads();
+                          } catch (e) { notify((e as Error).message, 'error'); }
+                        }}
+                      />
                     </div>
                   </div>
                 );
@@ -6644,6 +7331,96 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
             </div>
           </Section>
         </div>
+      )}
+
+      {viewTab === 'resources' && (
+        <Section
+          title="Cluster resources & events"
+          info="Browse StatefulSets, DaemonSets, Jobs, CronJobs, ConfigMaps, Secrets (metadata and key names only), Ingresses, Nodes, PVCs, and Events."
+          actions={
+            <select
+              className="input w-44 py-1 text-xs"
+              value={k8sResourceKind}
+              onChange={(e) => setK8sResourceKind(e.target.value as typeof k8sResourceKind)}
+              aria-label="Resource kind"
+            >
+              <option value="statefulsets">StatefulSets</option>
+              <option value="daemonsets">DaemonSets</option>
+              <option value="jobs">Jobs</option>
+              <option value="cronjobs">CronJobs</option>
+              <option value="configmaps">ConfigMaps</option>
+              <option value="secrets">Secrets (metadata)</option>
+              <option value="ingresses">Ingresses</option>
+              <option value="nodes">Nodes</option>
+              <option value="pvcs">PVCs</option>
+              <option value="events">Events</option>
+            </select>
+          }
+        >
+          <div className="max-h-[32rem] space-y-1.5 overflow-y-auto text-xs">
+            {k8sResources.map((item, idx) => {
+              const meta = item.metadata as Record<string, unknown> | undefined;
+              const name = (item.name as string | undefined) ?? (meta?.name as string | undefined) ?? `item-${idx}`;
+              const itemNs = (item.namespace as string | undefined) ?? (meta?.namespace as string | undefined);
+              const keys = (item.keys as string[] | undefined);
+              const reason = (item.reason as string | undefined);
+              const message = (item.message as string | undefined);
+              return (
+                <div key={`${itemNs ?? 'cluster'}-${name}-${idx}`} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800/70 bg-ink-900/40 p-2">
+                  <span className="font-mono font-medium text-slate-200">{name}</span>
+                  {itemNs && <span className="badge border border-ink-700 bg-ink-800 font-mono text-[10px] text-slate-300">{itemNs}</span>}
+                  {keys && <span className="text-[11px] text-slate-400">keys: {keys.join(', ') || 'none'}</span>}
+                  {reason && <span className="text-[11px] text-amber-300">{reason}</span>}
+                  {message && <span className="truncate text-[11px] text-slate-400">{message}</span>}
+                  {k8sResourceKind === 'statefulsets' && active !== null && (
+                    <button
+                      type="button"
+                      className="btn-ghost ml-auto px-2 py-0.5 text-[11px]"
+                      onClick={async () => {
+                        try {
+                          await api.restartStatefulset(active, itemNs ?? workloadNamespace, name);
+                          notify(`Triggered restart for StatefulSet ${name}`, 'success');
+                        } catch (e) { notify((e as Error).message, 'error'); }
+                      }}
+                    >
+                      <Icon name="rotateCw" className="h-3 w-3" /> Restart
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            {k8sResources.length === 0 && <div className="py-6 text-center text-slate-400">No {k8sResourceKind} found.</div>}
+          </div>
+        </Section>
+      )}
+
+      {imageTarget && (
+        <Modal title={`Update image for ${imageTarget.ns}/${imageTarget.name}`} onClose={() => setImageTarget(null)}>
+          <div className="space-y-3">
+            <Field label="Container image">
+              <input className="input font-mono text-xs" value={imageTarget.image} onChange={(e) => setImageTarget((t) => (t ? { ...t, image: e.target.value } : t))} />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => setImageTarget(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!imageTarget.image.trim() || active === null}
+                onClick={async () => {
+                  if (active === null) return;
+                  try {
+                    await api.setDeploymentImage(active, imageTarget.ns, imageTarget.name, imageTarget.image.trim());
+                    notify(`Updated image for ${imageTarget.ns}/${imageTarget.name}`, 'success');
+                    setImageTarget(null);
+                    void loadWorkloads();
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                }}
+              >
+                Update image
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
 
       {scaleTarget && (
@@ -6812,12 +7589,37 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [runTarget, setRunTarget] = useState<DockerImageSummary | null>(null);
+  const [diskTab, setDiskTab] = useState<'images' | 'volumes' | 'networks'>('images');
+  const [volumes, setVolumes] = useState<DockerVolumeInfo[]>([]);
+  const [networks, setNetworks] = useState<DockerNetworkInfo[]>([]);
+  const [newVolName, setNewVolName] = useState('');
+  const [newVolDriver, setNewVolDriver] = useState('local');
+  const [pruneVolPreview, setPruneVolPreview] = useState<{ count: number; reclaimableBytes: number; volumes: { name: string; sizeBytes: number }[] } | null>(null);
+  const [newNetName, setNewNetName] = useState('');
+  const [newNetDriver, setNewNetDriver] = useState('bridge');
+  const [newNetSubnet, setNewNetSubnet] = useState('');
+  const [connectNetTarget, setConnectNetTarget] = useState<DockerNetworkInfo | null>(null);
+  const [connectContainerId, setConnectContainerId] = useState('');
+  const [buildOpen, setBuildOpen] = useState(false);
+  const [buildTag, setBuildTag] = useState('custom-app:latest');
+  const [buildDockerfile, setBuildDockerfile] = useState('FROM alpine:latest\nRUN echo "hello"\n');
+  const [buildNoCache, setBuildNoCache] = useState(false);
+  const [building, setBuilding] = useState(false);
+  const [buildLog, setBuildLog] = useState<string[]>([]);
+  const [pushTarget, setPushTarget] = useState<DockerImageSummary | null>(null);
+  const [pushRepo, setPushRepo] = useState('');
+  const [pushTag, setPushTag] = useState('latest');
+  const [pushRegistryId, setPushRegistryId] = useState<number | undefined>(undefined);
+  const [pushing, setPushing] = useState(false);
+  const [pushLog, setPushLog] = useState<string[]>([]);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.images', 0);
 
   const load = useCallback(() => {
     api.images(activeHost).then(setImages).catch(() => undefined);
     api.containers(activeHost).then(setContainers).catch(() => undefined);
     api.registries().then(setRegistries).catch(() => undefined);
+    api.volumes(activeHost).then((r) => setVolumes(r.volumes ?? [])).catch(() => undefined);
+    api.networks(activeHost).then(setNetworks).catch(() => undefined);
   }, [activeHost]);
 
   useEffect(load, [load]);
@@ -6941,6 +7743,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
         actions={
           <>
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
+            <button className="btn-ghost" onClick={() => { setBuildLog([]); setBuildOpen(true); }}><Icon name="plus" className="h-4 w-4" /> Build</button>
             <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
           </>
         }
@@ -6961,7 +7764,15 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
         </div>
       </div>
 
-      <Section title="Pull & prune" info="Pull accepts name:tag (including private registry hosts) and streams progress from the active Docker host. Prune removes unused images.">
+      <Tabs value={diskTab} onChange={setDiskTab} tabs={[
+        { key: 'images', label: 'Images', icon: 'disc', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{images.length}</span> },
+        { key: 'volumes', label: 'Volumes', icon: 'hardDrive', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{volumes.length}</span> },
+        { key: 'networks', label: 'Networks', icon: 'network', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{networks.length}</span> }
+      ]} />
+
+      {diskTab === 'images' && (
+        <>
+          <Section title="Pull & prune" info="Pull accepts name:tag (including private registry hosts) and streams progress from the active Docker host. Prune removes unused images.">
         <div className="flex flex-wrap items-center gap-2">
           <input
             className="input min-w-[12rem] flex-1"
@@ -7156,6 +7967,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
               </div>
               <div className="flex items-center gap-1">
                 <button className="btn-primary px-2 py-1 text-xs" onClick={() => setRunTarget(image)}><Icon name="play" className="h-3.5 w-3.5" /> Run</button>
+                <button className="btn-ghost px-2 py-1 text-xs" onClick={() => { const t = imageTag(image)?.split(':'); setPushRepo(t?.[0] ?? ''); setPushTag(t?.[1] ?? 'latest'); setPushLog([]); setPushTarget(image); }}><Icon name="layers" className="h-3.5 w-3.5" /> Tag/Push</button>
                 <ConfirmButton label="Remove image" confirmLabel="Remove image" onConfirm={async () => { try { await api.removeImage(image.Id, activeHost); load(); } catch (e) { notify((e as Error).message, 'error'); } }} />
               </div>
             </div>
@@ -7165,6 +7977,347 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
       </div>
 
       <RegistryManager registries={registries} reload={load} notify={notify} />
+        </>
+      )}
+
+      {diskTab === 'volumes' && (
+        <div className="space-y-4">
+          <Section title="Create & prune volumes" info="Manage persistent Docker volumes on the active host. Prune previews dangling (unused) volumes before removing them.">
+            <div className="flex flex-wrap items-center gap-2">
+              <input className="input min-w-[12rem] flex-1" placeholder="Volume name" value={newVolName} onChange={(e) => setNewVolName(e.target.value)} />
+              <input className="input w-32" placeholder="Driver" value={newVolDriver} onChange={(e) => setNewVolDriver(e.target.value)} />
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!newVolName.trim()}
+                onClick={async () => {
+                  try {
+                    await api.createVolume({ name: newVolName.trim(), driver: newVolDriver.trim() || 'local' }, activeHost);
+                    notify(`Created volume ${newVolName.trim()}`, 'success');
+                    setNewVolName('');
+                    load();
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                }}
+              >
+                <Icon name="plus" className="h-4 w-4" /> Create volume
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={async () => {
+                  try {
+                    const preview = await api.pruneVolumes(false, activeHost);
+                    setPruneVolPreview({
+                      count: preview.count ?? 0,
+                      reclaimableBytes: preview.reclaimableBytes ?? 0,
+                      volumes: preview.volumes ?? []
+                    });
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                }}
+              >
+                <Icon name="trash" className="h-4 w-4" /> Prune dangling
+              </button>
+            </div>
+          </Section>
+
+          <div className="card overflow-x-auto p-0">
+            <table className="w-full text-sm">
+              <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
+                <tr className="border-b border-ink-800">
+                  <th className="px-3 py-2">Name</th>
+                  <th className="px-3 py-2">Driver</th>
+                  <th className="px-3 py-2">Size</th>
+                  <th className="px-3 py-2">Containers</th>
+                  <th className="px-3 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {volumes.map((v) => (
+                  <tr key={v.name} className="border-b border-ink-900/70">
+                    <td className="px-3 py-2 font-mono text-xs text-slate-200">{v.name}</td>
+                    <td className="px-3 py-2 text-xs text-slate-400">{v.driver}</td>
+                    <td className="px-3 py-2 text-xs tabular-nums text-slate-300">{v.sizeBytes >= 0 ? formatBytes(v.sizeBytes) : '—'}</td>
+                    <td className="px-3 py-2 text-xs tabular-nums text-slate-400">{v.refCount >= 0 ? v.refCount : '—'}</td>
+                    <td className="px-3 py-2 text-right">
+                      <ConfirmButton
+                        label="Remove"
+                        confirmLabel={`Remove ${v.name}`}
+                        onConfirm={async () => {
+                          try {
+                            await api.removeVolume(v.name, true, activeHost);
+                            notify(`Removed volume ${v.name}`, 'success');
+                            load();
+                          } catch (e) { notify((e as Error).message, 'error'); }
+                        }}
+                      />
+                    </td>
+                  </tr>
+                ))}
+                {volumes.length === 0 && <tr><td colSpan={5} className="px-3 py-8 text-center text-slate-400">No volumes on this host.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {diskTab === 'networks' && (
+        <div className="space-y-4">
+          <Section title="Create network" info="Create a Docker network with optional driver and CIDR subnet.">
+            <div className="flex flex-wrap items-center gap-2">
+              <input className="input min-w-[12rem] flex-1" placeholder="Network name" value={newNetName} onChange={(e) => setNewNetName(e.target.value)} />
+              <select className="input w-32" value={newNetDriver} onChange={(e) => setNewNetDriver(e.target.value)} aria-label="Network driver">
+                <option value="bridge">bridge</option>
+                <option value="overlay">overlay</option>
+                <option value="macvlan">macvlan</option>
+              </select>
+              <input className="input w-44 font-mono text-xs" placeholder="Subnet (e.g. 172.28.0.0/16)" value={newNetSubnet} onChange={(e) => setNewNetSubnet(e.target.value)} />
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!newNetName.trim()}
+                onClick={async () => {
+                  try {
+                    await api.createNetwork({ name: newNetName.trim(), driver: newNetDriver, subnet: newNetSubnet.trim() || undefined }, activeHost);
+                    notify(`Created network ${newNetName.trim()}`, 'success');
+                    setNewNetName('');
+                    setNewNetSubnet('');
+                    load();
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                }}
+              >
+                <Icon name="plus" className="h-4 w-4" /> Create network
+              </button>
+            </div>
+          </Section>
+
+          <div className="card overflow-x-auto p-0">
+            <table className="w-full text-sm">
+              <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
+                <tr className="border-b border-ink-800">
+                  <th className="px-3 py-2">Name</th>
+                  <th className="px-3 py-2">Driver / Scope</th>
+                  <th className="px-3 py-2">Subnet</th>
+                  <th className="px-3 py-2">Containers</th>
+                  <th className="px-3 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {networks.map((net) => {
+                  const attached = Object.entries(net.Containers ?? {});
+                  const subnet = net.IPAM?.Config?.[0]?.Subnet ?? '—';
+                  return (
+                    <tr key={net.Id} className="border-b border-ink-900/70">
+                      <td className="px-3 py-2 font-mono text-xs text-slate-200">{net.Name}</td>
+                      <td className="px-3 py-2 text-xs text-slate-400">{net.Driver} · {net.Scope}</td>
+                      <td className="px-3 py-2 font-mono text-xs text-slate-400">{subnet}</td>
+                      <td className="px-3 py-2 text-xs text-slate-300">
+                        {attached.length === 0 ? '0' : `${attached.length} (${attached.map(([, c]) => c.Name).filter(Boolean).slice(0, 3).join(', ')})`}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => { setConnectNetTarget(net); setConnectContainerId(containers[0]?.Id ?? ''); }}>
+                            Connect
+                          </button>
+                          {attached.length > 0 ? (
+                            <span className="text-[11px] text-slate-500" title="Disconnect all containers before removing">In use</span>
+                          ) : (
+                            <ConfirmButton
+                              label="Remove"
+                              confirmLabel={`Remove ${net.Name}`}
+                              onConfirm={async () => {
+                                try {
+                                  await api.removeNetwork(net.Id, true, activeHost);
+                                  notify(`Removed network ${net.Name}`, 'success');
+                                  load();
+                                } catch (e) { notify((e as Error).message, 'error'); }
+                              }}
+                            />
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {networks.length === 0 && <tr><td colSpan={5} className="px-3 py-8 text-center text-slate-400">No networks on this host.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {pruneVolPreview && (
+        <Modal title="Prune dangling volumes" onClose={() => setPruneVolPreview(null)}>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-300">
+              {pruneVolPreview.count} unused volume(s) would be removed, reclaiming{' '}
+              <strong>{formatBytes(pruneVolPreview.reclaimableBytes)}</strong>.
+            </p>
+            {pruneVolPreview.volumes.length > 0 && (
+              <ul className="max-h-48 space-y-1 overflow-auto rounded-lg bg-ink-950 p-2 font-mono text-xs text-slate-300">
+                {pruneVolPreview.volumes.map((v) => (
+                  <li key={v.name} className="flex justify-between">
+                    <span className="truncate">{v.name}</span>
+                    <span className="text-slate-400">{formatBytes(v.sizeBytes)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => setPruneVolPreview(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={pruneVolPreview.count === 0}
+                onClick={async () => {
+                  try {
+                    const res = await api.pruneVolumes(true, activeHost);
+                    notify(`Pruned ${res.VolumesDeleted?.length ?? pruneVolPreview.count} volumes; reclaimed ${formatBytes(res.SpaceReclaimed ?? pruneVolPreview.reclaimableBytes)}`, 'success');
+                    setPruneVolPreview(null);
+                    load();
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                }}
+              >
+                Prune volumes
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {connectNetTarget && (
+        <Modal title={`Connect container to "${connectNetTarget.Name}"`} onClose={() => setConnectNetTarget(null)}>
+          <div className="space-y-3">
+            <Field label="Container">
+              <select className="input" value={connectContainerId} onChange={(e) => setConnectContainerId(e.target.value)}>
+                {containers.map((c) => (
+                  <option key={c.Id} value={c.Id}>{(c.Names?.[0] ?? c.Id).replace(/^\//, '')}</option>
+                ))}
+              </select>
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => setConnectNetTarget(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!connectContainerId}
+                onClick={async () => {
+                  try {
+                    await api.connectNetwork(connectNetTarget.Id, { containerId: connectContainerId }, activeHost);
+                    notify('Container connected', 'success');
+                    setConnectNetTarget(null);
+                    load();
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                }}
+              >
+                Connect
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {buildOpen && (
+        <Modal title="Build image from Dockerfile" onClose={() => { if (!building) setBuildOpen(false); }} wide>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Field label="Tag (repo:tag)" className="flex-1">
+                <input className="input font-mono text-xs" value={buildTag} onChange={(e) => setBuildTag(e.target.value)} />
+              </Field>
+              <label className="mt-5 flex items-center gap-2 text-xs text-slate-300">
+                <input type="checkbox" checked={buildNoCache} onChange={(e) => setBuildNoCache(e.target.checked)} /> No cache
+              </label>
+            </div>
+            <Field label="Dockerfile">
+              <textarea className="input h-40 font-mono text-xs" value={buildDockerfile} onChange={(e) => setBuildDockerfile(e.target.value)} />
+            </Field>
+            {buildLog.length > 0 && <pre className="max-h-48 overflow-auto rounded-lg bg-ink-950 p-2 font-mono text-[11px] text-slate-300">{buildLog.join('\n')}</pre>}
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" disabled={building} onClick={() => setBuildOpen(false)}>Close</button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={building || !buildTag.trim() || !buildDockerfile.trim()}
+                onClick={async () => {
+                  setBuilding(true);
+                  setBuildLog([]);
+                  try {
+                    await api.buildImageStream({ tag: buildTag.trim(), dockerfile: buildDockerfile, noCache: buildNoCache }, activeHost, (raw) => {
+                      setBuildLog((prev) => [...prev.slice(-200), formatPullEvent(raw).line]);
+                    });
+                    notify(`Built ${buildTag.trim()}`, 'success');
+                    load();
+                  } catch (e) {
+                    notify((e as Error).message, 'error');
+                  } finally {
+                    setBuilding(false);
+                  }
+                }}
+              >
+                {building ? 'Building…' : 'Build image'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {pushTarget && (
+        <Modal title="Tag & Push image" onClose={() => { if (!pushing) setPushTarget(null); }}>
+          <div className="space-y-3">
+            <Field label="Repository">
+              <input className="input font-mono text-xs" value={pushRepo} onChange={(e) => setPushRepo(e.target.value)} placeholder="ghcr.io/user/app" />
+            </Field>
+            <Field label="Tag">
+              <input className="input font-mono text-xs" value={pushTag} onChange={(e) => setPushTag(e.target.value)} placeholder="latest" />
+            </Field>
+            {registries.length > 0 && (
+              <Field label="Registry credentials">
+                <select className="input" value={pushRegistryId ?? ''} onChange={(e) => setPushRegistryId(e.target.value ? Number(e.target.value) : undefined)}>
+                  <option value="">Auto / Public</option>
+                  {registries.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                </select>
+              </Field>
+            )}
+            {pushLog.length > 0 && <pre className="max-h-40 overflow-auto rounded-lg bg-ink-950 p-2 font-mono text-[11px] text-slate-300">{pushLog.join('\n')}</pre>}
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" disabled={pushing} onClick={() => setPushTarget(null)}>Close</button>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={pushing || !pushRepo.trim()}
+                onClick={async () => {
+                  try {
+                    await api.tagImage(pushTarget.Id, { repo: pushRepo.trim(), tag: pushTag.trim() || 'latest' }, activeHost);
+                    notify(`Tagged ${pushRepo.trim()}:${pushTag.trim() || 'latest'}`, 'success');
+                    load();
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                }}
+              >
+                Tag only
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={pushing || !pushRepo.trim()}
+                onClick={async () => {
+                  setPushing(true);
+                  setPushLog([]);
+                  try {
+                    await api.tagImage(pushTarget.Id, { repo: pushRepo.trim(), tag: pushTag.trim() || 'latest' }, activeHost);
+                    await api.pushImageStream({ image: pushRepo.trim(), tag: pushTag.trim() || 'latest', registryId: pushRegistryId }, activeHost, (raw) => {
+                      setPushLog((prev) => [...prev.slice(-200), formatPullEvent(raw).line]);
+                    });
+                    notify(`Pushed ${pushRepo.trim()}:${pushTag.trim() || 'latest'}`, 'success');
+                    load();
+                  } catch (e) { notify((e as Error).message, 'error'); }
+                  finally { setPushing(false); }
+                }}
+              >
+                {pushing ? 'Pushing…' : 'Tag & Push'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {runTarget && (
         <RunImageModal
@@ -7326,6 +8479,9 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
   const [pendingCerts, setPendingCerts] = useState<{ clientCertPem: string; clientKeyPem: string; caCertPem: string } | undefined>(undefined);
   const [enrollOpen, setEnrollOpen] = useState(false);
   const [enrollment, setEnrollment] = useState<{ compose: string; endpoint: string; clientCertificatePem: string; clientKeyPem: string; caCertificatePem: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DockerHostInfo | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletingHost, setDeletingHost] = useState(false);
 
   const load = useCallback(() => {
     api.hosts().then(setHosts).catch(() => undefined);
@@ -7413,7 +8569,9 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
                   <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const online = (await api.testHost(host.id)).online; notify(online ? `${host.name} is online` : `${host.name} is unreachable`, online ? 'success' : 'error'); }}><Icon name="activity" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Test</span></button>
                   {host.wakeOnLanMac && <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const sent = (await api.wakeHost(host.id)).sent; notify(sent ? 'Magic packet sent' : 'Failed to send', sent ? 'success' : 'error'); }}><Icon name="wifi" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Wake</span></button>}
                   <button className="btn-ghost px-2 py-1 text-xs" onClick={() => { setEditing(host); setPendingCerts(undefined); }}><Icon name="pencil" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Edit</span></button>
-                  <ConfirmButton label="Remove" confirmLabel="Remove host" onConfirm={async () => { await api.deleteHost(host.id); load(); refreshHosts(); }} />
+                  <button className="btn-danger px-2 py-1 text-xs" onClick={() => { setDeleteTarget(host); setDeleteConfirmText(''); }}>
+                    <Icon name="trash" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Remove</span>
+                  </button>
                 </>
               }
             >
@@ -7438,6 +8596,47 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
           onSaved={() => { setEditing(null); setPendingCerts(undefined); load(); refreshHosts(); }}
           notify={notify}
         />
+      )}
+
+      {deleteTarget && (
+        <Modal title={`Remove host "${deleteTarget.name}"`} onClose={() => { if (!deletingHost) setDeleteTarget(null); }}>
+          <div className="space-y-3">
+            <p className="text-sm text-slate-300">
+              Type <code className="rounded bg-ink-900 px-1.5 py-0.5 font-mono text-xs text-red-300">{deleteTarget.name}</code> to confirm removing this Docker host.
+            </p>
+            <input
+              className="input"
+              value={deleteConfirmText}
+              onChange={(e) => setDeleteConfirmText(e.target.value)}
+              placeholder={deleteTarget.name}
+              autoFocus
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" disabled={deletingHost} onClick={() => setDeleteTarget(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={deletingHost || deleteConfirmText.trim() !== deleteTarget.name}
+                onClick={async () => {
+                  setDeletingHost(true);
+                  try {
+                    await api.deleteHost(deleteTarget.id);
+                    notify(`Removed host ${deleteTarget.name}`, 'success');
+                    setDeleteTarget(null);
+                    load();
+                    refreshHosts();
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  } finally {
+                    setDeletingHost(false);
+                  }
+                }}
+              >
+                {deletingHost ? 'Removing…' : 'Remove host'}
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
 
       {enrollOpen && (
@@ -8589,10 +9788,18 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
               <label className="mt-2 flex items-center gap-2 text-sm">
                 <Toggle checked={Boolean(oidcGoogle.enabled)} onChange={(value) => setOidcGoogle({ ...oidcGoogle, enabled: value })} label="Google OIDC enabled" /> Enabled
               </label>
-              <button className="btn-primary mt-3" onClick={async () => {
-                try { await api.saveOidcProvider('google', oidcGoogle); notify('Google OIDC saved (restart to apply)', 'success'); }
-                catch (error) { notify((error as Error).message, 'error'); }
-              }}>Save Google OIDC</button>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button className="btn-primary" onClick={async () => {
+                  try { await api.saveOidcProvider('google', oidcGoogle); notify('Google OIDC saved (restart to apply)', 'success'); }
+                  catch (error) { notify((error as Error).message, 'error'); }
+                }}>Save Google OIDC</button>
+                <button className="btn-ghost" onClick={async () => {
+                  try {
+                    const res = await api.testOidcProvider('google');
+                    notify(res.ok ? `Google OIDC discovery reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
+                  } catch (error) { notify((error as Error).message, 'error'); }
+                }}>Test connection</button>
+              </div>
             </>
           ) : (
             <>
@@ -8604,10 +9811,18 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
               <label className="mt-2 flex items-center gap-2 text-sm">
                 <Toggle checked={Boolean(oidcMicrosoft.enabled)} onChange={(value) => setOidcMicrosoft({ ...oidcMicrosoft, enabled: value })} label="Microsoft OIDC enabled" /> Enabled
               </label>
-              <button className="btn-primary mt-3" onClick={async () => {
-                try { await api.saveOidcProvider('microsoft', oidcMicrosoft); notify('Microsoft OIDC saved (restart to apply)', 'success'); }
-                catch (error) { notify((error as Error).message, 'error'); }
-              }}>Save Microsoft OIDC</button>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button className="btn-primary" onClick={async () => {
+                  try { await api.saveOidcProvider('microsoft', oidcMicrosoft); notify('Microsoft OIDC saved (restart to apply)', 'success'); }
+                  catch (error) { notify((error as Error).message, 'error'); }
+                }}>Save Microsoft OIDC</button>
+                <button className="btn-ghost" onClick={async () => {
+                  try {
+                    const res = await api.testOidcProvider('microsoft');
+                    notify(res.ok ? `Microsoft OIDC discovery reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
+                  } catch (error) { notify((error as Error).message, 'error'); }
+                }}>Test connection</button>
+              </div>
             </>
           )}
         </Section>
@@ -8638,10 +9853,18 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <a className="btn-ghost" href={api.samlMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> SP metadata</a>
           </div>
-          <button className="btn-primary mt-3" onClick={async () => {
-            try { await api.saveSamlSp(samlSp); notify('SAML SP saved', 'success'); }
-            catch (error) { notify((error as Error).message, 'error'); }
-          }}>Save SAML SP</button>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button className="btn-primary" onClick={async () => {
+              try { await api.saveSamlSp(samlSp); notify('SAML SP saved', 'success'); }
+              catch (error) { notify((error as Error).message, 'error'); }
+            }}>Save SAML SP</button>
+            <button className="btn-ghost" onClick={async () => {
+              try {
+                const res = await api.testSamlSp();
+                notify(res.ok ? `SAML IdP metadata reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
+              } catch (error) { notify((error as Error).message, 'error'); }
+            }}>Test connection</button>
+          </div>
         </Section>
 
         <Section
@@ -9156,6 +10379,9 @@ function SettingsView({ notify }: { notify: Notify }) {
   const [acmeStaging, setAcmeStaging] = useState(false);
   const [acmeBusy, setAcmeBusy] = useState(false);
   const [acmeMessage, setAcmeMessage] = useState<{ tone: 'ok' | 'bad' | 'warn'; text: string } | null>(null);
+  const [restoreFile, setRestoreFile] = useState<File | null>(null);
+  const [restorePreview, setRestorePreview] = useState<{ entryCount: number; entries: string[] } | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
 
   const loadAcme = useCallback(() => {
     api.acmeSettings()
@@ -9419,7 +10645,126 @@ function SettingsView({ notify }: { notify: Notify }) {
           </div>
         </Section>
       </div>
+
+      <Section title="Backup & Restore" info="Download a consistent SQLite + compose stack backup zip, or restore from an existing backup (writes a pre-restore copy and restarts).">
+        <div className="flex flex-wrap items-center gap-3">
+          <a className="btn-primary" href={api.backupUrl}>
+            <Icon name="download" className="h-4 w-4" /> Download backup (.zip)
+          </a>
+          <input
+            type="file"
+            accept=".zip"
+            className="text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-ink-700 file:bg-ink-900 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
+            onChange={async (e) => {
+              const file = e.target.files?.[0] ?? null;
+              setRestoreFile(file);
+              setRestorePreview(null);
+              if (!file) return;
+              setRestoreBusy(true);
+              try {
+                const preview = await api.restoreBackup(file, false);
+                setRestorePreview({ entryCount: preview.entryCount ?? 0, entries: preview.entries ?? [] });
+              } catch (err) {
+                notify((err as Error).message, 'error');
+              } finally {
+                setRestoreBusy(false);
+              }
+            }}
+          />
+          {restoreFile && restorePreview && (
+            <button
+              type="button"
+              className="btn-danger"
+              disabled={restoreBusy}
+              onClick={async () => {
+                setRestoreBusy(true);
+                try {
+                  const res = await api.restoreBackup(restoreFile, true);
+                  notify(`Restored (${res.preRestoreBackup ?? 'pre-restore saved'}). Restarting…`, 'success');
+                } catch (err) {
+                  notify((err as Error).message, 'error');
+                } finally {
+                  setRestoreBusy(false);
+                }
+              }}
+            >
+              {restoreBusy ? 'Restoring…' : `Confirm restore (${restorePreview.entryCount} files)`}
+            </button>
+          )}
+        </div>
+        {restorePreview && (
+          <div className="mt-2 rounded-lg border border-ink-800 bg-ink-950 p-2 text-xs text-slate-300">
+            Preview ({restorePreview.entryCount} entries): {restorePreview.entries.slice(0, 8).join(', ')}
+            {restorePreview.entryCount > 8 ? '…' : ''}
+          </div>
+        )}
+      </Section>
     </div>
+  );
+}
+
+function EventsDrawerModal({ onClose, notify }: { onClose: () => void; notify: Notify }) {
+  const [events, setEvents] = useState<{
+    id: number; level: string; kind: string; actor: string; actorDetail?: string | null;
+    action: string; target?: string | null; detail?: string | null; success: boolean; timestamp: string;
+  }[]>([]);
+  const [level, setLevel] = useState('');
+  const [kind, setKind] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(() => {
+    setLoading(true);
+    api.recentEvents({ limit: 100, level: level || undefined, kind: kind.trim() || undefined })
+      .then((res) => setEvents(res.events))
+      .catch((e) => notify((e as Error).message, 'error'))
+      .finally(() => setLoading(false));
+  }, [level, kind, notify]);
+
+  useEffect(load, [load]);
+
+  return (
+    <Modal title="Recent events (7-day history)" onClose={onClose} wide>
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <select className="input w-32" value={level} onChange={(e) => setLevel(e.target.value)} aria-label="Filter event level">
+            <option value="">All levels</option>
+            <option value="info">info</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+          <input
+            className="input flex-1"
+            placeholder="Filter by kind or action (e.g. container, stack, volume)…"
+            value={kind}
+            onChange={(e) => setKind(e.target.value)}
+          />
+          <button type="button" className="btn-ghost" onClick={load}>
+            <Icon name="refreshCw" className="h-4 w-4" /> Refresh
+          </button>
+        </div>
+        {loading && <div className="py-4 text-center text-xs text-slate-400">Loading events…</div>}
+        {!loading && (
+          <div className="max-h-96 space-y-1.5 overflow-y-auto pr-1 text-xs">
+            {events.map((ev) => (
+              <div key={ev.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800/70 bg-ink-900/50 px-2.5 py-1.5">
+                <span className={classNames(
+                  'badge text-[10px]',
+                  ev.level === 'error' ? 'border-red-800/60 bg-red-950/60 text-red-300'
+                    : ev.level === 'warn' ? 'border-amber-800/60 bg-amber-950/60 text-amber-300'
+                      : 'border-ink-700 bg-ink-800 text-slate-300'
+                )}>{ev.level}</span>
+                <span className="font-mono text-slate-200">{ev.action}</span>
+                {ev.target && <span className="truncate font-mono text-slate-400">{ev.target}</span>}
+                <span className="ml-auto text-[11px] text-slate-500">
+                  {ev.actor}{ev.actorDetail ? ` (${ev.actorDetail})` : ''} · {formatRelative(ev.timestamp)}
+                </span>
+              </div>
+            ))}
+            {events.length === 0 && <div className="py-6 text-center text-slate-400">No matching events.</div>}
+          </div>
+        )}
+      </div>
+    </Modal>
   );
 }
 

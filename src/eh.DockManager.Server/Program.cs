@@ -1,4 +1,5 @@
 // File: src/eh.DockManager.Server/Program.cs
+using System.IO.Compression;
 using System.Net;
 using System.Net.Security;
 using System.Net.WebSockets;
@@ -175,6 +176,9 @@ builder.Services.AddSingleton<AcmeClient>();
 builder.Services.AddHostedService<AcmeRenewalWorker>();
 builder.Services.AddSingleton<NetworkMetricsTracker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<NetworkMetricsTracker>());
+builder.Services.AddSingleton<HostMetricsCollector>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<HostMetricsCollector>());
+builder.Services.AddSingleton<EventRingBuffer>();
 
 // ── Response compression (Zstd > Brotli > Gzip) ──────────────────────────────
 builder.Services.AddResponseCompression(o =>
@@ -1011,6 +1015,34 @@ security.MapPut("/oidc/{provider}", async (string provider, HttpContext ctx) =>
     return Results.Ok(new { saved = true, restartRequired = true });
 });
 
+security.MapPost("/oidc/{provider}/test", async (string provider, HttpContext ctx, CancellationToken ct) =>
+{
+    var cfg = await store.GetConfigObjectAsync("oidc." + provider, new OidcProviderConfig { Provider = provider }, ct);
+    var authority = !string.IsNullOrWhiteSpace(cfg.Authority)
+        ? cfg.Authority.TrimEnd('/')
+        : provider.ToLowerInvariant() switch
+        {
+            "google" => "https://accounts.google.com",
+            "microsoft" => $"https://login.microsoftonline.com/{(string.IsNullOrWhiteSpace(cfg.TenantId) ? "common" : cfg.TenantId.Trim())}/v2.0",
+            _ => ""
+        };
+    if (string.IsNullOrWhiteSpace(authority))
+        return Results.BadRequest(new { error = "Authority URL or provider is not configured." });
+    var discoveryUrl = authority + "/.well-known/openid-configuration";
+    var (allowed, urlErr) = await UrlSecurity.ValidateOutboundUrlAsync(discoveryUrl, allowPrivateNetworks: false, ct);
+    if (!allowed) return Results.BadRequest(new { error = urlErr ?? "Invalid OIDC discovery URL." });
+    try
+    {
+        var http = services.GetRequiredService<IHttpClientFactory>().CreateClient("import");
+        using var resp = await http.GetAsync(discoveryUrl, ct);
+        return Results.Json(new { ok = resp.IsSuccessStatusCode, statusCode = (int)resp.StatusCode, url = discoveryUrl });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { ok = false, statusCode = 0, url = discoveryUrl, error = ex.Message });
+    }
+});
+
 security.MapGet("/saml/sp", async (CancellationToken ct) =>
 {
     var cfg = await store.GetConfigObjectAsync("saml.sp", new SamlSpConfig(), ct);
@@ -1046,6 +1078,25 @@ security.MapPut("/saml/sp", async (HttpContext ctx) =>
     await store.SetConfigObjectAsync("saml.sp", body, ctx.RequestAborted);
     await samlSp.ReloadAsync(ctx.RequestAborted);
     return Results.Ok(new { saved = true });
+});
+
+security.MapPost("/saml/sp/test", async (CancellationToken ct) =>
+{
+    var cfg = await store.GetConfigObjectAsync("saml.sp", new SamlSpConfig(), ct);
+    if (string.IsNullOrWhiteSpace(cfg.IdpMetadataUrl))
+        return Results.BadRequest(new { error = "IdP metadata URL is not configured." });
+    var (allowed, urlErr) = await UrlSecurity.ValidateOutboundUrlAsync(cfg.IdpMetadataUrl, allowPrivateNetworks: false, ct);
+    if (!allowed) return Results.BadRequest(new { error = urlErr ?? "Invalid IdP metadata URL." });
+    try
+    {
+        var http = services.GetRequiredService<IHttpClientFactory>().CreateClient("saml");
+        using var resp = await http.GetAsync(cfg.IdpMetadataUrl, ct);
+        return Results.Json(new { ok = resp.IsSuccessStatusCode, statusCode = (int)resp.StatusCode, url = cfg.IdpMetadataUrl });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { ok = false, statusCode = 0, url = cfg.IdpMetadataUrl, error = ex.Message });
+    }
 });
 
 security.MapGet("/saml/idp", async (CancellationToken ct) =>
@@ -1519,6 +1570,135 @@ system.MapPost("/self-update/apply", async (HttpContext ctx, SelfUpdateService s
     return res.Started
         ? Results.Json(res, statusCode: StatusCodes.Status202Accepted)
         : Results.BadRequest(new { error = res.Message });
+}).RequireAuthorization("eh-admin");
+
+// ── Backup & Restore (P4.6) ──────────────────────────────────────────────────
+system.MapGet("/backup", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"ehdm-backup-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempDir);
+    var snapshotDb = Path.Combine(tempDir, "dockmanager.db");
+    var zipPath = Path.Combine(tempDir, "dockmanager-backup.zip");
+    try
+    {
+        await store.CreateBackupSnapshotAsync(snapshotDb, ct);
+        using (var zip = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            zip.CreateEntryFromFile(snapshotDb, "dockmanager.db", System.IO.Compression.CompressionLevel.Optimal);
+            var stacksDir = EhConstants.StacksDir;
+            if (Directory.Exists(stacksDir))
+            {
+                foreach (var file in Directory.EnumerateFiles(stacksDir, "*", SearchOption.AllDirectories))
+                {
+                    var rel = Path.GetRelativePath(EhConstants.DataDir, file).Replace('\\', '/');
+                    zip.CreateEntryFromFile(file, rel, System.IO.Compression.CompressionLevel.Optimal);
+                }
+            }
+        }
+        var bytes = await File.ReadAllBytesAsync(zipPath, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "system.backup",
+            Target = "dockmanager-backup.zip",
+            Detail = $"{bytes.Length} bytes",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss");
+        return Results.File(bytes, "application/zip", $"dockmanager-backup-{stamp}.zip");
+    }
+    finally
+    {
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+}).RequireAuthorization("eh-admin");
+
+system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime lifetime, CancellationToken ct) =>
+{
+    var bodySizeFeature = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (bodySizeFeature is { IsReadOnly: false }) bodySizeFeature.MaxRequestBodySize = 128L * 1024 * 1024;
+    var confirm = ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    var tempDir = Path.Combine(Path.GetTempPath(), $"ehdm-restore-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempDir);
+    var zipPath = Path.Combine(tempDir, "upload.zip");
+    try
+    {
+        await using (var fs = File.Create(zipPath))
+            await ctx.Request.Body.CopyToAsync(fs, ct);
+
+        using var archive = System.IO.Compression.ZipFile.OpenRead(zipPath);
+        var entries = archive.Entries.Select(e => e.FullName.Replace('\\', '/')).ToList();
+        var dbEntry = archive.Entries.FirstOrDefault(e =>
+            string.Equals(e.FullName.Replace('\\', '/'), "dockmanager.db", StringComparison.OrdinalIgnoreCase));
+        if (dbEntry is null)
+            return Results.BadRequest(new { error = "Backup archive must contain dockmanager.db at root." });
+
+        if (!confirm)
+        {
+            return Results.Json(new
+            {
+                dryRun = true,
+                action = "system_restore",
+                entryCount = entries.Count,
+                entries = entries.Take(100),
+                message = "Pass confirm=true to restore this backup and restart DockManager."
+            });
+        }
+
+        if (await RequireStepUpResultAsync(ctx, "restore system backup", ct) is { } stepUp) return stepUp;
+
+        var extractedDb = Path.Combine(tempDir, "dockmanager.db");
+        dbEntry.ExtractToFile(extractedDb, overwrite: true);
+        // Validate SQLite header magic bytes before replacing the live DB.
+        var header = new byte[16];
+        await using (var checkFs = File.OpenRead(extractedDb))
+        {
+            var read = await checkFs.ReadAsync(header, ct);
+            if (read < 16 || !Encoding.ASCII.GetString(header, 0, 15).Equals("SQLite format 3", StringComparison.Ordinal))
+                return Results.BadRequest(new { error = "dockmanager.db in archive is not a valid SQLite database." });
+        }
+
+        var preRestorePath = store.DatabasePath + $".pre-restore-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
+        await store.CreateBackupSnapshotAsync(preRestorePath, ct);
+
+        // Extract stacks/* safely (prevent path traversal).
+        foreach (var entry in archive.Entries)
+        {
+            var norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+            if (!norm.StartsWith("stacks/", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(entry.Name))
+                continue;
+            var dest = Path.GetFullPath(Path.Combine(EhConstants.DataDir, norm));
+            if (!dest.StartsWith(Path.GetFullPath(EhConstants.StacksDir), StringComparison.Ordinal))
+                continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            entry.ExtractToFile(dest, overwrite: true);
+        }
+
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        File.Copy(extractedDb, store.DatabasePath, overwrite: true);
+        var wal = store.DatabasePath + "-wal";
+        var shm = store.DatabasePath + "-shm";
+        if (File.Exists(wal)) File.Delete(wal);
+        if (File.Exists(shm)) File.Delete(shm);
+
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(750, CancellationToken.None);
+            lifetime.StopApplication();
+        });
+
+        return Results.Json(new
+        {
+            restored = true,
+            preRestoreBackup = Path.GetFileName(preRestorePath),
+            restarting = true
+        });
+    }
+    finally
+    {
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
 }).RequireAuthorization("eh-admin");
 
 // ── Stacks ───────────────────────────────────────────────────────────────────
@@ -2289,6 +2469,32 @@ containers.MapPost("/{id}/cve-scan", async (string id, HttpContext ctx, Cancella
     return Results.Json(findings);
 });
 
+containers.MapPost("/{id}/recreate", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<RecreateContainerRequest>(cancellationToken: ct)
+               ?? new RecreateContainerRequest(null, null, null, null);
+    var client = await ClientForAsync(ctx, ct);
+    try
+    {
+        var (newId, backupName, wasRunning) = await client.RecreateContainerAsync(
+            id, body.Image, body.Env, body.Ports, body.RestartPolicy, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "container.recreate",
+            Target = id,
+            Detail = $"newId={newId[..Math.Min(12, newId.Length)]} backup={backupName} running={wasRunning}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Json(new { recreated = true, id = newId, backupName, wasRunning });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
 // ── Images & registries ──────────────────────────────────────────────────────
 var images = app.MapGroup("/api/images").RequireAuthorization("eh-admin");
 images.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
@@ -2315,12 +2521,318 @@ images.MapPost("/pull", async (HttpContext ctx, CancellationToken ct) =>
     return TypedResults.ServerSentEvents(StreamingEndpoints.PullProgressAsync(client, body.Image, body.Tag ?? "latest",
         registry, ct));
 });
+images.MapPost("/build", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<BuildImageRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Tag))
+        return Results.BadRequest(new { error = "tag is required" });
+    if (string.IsNullOrWhiteSpace(body.Dockerfile) && string.IsNullOrWhiteSpace(body.ContextTarBase64))
+        return Results.BadRequest(new { error = "dockerfile or contextTarBase64 is required" });
+    var client = await ClientForAsync(ctx, ct);
+    Stream tarStream;
+    if (!string.IsNullOrWhiteSpace(body.ContextTarBase64))
+        tarStream = new MemoryStream(Convert.FromBase64String(body.ContextTarBase64));
+    else
+        tarStream = DockerSocketClient.CreateDockerfileTar(body.Dockerfile!);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "image.build",
+        Target = body.Tag.Trim(),
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    var stream = await client.BuildImageAsync(tarStream, body.Tag.Trim(), "Dockerfile", body.NoCache, ct);
+    return TypedResults.ServerSentEvents(StreamingEndpoints.StreamDockerJsonLinesAsync(stream, tarStream, ct));
+});
+images.MapPost("/{id}/tag", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<TagImageRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Repo))
+        return Results.BadRequest(new { error = "repo is required" });
+    var client = await ClientForAsync(ctx, ct);
+    var tag = string.IsNullOrWhiteSpace(body.Tag) ? "latest" : body.Tag.Trim();
+    await client.TagImageAsync(id, body.Repo.Trim(), tag, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "image.tag",
+        Target = $"{body.Repo.Trim()}:{tag}",
+        Detail = id,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { tagged = true, repo = body.Repo.Trim(), tag });
+});
+images.MapPost("/push", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<PullRequest>(cancellationToken: ct);
+    if (string.IsNullOrWhiteSpace(body?.Image)) return Results.BadRequest(new { error = "image required" });
+    var client = await ClientForAsync(ctx, ct);
+    Registry? registry = body.RegistryId is not null
+        ? await store.GetRegistryByIdAsync(body.RegistryId.Value, ct) : null;
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "image.push",
+        Target = $"{body.Image}:{body.Tag ?? "latest"}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    var stream = await client.PushImageAsync(body.Image, body.Tag ?? "latest", registry, ct);
+    return TypedResults.ServerSentEvents(StreamingEndpoints.StreamDockerJsonLinesAsync(stream, null, ct));
+});
 images.MapDelete("/{id}", async (string id, HttpContext ctx, CancellationToken ct) =>
 {
     if (await RequireStepUpResultAsync(ctx, $"remove image '{id}'", ct) is { } stepUp) return stepUp;
     var client = await ClientForAsync(ctx, ct);
     await client.RemoveImageAsync(id, true, ct);
     return Results.Ok(new { removed = true });
+});
+
+// ── Volumes (P4.1) ───────────────────────────────────────────────────────────
+var volumes = app.MapGroup("/api/volumes").RequireAuthorization("eh-admin");
+volumes.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var client = await ClientForAsync(ctx, ct);
+    using var doc = await client.ListVolumesAsync(ct);
+    var usageMap = new Dictionary<string, (long Size, long RefCount)>(StringComparer.Ordinal);
+    try
+    {
+        using var df = await client.SystemDfAsync(ct);
+        if (df.RootElement.TryGetProperty("Volumes", out var dfVols) && dfVols.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var v in dfVols.EnumerateArray())
+            {
+                var vName = v.TryGetProperty("Name", out var np) ? np.GetString() : null;
+                if (string.IsNullOrEmpty(vName) || !v.TryGetProperty("UsageData", out var ud) || ud.ValueKind != JsonValueKind.Object)
+                    continue;
+                var size = ud.TryGetProperty("Size", out var sp) && sp.ValueKind == JsonValueKind.Number ? sp.GetInt64() : -1;
+                var refs = ud.TryGetProperty("RefCount", out var rp) && rp.ValueKind == JsonValueKind.Number ? rp.GetInt64() : -1;
+                usageMap[vName] = (size, refs);
+            }
+        }
+    }
+    catch { /* best effort size enrichment */ }
+
+    var list = new List<object>();
+    if (doc.RootElement.TryGetProperty("Volumes", out var volsEl) && volsEl.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var v in volsEl.EnumerateArray())
+        {
+            var vName = v.TryGetProperty("Name", out var np) ? np.GetString() ?? "" : "";
+            var driver = v.TryGetProperty("Driver", out var dp) ? dp.GetString() ?? "" : "";
+            var mountpoint = v.TryGetProperty("Mountpoint", out var mp) ? mp.GetString() ?? "" : "";
+            var createdAt = v.TryGetProperty("CreatedAt", out var cp) ? cp.GetString() : null;
+            var scope = v.TryGetProperty("Scope", out var scp) ? scp.GetString() : null;
+            usageMap.TryGetValue(vName, out var usage);
+            list.Add(new
+            {
+                name = vName,
+                driver,
+                mountpoint,
+                createdAt,
+                scope,
+                sizeBytes = usage.Size,
+                refCount = usage.RefCount
+            });
+        }
+    }
+    return Results.Json(new { volumes = list });
+});
+
+volumes.MapGet("/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var client = await ClientForAsync(ctx, ct);
+    using var doc = await client.InspectVolumeAsync(name, ct);
+    return doc.RootElement.ValueKind == JsonValueKind.Null
+        ? Results.NotFound(new { error = $"Volume '{name}' not found." })
+        : Results.Content(doc.RootElement.GetRawText(), "application/json");
+});
+
+volumes.MapPost("/", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<VolumeCreateRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Name))
+        return Results.BadRequest(new { error = "name is required" });
+    var client = await ClientForAsync(ctx, ct);
+    using var doc = await client.CreateVolumeAsync(body.Name.Trim(), body.Driver, body.Labels, body.DriverOpts, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "volume.create",
+        Target = body.Name.Trim(),
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Content(doc.RootElement.GetRawText(), "application/json");
+});
+
+volumes.MapDelete("/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var confirm = ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    var force = ctx.Request.Query["force"].FirstOrDefault() is "1" or "true";
+    var client = await ClientForAsync(ctx, ct);
+    if (!confirm)
+    {
+        using var doc = await client.InspectVolumeAsync(name, ct);
+        if (doc.RootElement.ValueKind == JsonValueKind.Null)
+            return Results.NotFound(new { error = $"Volume '{name}' not found." });
+        return Results.Json(new { dryRun = true, action = "remove_volume", name, message = "Pass confirm=true to remove this volume." });
+    }
+    if (await RequireStepUpResultAsync(ctx, $"remove volume '{name}'", ct) is { } stepUp) return stepUp;
+    await client.RemoveVolumeAsync(name, force, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "volume.remove",
+        Target = name,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { removed = true, name });
+});
+
+volumes.MapPost("/prune", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var confirm = ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    var client = await ClientForAsync(ctx, ct);
+    if (!confirm)
+    {
+        var unused = new List<object>();
+        long totalBytes = 0;
+        try
+        {
+            using var df = await client.SystemDfAsync(ct);
+            if (df.RootElement.TryGetProperty("Volumes", out var dfVols) && dfVols.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var v in dfVols.EnumerateArray())
+                {
+                    if (!v.TryGetProperty("UsageData", out var ud) || ud.ValueKind != JsonValueKind.Object) continue;
+                    var refs = ud.TryGetProperty("RefCount", out var rp) && rp.ValueKind == JsonValueKind.Number ? rp.GetInt64() : -1;
+                    if (refs == 0)
+                    {
+                        var vName = v.TryGetProperty("Name", out var np) ? np.GetString() ?? "" : "";
+                        var sz = ud.TryGetProperty("Size", out var sp) && sp.ValueKind == JsonValueKind.Number ? sp.GetInt64() : 0;
+                        if (sz > 0) totalBytes += sz;
+                        unused.Add(new { name = vName, sizeBytes = sz });
+                    }
+                }
+            }
+        }
+        catch { }
+        return Results.Json(new { dryRun = true, danglingOnly = true, count = unused.Count, reclaimableBytes = totalBytes, volumes = unused });
+    }
+    if (await RequireStepUpResultAsync(ctx, "prune dangling volumes", ct) is { } stepUp) return stepUp;
+    using var doc = await client.PruneVolumesAsync(danglingOnly: true, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "volume.prune",
+        Target = "dangling",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Content(doc.RootElement.GetRawText(), "application/json");
+});
+
+// ── Networks (P4.2) ──────────────────────────────────────────────────────────
+var networks = app.MapGroup("/api/networks").RequireAuthorization("eh-admin");
+networks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var client = await ClientForAsync(ctx, ct);
+    using var doc = await client.ListNetworksAsync(ct);
+    return Results.Content(doc.RootElement.GetRawText(), "application/json");
+});
+
+networks.MapGet("/{id}", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var client = await ClientForAsync(ctx, ct);
+    using var doc = await client.InspectNetworkAsync(id, ct);
+    return doc.RootElement.ValueKind == JsonValueKind.Null
+        ? Results.NotFound(new { error = $"Network '{id}' not found." })
+        : Results.Content(doc.RootElement.GetRawText(), "application/json");
+});
+
+networks.MapPost("/", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<NetworkCreateRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Name))
+        return Results.BadRequest(new { error = "name is required" });
+    var client = await ClientForAsync(ctx, ct);
+    using var doc = await client.CreateNetworkAsync(body.Name.Trim(), body.Driver, body.Internal, body.Attachable, body.Subnet, body.Gateway, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "network.create",
+        Target = body.Name.Trim(),
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Content(doc.RootElement.GetRawText(), "application/json");
+});
+
+networks.MapPost("/{id}/connect", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<NetworkContainerRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.ContainerId))
+        return Results.BadRequest(new { error = "containerId is required" });
+    var client = await ClientForAsync(ctx, ct);
+    await client.ConnectNetworkAsync(id, body.ContainerId.Trim(), body.Ipv4Address, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "network.connect",
+        Target = $"{id} <- {body.ContainerId.Trim()}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { connected = true });
+});
+
+networks.MapPost("/{id}/disconnect", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<NetworkContainerRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.ContainerId))
+        return Results.BadRequest(new { error = "containerId is required" });
+    var client = await ClientForAsync(ctx, ct);
+    await client.DisconnectNetworkAsync(id, body.ContainerId.Trim(), body.Force, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "network.disconnect",
+        Target = $"{id} -> {body.ContainerId.Trim()}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { disconnected = true });
+});
+
+networks.MapDelete("/{id}", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var confirm = ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    var client = await ClientForAsync(ctx, ct);
+    using var doc = await client.InspectNetworkAsync(id, ct);
+    if (doc.RootElement.ValueKind == JsonValueKind.Null)
+        return Results.NotFound(new { error = $"Network '{id}' not found." });
+    var attachedCount = doc.RootElement.TryGetProperty("Containers", out var contEl) && contEl.ValueKind == JsonValueKind.Object
+        ? contEl.EnumerateObject().Count()
+        : 0;
+    if (attachedCount > 0)
+        return Results.Conflict(new { error = $"Network '{id}' still has {attachedCount} attached container(s). Disconnect them first." });
+    if (!confirm)
+        return Results.Json(new { dryRun = true, action = "remove_network", id, attachedContainers = attachedCount, message = "Pass confirm=true to remove this network." });
+    if (await RequireStepUpResultAsync(ctx, $"remove network '{id}'", ct) is { } stepUp) return stepUp;
+    await client.RemoveNetworkAsync(id, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "network.remove",
+        Target = id,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { removed = true, id });
 });
 
 var registries = app.MapGroup("/api/registries").RequireAuthorization("eh-admin");
@@ -2433,6 +2945,108 @@ hosts.MapPost("/agent/enroll", async (HttpContext ctx) =>
     });
 });
 
+// ── Host Monitor metrics, history, capabilities & alerts (P5.5) ──────────────
+hosts.MapGet("/{id:long}/capabilities", async (long id, HostMetricsCollector collector, CancellationToken ct) =>
+    Results.Json(await collector.GetCapabilitiesAsync(id == 0 ? null : id, ct)));
+
+hosts.MapGet("/{id:long}/metrics", async (long id, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var sample = await collector.SampleOnceAsync(id == 0 ? null : id, ct);
+    var rules = await store.GetConfigObjectAsync($"host.alerts.{id}", new HostAlertRules(), ct);
+    var alerts = collector.EvaluateAlerts(sample, rules);
+    return Results.Json(new { sample, alerts });
+});
+
+hosts.MapGet("/{id:long}/metrics/history", async (long id, HttpContext ctx, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var range = ctx.Request.Query["range"].FirstOrDefault() ?? "10m";
+    if (range is not ("10m" or "1h" or "24h" or "7d")) range = "10m";
+    var points = await collector.GetHistoryAsync(id, range, ct);
+    return Results.Json(new { hostId = id, range, points });
+});
+
+hosts.MapGet("/{id:long}/processes", async (long id, HttpContext ctx, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var sample = await collector.SampleOnceAsync(id == 0 ? null : id, ct);
+    if (!sample.Capabilities.Processes.Available || sample.Processes is null)
+        return Results.Json(new { available = false, reason = sample.Capabilities.Processes.Reason, processes = Array.Empty<object>() });
+    var sort = ctx.Request.Query["sort"].FirstOrDefault() ?? "cpu";
+    var limit = int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out var l) ? Math.Clamp(l, 1, 50) : 50;
+    IEnumerable<HostProcessSample> ordered = sort switch
+    {
+        "mem" => sample.Processes.OrderByDescending(p => p.MemPercent),
+        "threads" => sample.Processes.OrderByDescending(p => p.Threads),
+        _ => sample.Processes.OrderByDescending(p => p.CpuPercent)
+    };
+    return Results.Json(new { available = true, processes = ordered.Take(limit) });
+});
+
+hosts.MapGet("/{id:long}/sensors", async (long id, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var sample = await collector.SampleOnceAsync(id == 0 ? null : id, ct);
+    return Results.Json(new { available = sample.Capabilities.Sensors.Available, reason = sample.Capabilities.Sensors.Reason, sensors = sample.Sensors ?? Array.Empty<HostSensorSample>() });
+});
+
+hosts.MapGet("/{id:long}/disks", async (long id, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var sample = await collector.SampleOnceAsync(id == 0 ? null : id, ct);
+    return Results.Json(new
+    {
+        diskIoAvailable = sample.Capabilities.DiskIo.Available,
+        mountsAvailable = sample.Capabilities.Mounts.Available,
+        mountsReason = sample.Capabilities.Mounts.Reason,
+        diskIo = sample.DiskIo ?? Array.Empty<HostDiskIoSample>(),
+        mounts = sample.Mounts ?? Array.Empty<HostMountSample>()
+    });
+});
+
+hosts.MapGet("/{id:long}/network", async (long id, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var sample = await collector.SampleOnceAsync(id == 0 ? null : id, ct);
+    return Results.Json(new
+    {
+        available = sample.Capabilities.Network.Available,
+        reason = sample.Capabilities.Network.Reason,
+        interfaces = sample.Network ?? Array.Empty<HostNetworkSample>()
+    });
+});
+
+hosts.MapGet("/{id:long}/alert-rules", async (long id, CancellationToken ct) =>
+    Results.Json(await store.GetConfigObjectAsync($"host.alerts.{id}", new HostAlertRules(), ct)));
+
+hosts.MapPut("/{id:long}/alert-rules", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<HostAlertRules>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest();
+    await store.SetConfigObjectAsync($"host.alerts.{id}", body, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "host.alert_rules.save", Target = $"host:{id}", Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { saved = true });
+});
+
+hosts.MapPost("/{id:long}/processes/{pid:int}/signal", async (long id, int pid, HttpContext ctx, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<ProcessSignalRequest>(cancellationToken: ct);
+    var signal = body?.Signal ?? "SIGTERM";
+    var confirm = body?.Confirm == true || ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    if (!confirm)
+        return Results.Json(new { dryRun = true, action = "signal_host_process", hostId = id, pid, signal, message = "Pass confirm=true to send signal." });
+    if (await RequireStepUpResultAsync(ctx, $"send {signal} to PID {pid} on host {id}", ct) is { } stepUp) return stepUp;
+    DockerHost? host = id > 0 ? await store.GetDockerHostByIdAsync(id, ct) : null;
+    DockerSocketClient? client = host is not null ? await dockerFactory.GetAsync(host.Id, ct) : null;
+    var source = collector.GetSourceFor(host, client);
+    var ok = await source.SignalProcessAsync(pid, signal, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "host.process.signal", Target = $"host:{id}/pid:{pid}", Detail = signal, Success = ok, Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok, pid, signal });
+});
+
 // ── Kubernetes clusters ──────────────────────────────────────────────────────
 var clusters = app.MapGroup("/api/clusters").RequireAuthorization("eh-admin");
 clusters.MapGet("/", async (CancellationToken ct) =>
@@ -2493,6 +3107,124 @@ clusters.MapGet("/{id:long}/httproutes", async (long id, HttpContext ctx, Cancel
 {
     var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
     return Results.Json(await kube.ListHttpRoutesAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/statefulsets", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListStatefulSetsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/daemonsets", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListDaemonSetsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/jobs", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListJobsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/cronjobs", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListCronJobsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/configmaps", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListConfigMapsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/secrets", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListSecretsMetadataAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/ingresses", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListIngressesAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/nodes", async (long id, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListNodesAsync(cluster, ct));
+});
+clusters.MapGet("/{id:long}/pvcs", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListPvcsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/events", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    return Results.Json(await kube.ListEventsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapPost("/{id:long}/namespaces", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<KubeNamespaceRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Name))
+        return Results.BadRequest(new { error = "name is required" });
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    var ok = await kube.CreateNamespaceAsync(cluster, body.Name.Trim(), ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.namespace.create", Target = $"{cluster.Name}/{body.Name.Trim()}", Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok });
+});
+clusters.MapDelete("/{id:long}/pods/{ns}/{name}", async (long id, string ns, string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var confirm = ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    if (!confirm)
+        return Results.Json(new { dryRun = true, action = "delete_pod", namespaceName = ns, name, message = "Pass confirm=true to delete this pod." });
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    var ok = await kube.DeletePodAsync(cluster, name, ns, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.pod.delete", Target = $"{cluster.Name}/{ns}/{name}", Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok });
+});
+clusters.MapDelete("/{id:long}/deployments/{ns}/{name}", async (long id, string ns, string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var confirm = ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    if (!confirm)
+        return Results.Json(new { dryRun = true, action = "delete_deployment", namespaceName = ns, name, message = "Pass confirm=true to delete this deployment." });
+    if (await RequireStepUpResultAsync(ctx, $"delete deployment {ns}/{name}", ct) is { } stepUp) return stepUp;
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    var ok = await kube.DeleteDeploymentAsync(cluster, name, ns, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.deployment.delete", Target = $"{cluster.Name}/{ns}/{name}", Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok });
+});
+clusters.MapPost("/{id:long}/statefulsets/{ns}/{name}/restart", async (long id, string ns, string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    var ok = await kube.RestartStatefulSetAsync(cluster, name, ns, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.statefulset.restart", Target = $"{cluster.Name}/{ns}/{name}", Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok });
+});
+clusters.MapPost("/{id:long}/deployments/{ns}/{name}/image", async (long id, string ns, string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<KubeImageRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Image))
+        return Results.BadRequest(new { error = "image is required" });
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
+    var ok = await kube.SetDeploymentImageAsync(cluster, name, ns, body.Container, body.Image.Trim(), ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.deployment.set_image", Target = $"{cluster.Name}/{ns}/{name}", Detail = body.Image.Trim(), Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok });
 });
 clusters.MapGet("/{id:long}/namespaces", async (long id, CancellationToken ct) =>
 {
@@ -2807,10 +3539,40 @@ webhooks.MapPost("/{id:long}/test", async (long id, CancellationToken ct) =>
     return Results.Json(new { result.LastStatus });
 });
 
-// ── Live provenance event feed (SSE) ─────────────────────────────────────────
-app.MapGet("/api/events/stream", (HttpContext ctx, CancellationToken ct) =>
-    TypedResults.ServerSentEvents(StreamingEndpoints.AuditEventsAsync(store, ct)))
-    .RequireAuthorization("eh-admin");
+// ── Live provenance event feed (SSE) & recent ring ───────────────────────────
+app.MapGet("/api/events/stream", (HttpContext ctx, HostMetricsCollector hostCollector, CancellationToken ct) =>
+{
+    long? hostMetricsId = long.TryParse(ctx.Request.Query["hostId"].FirstOrDefault(), out var hid) ? hid : null;
+    return TypedResults.ServerSentEvents(StreamingEndpoints.AuditAndHostEventsAsync(store, hostCollector, hostMetricsId, ct));
+}).RequireAuthorization("eh-admin");
+
+app.MapGet("/api/events/recent", async (HttpContext ctx, EventRingBuffer ring, CancellationToken ct) =>
+{
+    await ring.EnsureSeededAsync(ct);
+    long? sinceId = long.TryParse(ctx.Request.Query["sinceId"].FirstOrDefault(), out var s) ? s : null;
+    var limit = int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), out var l) ? Math.Clamp(l, 1, EventRingBuffer.Capacity) : 100;
+    var kind = ctx.Request.Query["kind"].FirstOrDefault();
+    var level = ctx.Request.Query["level"].FirstOrDefault();
+    var (events, latestId, truncated) = ring.GetRecent(sinceId, limit, kind, level);
+    return Results.Json(new
+    {
+        latestId,
+        truncated,
+        events = events.Select(e => new
+        {
+            id = e.Id,
+            level = e.Level,
+            kind = e.Kind,
+            actor = e.Actor.ToString(),
+            actorDetail = e.ActorDetail,
+            action = e.Action,
+            target = e.Target,
+            detail = e.Detail,
+            success = e.Success,
+            timestamp = e.Timestamp
+        })
+    });
+}).RequireAuthorization("eh-admin");
 
 // ── WebSocket: Docker exec ───────────────────────────────────────────────────
 app.Map("/ws/exec/{id}", async (HttpContext ctx, string id) =>
@@ -3008,6 +3770,15 @@ internal sealed record SelfUpdateRequest(bool Enabled, int IntervalMinutes, stri
 internal sealed record ContainerActionRequest(string Action);
 internal sealed record RunContainerRequest(string Image, string? Name, string? Command, string[]? Env, string[]? Ports, string? RestartPolicy, bool? Start);
 internal sealed record PullRequest(string Image, string? Tag, long? RegistryId);
+internal sealed record BuildImageRequest(string Tag, string? Dockerfile, string? ContextTarBase64, bool NoCache = false);
+internal sealed record TagImageRequest(string Repo, string? Tag);
+internal sealed record RecreateContainerRequest(string? Image, List<string>? Env, List<string>? Ports, string? RestartPolicy);
+internal sealed record KubeNamespaceRequest(string Name);
+internal sealed record KubeImageRequest(string Image, string? Container = null);
+internal sealed record ProcessSignalRequest(string? Signal, bool Confirm = false);
+internal sealed record VolumeCreateRequest(string Name, string? Driver, Dictionary<string, string>? Labels, Dictionary<string, string>? DriverOpts);
+internal sealed record NetworkCreateRequest(string Name, string? Driver, bool Internal = false, bool Attachable = true, string? Subnet = null, string? Gateway = null);
+internal sealed record NetworkContainerRequest(string ContainerId, string? Ipv4Address = null, bool Force = false);
 internal sealed record RegistryRequest(long? Id, string Name, string Url, string? Username, string? Password,
     bool IgnoreSslErrors, bool IsDefault);
 internal sealed record DockerHostRequest(long? Id, string Name, string Endpoint, string Kind, bool Enabled,
@@ -3212,6 +3983,20 @@ internal static class StreamingEndpoints
         }, Json);
     }
 
+    public static async IAsyncEnumerable<string> StreamDockerJsonLinesAsync(Stream stream, Stream? extraToDispose,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        await using var s = stream;
+        await using var extra = extraToDispose;
+        using var reader = new StreamReader(s);
+        while (!ct.IsCancellationRequested)
+        {
+            var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+            if (line is null) break;
+            if (line.Length > 0) yield return line;
+        }
+    }
+
     public static async IAsyncEnumerable<string> PullProgressAsync(DockerSocketClient client, string image, string tag,
         Registry? registry, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
@@ -3241,6 +4026,57 @@ internal static class StreamingEndpoints
             }
         }
         yield return JsonSerializer.Serialize(new { status = "Pull complete", done = true }, Json);
+    }
+
+    public static async IAsyncEnumerable<System.Net.ServerSentEvents.SseItem<string>> AuditAndHostEventsAsync(
+        SqliteWalStore store, HostMetricsCollector hostCollector, long? hostMetricsId,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        long lastId = 0;
+        var initial = await store.GetAuditLogsAsync(1, ct).ConfigureAwait(false);
+        if (initial.Count > 0) lastId = initial[0].Id;
+
+        while (!ct.IsCancellationRequested)
+        {
+            List<AuditLog>? logs = null;
+            try { logs = await store.GetAuditLogsAsync(100, ct).ConfigureAwait(false); }
+            catch (Exception) { logs = null; }
+            if (logs is null) yield break;
+
+            foreach (var log in logs.Where(l => l.Id > lastId).OrderBy(l => l.Id))
+            {
+                lastId = Math.Max(lastId, log.Id);
+                var payload = JsonSerializer.Serialize(new
+                {
+                    id = log.Id,
+                    actor = log.Actor.ToString(),
+                    actorDetail = log.ActorDetail,
+                    action = log.Action,
+                    target = log.Target,
+                    detail = log.Detail,
+                    success = log.Success,
+                    timestamp = log.Timestamp
+                }, Json);
+                yield return new System.Net.ServerSentEvents.SseItem<string>(payload);
+            }
+
+            if (hostMetricsId.HasValue)
+            {
+                HostMetricsSample? sample = null;
+                try { sample = await hostCollector.SampleOnceAsync(hostMetricsId.Value == 0 ? null : hostMetricsId.Value, ct).ConfigureAwait(false); }
+                catch { }
+                if (sample is not null)
+                {
+                    var json = JsonSerializer.Serialize(new { hostId = hostMetricsId.Value, sample }, Json);
+                    yield return new System.Net.ServerSentEvents.SseItem<string>(json, "host.metrics");
+                }
+            }
+
+            bool canceled = false;
+            try { await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { canceled = true; }
+            if (canceled) yield break;
+        }
     }
 
     public static async IAsyncEnumerable<string> AuditEventsAsync(SqliteWalStore store,
@@ -3964,9 +4800,38 @@ internal static class EhAgent
         };
         using var docker = new HttpClient(unixHandler) { BaseAddress = new Uri("http://docker") };
 
+        var hostSource = new LinuxProcHostSource(
+            Environment.GetEnvironmentVariable("EHDM_HOST_ROOT"), isDirectHost: true);
+
         var app = builder.Build();
         app.Run(async ctx =>
         {
+            if (ctx.Request.Path.Equals("/agent/host-capabilities", StringComparison.OrdinalIgnoreCase))
+            {
+                await ctx.Response.WriteAsJsonAsync(hostSource.GetCapabilities(), ctx.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+            if (ctx.Request.Path.Equals("/agent/host-metrics", StringComparison.OrdinalIgnoreCase))
+            {
+                var sample = await hostSource.SampleAsync(0, ctx.RequestAborted).ConfigureAwait(false);
+                await ctx.Response.WriteAsJsonAsync(sample, ctx.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+            if (ctx.Request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                && ctx.Request.Path.Value is { } p
+                && p.StartsWith("/agent/processes/", StringComparison.OrdinalIgnoreCase)
+                && p.EndsWith("/signal", StringComparison.OrdinalIgnoreCase))
+            {
+                var segs = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (segs.Length == 4 && int.TryParse(segs[2], out var pid))
+                {
+                    var req = await ctx.Request.ReadFromJsonAsync<ProcessSignalRequest>(ctx.RequestAborted).ConfigureAwait(false);
+                    var ok = await hostSource.SignalProcessAsync(pid, req?.Signal ?? "SIGTERM", ctx.RequestAborted).ConfigureAwait(false);
+                    await ctx.Response.WriteAsJsonAsync(new { ok }, ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+            }
+
             var request = new HttpRequestMessage(new HttpMethod(ctx.Request.Method),
                 ctx.Request.Path + ctx.Request.QueryString);
             if (ctx.Request.ContentLength > 0 || ctx.Request.Headers.ContainsKey("Transfer-Encoding"))

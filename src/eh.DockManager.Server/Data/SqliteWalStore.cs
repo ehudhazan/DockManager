@@ -75,6 +75,8 @@ public sealed class SqliteWalStore
         await EnsureColumnAsync(conn, "PortalApps", "IgnoreSslErrors", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "ExpectedHost", "TEXT", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "DisableOpen", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await PruneEventsOlderThanAsync(DateTimeOffset.UtcNow.AddDays(-7), ct).ConfigureAwait(false);
+        await PruneHostSamplesAsync(ct).ConfigureAwait(false);
     }
 
     private static async Task EnsureColumnAsync(SqliteConnection conn, string table, string column, string type, CancellationToken ct)
@@ -99,6 +101,36 @@ public sealed class SqliteWalStore
             Value       TEXT,
             UpdatedAt   TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS Events (
+            Id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            Level       TEXT NOT NULL DEFAULT 'info',
+            Kind        TEXT NOT NULL DEFAULT 'system',
+            Actor       INTEGER NOT NULL,
+            ActorDetail TEXT,
+            Action      TEXT NOT NULL,
+            Target      TEXT,
+            Detail      TEXT,
+            Success     INTEGER NOT NULL DEFAULT 1,
+            Timestamp   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS IX_Events_Timestamp ON Events(Timestamp);
+
+        CREATE TABLE IF NOT EXISTS host_samples_10s (
+            HostId      INTEGER NOT NULL,
+            Timestamp   TEXT NOT NULL,
+            Payload     TEXT NOT NULL,
+            PRIMARY KEY (HostId, Timestamp)
+        );
+        CREATE INDEX IF NOT EXISTS IX_HostSamples10s_Ts ON host_samples_10s(Timestamp);
+
+        CREATE TABLE IF NOT EXISTS host_samples_1m (
+            HostId      INTEGER NOT NULL,
+            Timestamp   TEXT NOT NULL,
+            Payload     TEXT NOT NULL,
+            PRIMARY KEY (HostId, Timestamp)
+        );
+        CREATE INDEX IF NOT EXISTS IX_HostSamples1m_Ts ON host_samples_1m(Timestamp);
 
         CREATE TABLE IF NOT EXISTS Users (
             Id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1027,6 +1059,8 @@ public sealed class SqliteWalStore
         Timestamp = ParseIso(S(r, "Timestamp"))
     };
 
+    public Action<AuditLog>? OnAuditAdded { get; set; }
+
     public async Task AddAuditAsync(AuditLog log, CancellationToken ct = default)
     {
         await using var conn = await OpenAsync(ct).ConfigureAwait(false);
@@ -1036,11 +1070,69 @@ public sealed class SqliteWalStore
             ("$a", (int)log.Actor), ("$ad", log.ActorDetail), ("$ac", log.Action), ("$t", log.Target),
             ("$d", log.Detail), ("$s", log.Success ? 1 : 0), ("$ts", Iso(log.Timestamp))).ConfigureAwait(false);
         log.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        OnAuditAdded?.Invoke(log);
     }
 
     public async Task<List<AuditLog>> GetAuditLogsAsync(int limit = 200, CancellationToken ct = default)
         => await QueryAsync("SELECT * FROM AuditLogs ORDER BY Id DESC LIMIT $l", MapAudit, ct, ("$l", limit))
             .ConfigureAwait(false);
+
+    public async Task<(List<AuditLog> Items, int Total)> QueryAuditLogsAsync(
+        int limit = 50, int offset = 0, string? actor = null, string? action = null,
+        DateTimeOffset? from = null, DateTimeOffset? to = null, string? filter = null,
+        CancellationToken ct = default)
+    {
+        var clauses = new List<string>();
+        var args = new List<(string Name, object? Value)>();
+
+        if (!string.IsNullOrWhiteSpace(actor))
+        {
+            var trimmed = actor.Trim();
+            if (Enum.TryParse<ActorKind>(trimmed, ignoreCase: true, out var kind))
+            {
+                clauses.Add("(Actor = $actorKind OR LOWER(COALESCE(ActorDetail, '')) LIKE $actorLike)");
+                args.Add(("$actorKind", (int)kind));
+                args.Add(("$actorLike", $"%{trimmed.ToLowerInvariant()}%"));
+            }
+            else
+            {
+                clauses.Add("LOWER(COALESCE(ActorDetail, '')) LIKE $actorLike");
+                args.Add(("$actorLike", $"%{trimmed.ToLowerInvariant()}%"));
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(action))
+        {
+            clauses.Add("LOWER(Action) LIKE $actionLike");
+            args.Add(("$actionLike", $"%{action.Trim().ToLowerInvariant()}%"));
+        }
+        if (from.HasValue)
+        {
+            clauses.Add("Timestamp >= $fromTs");
+            args.Add(("$fromTs", from.Value.UtcDateTime.ToString("O")));
+        }
+        if (to.HasValue)
+        {
+            clauses.Add("Timestamp <= $toTs");
+            args.Add(("$toTs", to.Value.UtcDateTime.ToString("O")));
+        }
+        if (!string.IsNullOrWhiteSpace(filter))
+        {
+            clauses.Add("(LOWER(COALESCE(Target, '')) LIKE $filterLike OR LOWER(COALESCE(Detail, '')) LIKE $filterLike OR LOWER(COALESCE(ActorDetail, '')) LIKE $filterLike)");
+            args.Add(("$filterLike", $"%{filter.Trim().ToLowerInvariant()}%"));
+        }
+
+        var whereSql = clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : string.Empty;
+        var countSql = $"SELECT COUNT(*) FROM AuditLogs{whereSql}";
+        var total = (int)await QuerySingleAsync(countSql, r => r.GetInt64(0), ct, args.ToArray()).ConfigureAwait(false);
+
+        var clampedLimit = Math.Clamp(limit, 1, 200);
+        var clampedOffset = Math.Max(0, offset);
+        var queryArgs = args.Concat(new (string, object?)[] { ("$limit", clampedLimit), ("$offset", clampedOffset) }).ToArray();
+        var items = await QueryAsync(
+            $"SELECT * FROM AuditLogs{whereSql} ORDER BY Id DESC LIMIT $limit OFFSET $offset",
+            MapAudit, ct, queryArgs).ConfigureAwait(false);
+        return (items, total);
+    }
 
     public Task PruneAuditLogsAsync(int keep, CancellationToken ct = default)
         => ExecAsync("DELETE FROM AuditLogs WHERE Id NOT IN (SELECT Id FROM AuditLogs ORDER BY Id DESC LIMIT $k)", ct,
@@ -1049,4 +1141,215 @@ public sealed class SqliteWalStore
     /// <summary>Runs a raw scalar query. Intended for diagnostics and health checks.</summary>
     public async Task<long> ScalarLongAsync(string sql, CancellationToken ct = default)
         => await QuerySingleAsync(sql, r => I64(r, r.GetName(0)), ct).ConfigureAwait(false);
+
+    public async Task CreateBackupSnapshotAsync(string destPath, CancellationToken ct = default)
+    {
+        await using var src = await OpenAsync(ct).ConfigureAwait(false);
+        var destCs = new SqliteConnectionStringBuilder { DataSource = destPath, Mode = SqliteOpenMode.ReadWriteCreate }.ToString();
+        await using var dst = new SqliteConnection(destCs);
+        await dst.OpenAsync(ct).ConfigureAwait(false);
+        src.BackupDatabase(dst);
+    }
+
+    public async Task PersistEventAsync(AuditLog entry, string level, string kind, CancellationToken ct = default)
+    {
+        await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = await CmdAsync(conn,
+            "INSERT INTO Events(Level, Kind, Actor, ActorDetail, Action, Target, Detail, Success, Timestamp) " +
+            "VALUES($lv,$kd,$a,$ad,$ac,$t,$d,$s,$ts); SELECT last_insert_rowid();", ct,
+            ("$lv", level), ("$kd", kind), ("$a", (int)entry.Actor), ("$ad", entry.ActorDetail),
+            ("$ac", entry.Action), ("$t", entry.Target), ("$d", entry.Detail),
+            ("$s", entry.Success ? 1 : 0), ("$ts", Iso(entry.Timestamp))).ConfigureAwait(false);
+        _ = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<List<(AuditLog Log, string Level, string Kind)>> GetPersistedEventsAsync(int limit = 500, CancellationToken ct = default)
+        => await QueryAsync("SELECT * FROM Events ORDER BY Id DESC LIMIT $l",
+            r => (
+                new AuditLog
+                {
+                    Id = I64(r, "Id"),
+                    Actor = (ActorKind)I32(r, "Actor"),
+                    ActorDetail = S(r, "ActorDetail"),
+                    Action = S(r, "Action") ?? "",
+                    Target = S(r, "Target"),
+                    Detail = S(r, "Detail"),
+                    Success = B(r, "Success"),
+                    Timestamp = ParseIso(S(r, "Timestamp"))
+                },
+                S(r, "Level") ?? "info",
+                S(r, "Kind") ?? "system"
+            ), ct, ("$l", limit)).ConfigureAwait(false);
+
+    public Task PruneEventsOlderThanAsync(DateTimeOffset cutoff, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM Events WHERE Timestamp < $c", ct, ("$c", Iso(cutoff)));
+
+    public Task InsertHostSampleAsync(string table, long hostId, DateTimeOffset ts, Docker.HostMetricsSample sample, CancellationToken ct = default)
+    {
+        var safeTable = table == "host_samples_1m" ? "host_samples_1m" : "host_samples_10s";
+        var json = System.Text.Json.JsonSerializer.Serialize(sample);
+        return ExecAsync(
+            $"INSERT OR REPLACE INTO {safeTable}(HostId, Timestamp, Payload) VALUES($h, $ts, $p)",
+            ct, ("$h", hostId), ("$ts", Iso(ts)), ("$p", json));
+    }
+
+    public async Task<List<Docker.HostMetricsSample>> QueryHostSamplesAsync(string table, long hostId, DateTimeOffset since, CancellationToken ct = default)
+    {
+        var safeTable = table == "host_samples_1m" ? "host_samples_1m" : "host_samples_10s";
+        var rows = await QueryAsync(
+            $"SELECT Payload FROM {safeTable} WHERE HostId = $h AND Timestamp >= $s ORDER BY Timestamp ASC",
+            r => S(r, "Payload") ?? "", ct, ("$h", hostId), ("$s", Iso(since))).ConfigureAwait(false);
+        var list = new List<Docker.HostMetricsSample>(rows.Count);
+        foreach (var json in rows)
+        {
+            if (string.IsNullOrEmpty(json)) continue;
+            try
+            {
+                if (System.Text.Json.JsonSerializer.Deserialize<Docker.HostMetricsSample>(json) is { } s)
+                    list.Add(s);
+            }
+            catch { }
+        }
+        return list;
+    }
+
+    public async Task PruneHostSamplesAsync(CancellationToken ct = default)
+    {
+        await ExecAsync("DELETE FROM host_samples_10s WHERE Timestamp < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddHours(-24)))).ConfigureAwait(false);
+        await ExecAsync("DELETE FROM host_samples_1m WHERE Timestamp < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddDays(-7)))).ConfigureAwait(false);
+    }
+}
+
+public sealed record PersistedEvent(long Id, string Level, string Kind, ActorKind Actor, string? ActorDetail,
+    string Action, string? Target, string? Detail, bool Success, DateTimeOffset Timestamp);
+
+/// <summary>Thread-safe 500-item ring buffer of recent control-plane and container events backed by SQLite (7-day retention).</summary>
+public sealed class EventRingBuffer
+{
+    public const int Capacity = 500;
+    private readonly SqliteWalStore _store;
+    private readonly object _gate = new();
+    private readonly LinkedList<PersistedEvent> _ring = new();
+    private bool _seeded;
+
+    public EventRingBuffer(SqliteWalStore store)
+    {
+        _store = store;
+        _store.OnAuditAdded += Push;
+    }
+
+    public async Task EnsureSeededAsync(CancellationToken ct = default)
+    {
+        if (_seeded) return;
+        var persisted = await _store.GetPersistedEventsAsync(Capacity, ct).ConfigureAwait(false);
+        List<PersistedEvent> seed;
+        if (persisted.Count > 0)
+        {
+            seed = persisted.Select(p => ToEvent(p.Log, p.Level, p.Kind)).OrderBy(e => e.Id).ToList();
+        }
+        else
+        {
+            var recent = await _store.GetAuditLogsAsync(Capacity, ct).ConfigureAwait(false);
+            seed = recent.Select(a => ToEvent(a, DeriveLevel(a), DeriveKind(a))).OrderBy(e => e.Id).ToList();
+        }
+        lock (_gate)
+        {
+            if (_seeded) return;
+            foreach (var item in seed)
+                AppendLocked(item);
+            _seeded = true;
+        }
+    }
+
+    public void Push(AuditLog entry)
+    {
+        var level = DeriveLevel(entry);
+        var kind = DeriveKind(entry);
+        var evt = ToEvent(entry, level, kind);
+        lock (_gate)
+        {
+            AppendLocked(evt);
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _store.PersistEventAsync(entry, level, kind, CancellationToken.None).ConfigureAwait(false);
+                if (entry.Id % 50 == 0)
+                    await _store.PruneEventsOlderThanAsync(DateTimeOffset.UtcNow.AddDays(-7), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch { /* best effort persistence */ }
+        });
+    }
+
+    private static string DeriveLevel(AuditLog entry)
+    {
+        if (!entry.Success) return "error";
+        if (entry.Action.Contains("rollback", StringComparison.OrdinalIgnoreCase)
+            || entry.Action.Contains("cve", StringComparison.OrdinalIgnoreCase)
+            || entry.Action.Contains("delete", StringComparison.OrdinalIgnoreCase)
+            || entry.Action.Contains("remove", StringComparison.OrdinalIgnoreCase)
+            || entry.Action.Contains("prune", StringComparison.OrdinalIgnoreCase))
+            return "warn";
+        return "info";
+    }
+
+    private static string DeriveKind(AuditLog entry)
+    {
+        var dot = entry.Action.IndexOf('.');
+        return dot > 0 ? entry.Action[..dot].ToLowerInvariant() : entry.Actor.ToString().ToLowerInvariant();
+    }
+
+    private static PersistedEvent ToEvent(AuditLog entry, string level, string kind)
+        => new(entry.Id, level, kind, entry.Actor, entry.ActorDetail, entry.Action, entry.Target, entry.Detail, entry.Success, entry.Timestamp);
+
+    private void AppendLocked(PersistedEvent entry)
+    {
+        if (_ring.Last?.Value.Id == entry.Id && entry.Id > 0) return;
+        _ring.AddLast(entry);
+        while (_ring.Count > Capacity)
+            _ring.RemoveFirst();
+    }
+
+    public (IReadOnlyList<PersistedEvent> Events, long LatestId, bool Truncated) GetRecent(
+        long? sinceId = null, int limit = 100, string? kind = null, string? level = null)
+    {
+        var clamped = Math.Clamp(limit, 1, Capacity);
+        List<PersistedEvent> snapshot;
+        lock (_gate)
+        {
+            snapshot = _ring.ToList();
+        }
+
+        var latestId = snapshot.Count > 0 ? snapshot[^1].Id : 0;
+        IEnumerable<PersistedEvent> query = snapshot;
+
+        if (!string.IsNullOrWhiteSpace(kind))
+        {
+            var k = kind.Trim();
+            query = query.Where(e =>
+                e.Kind.Equals(k, StringComparison.OrdinalIgnoreCase)
+                || e.Action.Contains(k, StringComparison.OrdinalIgnoreCase)
+                || e.Actor.ToString().Equals(k, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.IsNullOrWhiteSpace(level))
+        {
+            var lv = level.Trim();
+            query = query.Where(e => e.Level.Equals(lv, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (sinceId.HasValue)
+        {
+            var matched = query.Where(e => e.Id > sinceId.Value).OrderBy(e => e.Id).ToList();
+            var truncated = matched.Count > clamped;
+            return (matched.Take(clamped).ToList(), latestId, truncated);
+        }
+        else
+        {
+            var matched = query.OrderByDescending(e => e.Id).ToList();
+            var truncated = matched.Count > clamped;
+            return (matched.Take(clamped).ToList(), latestId, truncated);
+        }
+    }
 }

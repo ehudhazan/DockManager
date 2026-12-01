@@ -2135,7 +2135,7 @@ function PortalCard({
           ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_18.5rem]'
           : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_5rem]'
       )}>
-        <div className="flex min-w-[10rem] flex-1 items-center gap-3 xl:min-w-0">
+        <div className="flex min-w-0 flex-1 basis-[10rem] items-center gap-3 xl:basis-auto">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
             {!iconFailed
               ? <img src={iconSrc} alt="" className="h-5 w-5 object-contain" onError={() => setIconFailed(true)} />
@@ -2149,11 +2149,11 @@ function PortalCard({
             className="min-w-0 flex-1 text-left"
           >
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</span>
               <Icon
                 name="chevronDown"
                 className={classNames('h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform', moreOpen && 'rotate-180')}
               />
+              <span className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</span>
             </div>
             <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
           </button>
@@ -3527,10 +3527,19 @@ function MonitorView({
   const unaccountedCpu = cpu ? Math.max(0, cpu.total - containerCpuSum) : null;
   const unaccountedMem = mem ? Math.max(0, mem.usedBytes - containerMemBytes) : null;
 
+  const timestamps = history.map((p) => p.timestampUtc);
   const cpuSeries = history.map((p) => p.cpuAvg ?? 0);
+  const cpuUserSeries = history.map((p) => p.cpuUserAvg ?? 0);
+  const cpuSysSeries = history.map((p) => p.cpuSystemAvg ?? 0);
   const memSeries = history.map((p) => p.memAvg ?? 0);
+  const swapSeries = history.map((p) => p.swapAvg ?? 0);
   const netRxSeries = history.map((p) => p.netRxBpsAvg ?? 0);
   const netTxSeries = history.map((p) => p.netTxBpsAvg ?? 0);
+  const diskReadSeries = history.map((p) => p.diskReadBpsAvg ?? 0);
+  const diskWriteSeries = history.map((p) => p.diskWriteBpsAvg ?? 0);
+  const tempPoints = history.filter((p) => p.maxTempAvg != null);
+  const tempSeries = tempPoints.map((p) => p.maxTempAvg ?? 0);
+  const tempTimestamps = tempPoints.map((p) => p.timestampUtc);
 
   const visibleTabs = [
     { key: 'cpu', label: 'CPU', icon: 'cpu' as IconName },
@@ -3553,9 +3562,9 @@ function MonitorView({
             : 'True host-level metrics per Docker host (7-day retention).'
         }
         actions={
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <select
-              className="input w-44 py-1 text-xs"
+              className="input w-full py-1 text-xs sm:w-44"
               value={activeHost ?? ''}
               onChange={(e) => setActiveHost(e.target.value ? Number(e.target.value) : undefined)}
               aria-label="Monitor host"
@@ -3596,7 +3605,7 @@ function MonitorView({
         </div>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-6">
         <StatTile
           label="Host CPU"
           value={cpu ? formatPercent(cpu.total) : '—'}
@@ -3646,12 +3655,29 @@ function MonitorView({
         <div className="space-y-4">
           <Section title={`CPU utilization (${range})`} info="Host-wide /proc/stat delta across user, system, iowait and steal.">
             {cpuSeries.length > 1 ? (
-              <Sparkline data={cpuSeries} stroke="stroke-accent" />
+              <div>
+                <InteractiveChart
+                  series={[
+                    { label: 'Total', data: cpuSeries, stroke: '#38bdf8', fill: 'rgba(56,189,248,0.14)', formatValue: (v) => formatPercent(v) },
+                    { label: 'User', data: cpuUserSeries, stroke: '#34d399', formatValue: (v) => formatPercent(v) },
+                    { label: 'System', data: cpuSysSeries, stroke: '#f59e0b', formatValue: (v) => formatPercent(v) }
+                  ]}
+                  height={120}
+                  timestamps={timestamps}
+                  strokeWidth={1.8}
+                />
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-400">
+                  <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-sky-400" /> Total</span>
+                  <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" /> User</span>
+                  <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-amber-400" /> System</span>
+                  <span className="ml-auto tabular-nums">peak {formatPercent(Math.max(...cpuSeries, 0))}</span>
+                </div>
+              </div>
             ) : (
-              <div className="py-4 text-xs text-slate-400">Collecting samples…</div>
+              <div className="flex h-[120px] items-center justify-center text-xs text-slate-400">Collecting samples…</div>
             )}
             {cpu && (
-              <div className="mt-3 grid gap-2 sm:grid-cols-4 text-xs">
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs">
                 <div>User: <strong>{cpu.user}%</strong></div>
                 <div>System: <strong>{cpu.system}%</strong></div>
                 <div>I/O wait: <strong>{cpu.iowait}%</strong></div>
@@ -3666,7 +3692,7 @@ function MonitorView({
           </Section>
           {cpu && cpu.perCore.length > 0 && (
             <Section title="Per-core utilization">
-              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                 {cpu.perCore.map((c) => (
                   <div key={c.core} className="rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-xs">
                     <div className="flex justify-between">
@@ -3686,9 +3712,32 @@ function MonitorView({
 
       {tab === 'memory' && (
         <Section title={`Memory & Swap (${range})`}>
-          {memSeries.length > 1 && <Sparkline data={memSeries} stroke="stroke-emerald-400" />}
+          {memSeries.length > 1 ? (
+            <div>
+              <InteractiveChart
+                series={[
+                  { label: 'Memory', data: memSeries, stroke: '#34d399', fill: 'rgba(52,211,153,0.14)', formatValue: (v) => formatPercent(v) },
+                  ...(mem?.swapTotalBytes || swapSeries.some((v) => v > 0)
+                    ? [{ label: 'Swap', data: swapSeries, stroke: '#fbbf24', fill: 'rgba(251,191,36,0.10)', formatValue: (v: number) => formatPercent(v) }]
+                    : [])
+                ]}
+                height={120}
+                timestamps={timestamps}
+                strokeWidth={1.8}
+              />
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-400">
+                <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" /> Memory %</span>
+                {(mem?.swapTotalBytes || swapSeries.some((v) => v > 0)) && (
+                  <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-amber-400" /> Swap %</span>
+                )}
+                <span className="ml-auto tabular-nums">peak {formatPercent(Math.max(...memSeries, 0))}</span>
+              </div>
+            </div>
+          ) : (
+            <div className="flex h-[120px] items-center justify-center text-xs text-slate-400">Collecting samples…</div>
+          )}
           {mem ? (
-            <div className="mt-3 grid gap-3 sm:grid-cols-3 text-xs">
+            <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 text-xs">
               <div>Used: <strong>{formatBytes(mem.usedBytes)}</strong> ({mem.usedPercent}%)</div>
               <div>Available: <strong>{formatBytes(mem.availableBytes)}</strong></div>
               <div>Cached / Buffers: <strong>{formatBytes(mem.cachedBytes)}</strong> / <strong>{formatBytes(mem.buffersBytes)}</strong></div>
@@ -3704,6 +3753,10 @@ function MonitorView({
 
       {tab === 'disk' && (
         <div className="space-y-4">
+          <Section title={`Disk I/O throughput (${range})`}>
+            <TrafficChart inData={diskReadSeries} outData={diskWriteSeries} inLabel="Read" outLabel="Write" timestamps={timestamps} />
+          </Section>
+
           <Section title="Block device I/O">
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
@@ -3766,25 +3819,25 @@ function MonitorView({
             <div className="text-xs text-slate-400">{caps?.network.reason ?? 'Unavailable'}</div>
           ) : (
             <>
-              {netRxSeries.length > 1 && <TrafficChart inData={netRxSeries} outData={netTxSeries} />}
+              <TrafficChart inData={netRxSeries} outData={netTxSeries} inLabel="Rx" outLabel="Tx" timestamps={timestamps} />
               <div className="mt-3 overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="text-left text-slate-400">
                     <tr className="border-b border-ink-800">
-                      <th className="py-1.5">Interface</th><th className="py-1.5">Rx / Tx</th>
-                      <th className="py-1.5">PPS</th><th className="py-1.5">Errors / Drops</th><th className="py-1.5">State / Speed</th>
+                      <th className="py-1.5 pr-3">Interface</th><th className="py-1.5 pr-3">Rx / Tx</th>
+                      <th className="py-1.5 pr-3">PPS</th><th className="py-1.5 pr-3">Errors / Drops</th><th className="py-1.5">State / Speed</th>
                     </tr>
                   </thead>
                   <tbody>
                     {netList.map((n) => (
                       <tr key={n.interface} className="border-b border-ink-900/70">
-                        <td className="py-1.5 font-mono text-slate-200">
+                        <td className="whitespace-nowrap py-1.5 pr-3 font-mono text-slate-200">
                           {n.interface} {n.isDefaultRoute && <span className="badge border-sky-800/60 bg-sky-950/60 text-[10px] text-sky-300">default</span>}
                         </td>
-                        <td className="py-1.5 tabular-nums">{formatRate(n.rxBps)} / {formatRate(n.txBps)}</td>
-                        <td className="py-1.5 tabular-nums">{n.rxPps} / {n.txPps}</td>
-                        <td className="py-1.5 tabular-nums text-slate-400">{n.rxErrors + n.txErrors} err · {n.rxDrops + n.txDrops} drop</td>
-                        <td className="py-1.5 text-slate-400">{n.operState}{n.speedMbps ? ` · ${n.speedMbps} Mbps` : ''}</td>
+                        <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{formatRate(n.rxBps)} / {formatRate(n.txBps)}</td>
+                        <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums">{n.rxPps} / {n.txPps}</td>
+                        <td className="whitespace-nowrap py-1.5 pr-3 tabular-nums text-slate-400">{n.rxErrors + n.txErrors} err · {n.rxDrops + n.txDrops} drop</td>
+                        <td className="whitespace-nowrap py-1.5 text-slate-400">{n.operState}{n.speedMbps ? ` · ${n.speedMbps} Mbps` : ''}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -3796,22 +3849,44 @@ function MonitorView({
       )}
 
       {tab === 'sensors' && (
-        <Section title="Thermal & hardware sensors">
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-            {sensors.map((s) => (
-              <div key={`${s.type}-${s.name}`} className="flex items-center justify-between rounded-lg border border-ink-800 bg-ink-900/50 p-2.5">
+        <div className="space-y-4">
+          {(sensors.length > 0 || tempSeries.length > 0) && (
+            <Section title={`Temperature history (${range})`}>
+              {tempSeries.length > 1 ? (
                 <div>
-                  <div className="font-mono text-slate-200">{s.name}</div>
-                  <div className="text-[11px] text-slate-400">{s.type}{s.highCelsius ? ` · high ${s.highCelsius}°C` : ''}{s.criticalCelsius ? ` · crit ${s.criticalCelsius}°C` : ''}</div>
+                  <InteractiveChart
+                    series={[{ label: 'Max temp', data: tempSeries, stroke: '#fb923c', fill: 'rgba(251,146,60,0.14)', formatValue: (v) => `${v.toFixed(1)} °C` }]}
+                    height={110}
+                    timestamps={tempTimestamps}
+                    strokeWidth={1.8}
+                  />
+                  <div className="mt-1.5 flex items-center gap-3 text-[10px] text-slate-400">
+                    <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-orange-400" /> Max temp</span>
+                    <span className="ml-auto tabular-nums">peak {Math.max(...tempSeries).toFixed(1)} °C</span>
+                  </div>
                 </div>
-                <span className={classNames('text-sm font-semibold tabular-nums', s.valueCelsius >= rules.tempWarnCelsius ? 'text-amber-300' : 'text-slate-100')}>
-                  {s.valueCelsius.toFixed(1)} °C
-                </span>
-              </div>
-            ))}
-            {sensors.length === 0 && <div className="text-slate-400">{caps?.sensors.reason ?? 'No thermal sensors detected.'}</div>}
-          </div>
-        </Section>
+              ) : (
+                <div className="flex h-[110px] items-center justify-center text-xs text-slate-400">Collecting samples…</div>
+              )}
+            </Section>
+          )}
+          <Section title="Thermal & hardware sensors">
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+              {sensors.map((s) => (
+                <div key={`${s.type}-${s.name}`} className="flex items-center justify-between gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2.5">
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-slate-200">{s.name}</div>
+                    <div className="truncate text-[11px] text-slate-400">{s.type}{s.highCelsius ? ` · high ${s.highCelsius}°C` : ''}{s.criticalCelsius ? ` · crit ${s.criticalCelsius}°C` : ''}</div>
+                  </div>
+                  <span className={classNames('shrink-0 text-sm font-semibold tabular-nums', s.valueCelsius >= rules.tempWarnCelsius ? 'text-amber-300' : 'text-slate-100')}>
+                    {s.valueCelsius.toFixed(1)} °C
+                  </span>
+                </div>
+              ))}
+              {sensors.length === 0 && <div className="text-slate-400">{caps?.sensors.reason ?? 'No thermal sensors detected.'}</div>}
+            </div>
+          </Section>
+        </div>
       )}
 
       {tab === 'processes' && caps?.processes.available && (

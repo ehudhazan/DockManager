@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T18:20:00Z }
+generated: { by: opencode/gemini-4-hydrogen, at: 2026-12-01T16:07:30Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -66,7 +66,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   app as its own full-width horizontal panel (not a multi-column card grid) inside collapsible category groups
   (persisted in `ehdm.portal.collapsedGroups` with an app-count badge) using fixed `xl` desktop grid tracks
   (`xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_18.5rem]` for admins, `5rem` action track for viewers)
-  so the icon/clickable app name (with a chevron arrow that expands/collapses the extra info panel; the separate **Info** button is removed), left-aligned status/access tags, centered inline live sparklines (CPU, RAM, and dual
+  so the icon/clickable app name (with a chevron arrow to the left of the name that expands/collapses the extra info panel; the separate **Info** button is removed), left-aligned status/access tags, centered inline live sparklines (CPU, RAM, and dual
   In/Out Network rate via `ContainerLiveMiniCharts`), and compact icon-only `xl:flex-nowrap` right-hand action buttons (including icon-only **Open** and `ConfirmButton` **Delete** with tooltips, with **Open** left-aligned in the action column so it aligns vertically across all panels on wide screens even when Delete or Terminal is omitted) stay aligned; on narrower viewports (`< xl`), `ContainerLiveMiniCharts`
   wraps cleanly to a full-width row on the card.
 * **Activity logs view.** An admin-only **Activity logs** view (`#audit`, under `Overview` in `NAV`) streams `/api/events/stream` and queries `GET /api/system/audit?limit=…` with clickable summary tiles (**All events**, **Users work**, **MCP work**, **Failed actions**), source/user/MCP-key/result filters, `/` search, `.log` export, and desktop table / mobile card layouts; `DashboardView` no longer renders the inline provenance event feed card.
@@ -88,10 +88,15 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   `…<strong>Signed-in users</strong>` on one line followed by `requires …` on the next renders as
   “Signed-in usersrequires …”. Any prose that wraps around an inline element must carry an explicit
   `{' '}` at the break. (This shipped once; the tooltip text is now spot-checked in a browser.)
-* **Dashboard density.** The Dashboard adds CPU, memory, disk, network-traffic and published-port
+* **Dashboard & Monitor density.** The Dashboard adds CPU, memory, disk, network-traffic and published-port
   tiles plus a sortable per-container table (CPU / memory / network / ports / size) and one panel
   per Docker host, all from a single `GET /api/system/dashboard` call; see
-  [Dashboard metrics & aggregation](/project/dashboard.md).
+  [Dashboard metrics & aggregation](/project/dashboard.md). `MonitorView` (`#monitor`) uses
+  `InteractiveChart` (with hex SVG `stroke` colors, never Tailwind `stroke-*` utility classes) and
+  `TrafficChart` across its tabs: **CPU** (Total/User/System), **Memory** (Memory/Swap %), **Disk**
+  (Read/Write throughput), **Network** (Rx/Tx throughput, always shown with a `collecting samples…`
+  fallback), and **Sensors** (Max temperature history), with responsive `grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`
+  KPI tiles and wrapping header controls for narrow mobile and wide PC screens.
 * **Portal visibility, order, delete & bulk add.** `PortalLandingView` collapses its action buttons,
   subtitle, search/toggles bar, and category filter chips by default behind a single compact **App
   Portal** title line so app panels sit higher on initial load; clicking the **App Portal** title

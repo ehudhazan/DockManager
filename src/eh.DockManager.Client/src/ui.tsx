@@ -329,7 +329,8 @@ export function StatTile({
   icon,
   tone = 'accent',
   info,
-  onClick
+  onClick,
+  compact = false
 }: {
   label: string;
   value: string;
@@ -338,6 +339,7 @@ export function StatTile({
   tone?: 'accent' | 'ok' | 'warn' | 'bad' | 'violet';
   info?: ReactNode;
   onClick?: () => void;
+  compact?: boolean;
 }) {
   const tones: Record<string, string> = {
     accent: 'text-accent',
@@ -347,7 +349,24 @@ export function StatTile({
     violet: 'text-violet-300'
   };
   const interactive = Boolean(onClick);
-  const body = (
+  const hintTitle = typeof hint === 'string' ? hint : undefined;
+  const body = compact ? (
+    <>
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={classNames('inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-ink-700 bg-ink-900/70', tones[tone])}>
+            <Icon name={icon} className="h-3.5 w-3.5" />
+          </span>
+          <span className="truncate text-xs font-medium text-slate-300" title={label}>{label}</span>
+        </div>
+        {interactive && (
+          <Icon name="chevronRight" className="h-3.5 w-3.5 shrink-0 text-slate-400 transition-colors group-hover:text-accent" />
+        )}
+      </div>
+      <div className="mt-2 truncate text-base font-semibold leading-tight tabular-nums sm:text-lg" title={value}>{value}</div>
+      {hint && <div className="mt-0.5 truncate text-[11px] text-slate-400" title={hintTitle}>{hint}</div>}
+    </>
+  ) : (
     <>
       <div className="flex items-start justify-between gap-2">
         <span className={classNames('inline-flex h-9 w-9 items-center justify-center rounded-lg border border-ink-700 bg-ink-900/70', tones[tone])}>
@@ -366,21 +385,25 @@ export function StatTile({
     </>
   );
 
+  const pad = compact ? 'p-3' : 'p-4';
   return (
-    <div className="relative">
+    <div className="relative h-full min-w-0">
       {interactive ? (
         <button
           type="button"
           onClick={onClick}
-          className="card group flex w-full flex-col p-4 text-left outline outline-1 outline-transparent transition-colors hover:bg-ink-850 hover:outline-accent-soft/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+          className={classNames(
+            'card group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-colors hover:bg-ink-850 hover:outline-accent-soft/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
+            pad
+          )}
         >
           {body}
         </button>
       ) : (
-        <div className="card flex w-full flex-col p-4">{body}</div>
+        <div className={classNames('card flex h-full w-full min-w-0 flex-col justify-between', pad)}>{body}</div>
       )}
       {info && (
-        <span className="absolute bottom-3 right-3 z-10">
+        <span className={classNames('absolute z-10', compact ? 'bottom-2 right-2' : 'bottom-3 right-3')}>
           <InfoTip label={label}>{info}</InfoTip>
         </span>
       )}

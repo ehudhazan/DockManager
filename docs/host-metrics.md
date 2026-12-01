@@ -41,6 +41,17 @@ The default [`docker-compose.yml`](../docker-compose.yml) mounts the host root r
 
 > **Note on `rslave`:** Do not add `rslave` unless your host's `/` mount is configured as `shared` or `slave`. On standard Linux hosts where `/` is a private mount, Docker rejects `rslave` with `path / is mounted on / but it is not a shared or slave mount`.
 
+## Snap-packaged Docker & submount visibility
+
+On hosts running **Snap-packaged Docker** (`snap install docker`), the container's read-only bind of `/` at `/host` does **not** expose host submounts such as `/boot` or `/boot/efi` (and may resolve them to the snap runtime's own mount namespace or a read-only squashfs).
+
+DockManager verifies every mount row's `st_dev` (`major:minor`) against `/host/proc/1/mountinfo` before calling `statvfs`:
+
+* It first probes `/host/proc/1/root/<mountpoint>` (host mount namespace), then falls back to `/host/<mountpoint>`.
+* If neither path's `st_dev` matches `mountinfo` (for example, when unprivileged uid `64198` cannot traverse `/host/proc/1/root` and the bind does not carry submounts), the row reports `usage: null` with a plain reason (`submount not visible through bind`) instead of fabricating numbers or firing false alerts.
+* Read-only filesystems and `squashfs` never trigger `Warn`/`Crit` alerts, and filesystems without inodes (such as `vfat` on `/boot/efi`) report `null` inodes rather than `0%`.
+* **Full-fidelity path:** For full submount visibility on Snap Docker hosts (or remote hosts), deploy DockManager's built-in host agent (`--agent`) directly on the host, or use standard `docker-ce` (`apt`) instead of Snap.
+
 ## `pid: host` is NOT required
 
 | Option | Required? | Recommendation |

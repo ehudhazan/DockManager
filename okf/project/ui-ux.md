@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-12-01T17:48:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-12-01T18:23:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -89,16 +89,18 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   “Signed-in usersrequires …”. Any prose that wraps around an inline element must carry an explicit
   `{' '}` at the break. (This shipped once; the tooltip text is now spot-checked in a browser.)
 * **Dashboard & Monitor density.** The Dashboard adds CPU, memory, disk, network-traffic and published-port
-  tiles plus a sortable per-container table (CPU / memory / network / ports / size) and one panel
-  per Docker host, all from a single `GET /api/system/dashboard` call; see
-  [Dashboard metrics & aggregation](/project/dashboard.md). `MonitorView` (`#monitor`) uses
-  `InteractiveChart` (with hex SVG `stroke` colors, never Tailwind `stroke-*` utility classes) and
-  `TrafficChart` across its tabs: **CPU** (Total/User/System), **Memory** (Memory/Swap %), **Disk**
+  tiles plus a sortable per-container table (CPU / memory / network / ports / size) and compact equal-height
+  (`h-full`) panels per Docker host, all from a single `GET /api/system/dashboard` call; see
+  [Dashboard metrics & aggregation](/project/dashboard.md). `HostsView` likewise renders Docker hosts in a
+  compact 2-column (`lg:grid-cols-2`) grid of equal-height cards instead of full-width sections. `MonitorView`
+  (`#monitor`) uses `InteractiveChart` (with hex SVG `stroke` colors, never Tailwind `stroke-*` utility classes) and
+  `TrafficChart` across its tabs with a persisted chart time-range selector (`1m`, `5m`, `15m`, `30m`, `1h`,
+  `12h`, `1d`, `7d`, `1M`, stored in `ehdm.monitor.range`, default `15m`, rendered as a 5-column mobile grid /
+  inline desktop pill strip; `formatAxisTimestamp` formats `> 7d` spans as `MMM d`): **CPU** (Total/User/System), **Memory** (Memory/Swap %), **Disk**
   (Read/Write throughput + Mounts table showing `usageReason` when `statvfs` is unavailable), **Network** (host NICs with `role` filter pills `all`/`physical`/`bridge`/`container`/`veth`/`loopback`, `mtu`/`address`, and `TrafficChart` when host-scoped `/proc/1/net/dev` is
   available, or container-aggregated `NetworkSummary` 1h/24h totals, `TrafficChart`, packets/errors/drops,
   and per-container Rx/Tx table plus live **Network I/O** KPI tile fallback when containerized without
-  `/host`), **Sensors** (Max temperature history), and **Processes** (sortable & filterable Host Processes grid — filter by name/user/PID/state, clickable column headers + dropdown + Asc/Desc toggle, **default sorted by `name` ascending**), with responsive `grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`
-  KPI tiles, `ContainerFallback` remediation banner linking to `docs/host-metrics.md`, capability `sourcePath` tooltips, and wrapping header controls for narrow mobile and wide PC screens.
+  `/host`), **Sensors** (Max temperature history), and **Processes** (sortable & filterable Host Processes grid — filter by name/user/PID/state, clickable column headers + dropdown + Asc/Desc toggle, **default sorted by `name` ascending**), with compact uniform-height `StatTile compact` KPI tiles (`grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`, single-line truncated values and hints; all `StatTile` instances enforce `h-full`), `ContainerFallback` remediation banner linking to `docs/host-metrics.md`, capability `sourcePath` tooltips, and wrapping header controls for narrow mobile and wide PC screens.
 * **Portal visibility, order, delete & bulk add.** `PortalLandingView` collapses its action buttons,
   subtitle, search/toggles bar, and category filter chips by default behind a single compact **App
   Portal** title line so app panels sit higher on initial load; clicking the **App Portal** title

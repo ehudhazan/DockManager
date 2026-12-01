@@ -221,6 +221,8 @@ public sealed class ComposeSchemaValidator
             if (key.Length == 0 || key.StartsWith("x-", StringComparison.Ordinal)) continue;
             if (!ServiceKeys.Contains(key))
                 Warn(issues, $"Unknown service key '{key}' in '{serviceName}'.", $"{path}.{key}");
+            else if (!ComposeParser.AppliedServiceKeys.Contains(key))
+                Warn(issues, $"Service key '{key}' in '{serviceName}' is not applied by DockManager's deploy engine and will be ignored.", $"{path}.{key}");
         }
 
         var hasImage = service.TryGetValue("image", out var image) && !string.IsNullOrWhiteSpace(image?.ToString());

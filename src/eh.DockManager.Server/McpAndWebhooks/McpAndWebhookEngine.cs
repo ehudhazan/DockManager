@@ -513,6 +513,25 @@ public sealed class McpServer
                 return TextResult(idNode, $"Stack '{name}' {actionName} completed.");
             }
 
+            case "set_stack_settings":
+            {
+                var name = Arg("name");
+                if (string.IsNullOrWhiteSpace(name)) return Error(idNode, -32602, "name is required.");
+                var settingsEl = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("settings", out var se) && se.ValueKind == JsonValueKind.Object
+                    ? se
+                    : args;
+                var delay = 0;
+                if (settingsEl.ValueKind == JsonValueKind.Object
+                    && settingsEl.TryGetProperty("startDelayAfterRebootSeconds", out var dEl)
+                    && dEl.ValueKind == JsonValueKind.Number)
+                    delay = Math.Clamp(dEl.GetInt32(), 0, 86400);
+                var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? new StackMeta { Name = name };
+                meta.StartDelayAfterRebootSeconds = delay;
+                await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
+                await Audit("stack.settings", name, $"startDelayAfterRebootSeconds={delay}");
+                return TextResult(idNode, JsonSerializer.Serialize(new { saved = true, name, startDelayAfterRebootSeconds = delay }));
+            }
+
             case "set_stack_autoupdate":
             {
                 var name = Arg("name");
@@ -937,6 +956,58 @@ public sealed class McpServer
             }
 
             // ── Users (all non-admin users managed; Admin accounts are protected) ──
+            case "list_pending_users":
+            {
+                var list = (await _store.GetUsersAsync(ct).ConfigureAwait(false))
+                    .Where(u => u.Role == UserRole.Pending || !u.Approved)
+                    .ToList();
+                var array = new JsonArray(list.Select(u => (JsonNode)new JsonObject
+                {
+                    ["id"] = u.Id,
+                    ["username"] = u.Username,
+                    ["email"] = u.Email,
+                    ["role"] = u.Role.ToString(),
+                    ["provider"] = u.Provider.ToString(),
+                    ["approved"] = u.Approved,
+                    ["createdAt"] = u.CreatedAt.ToString("o")
+                }).ToArray());
+                return TextResult(idNode, FilterTargets(scopes, "user", array, "username").ToJsonString());
+            }
+
+            case "approve_user":
+            {
+                var uid = ArgInt("id");
+                var username = Arg("username").Trim();
+                var user = uid > 0
+                    ? await _store.GetUserByIdAsync(uid, ct).ConfigureAwait(false)
+                    : !string.IsNullOrWhiteSpace(username)
+                        ? await _store.GetUserByUsernameAsync(username, ct).ConfigureAwait(false)
+                        : null;
+                if (user is null) return Error(idNode, -32602, "User not found.");
+                if (user.Role == UserRole.Admin)
+                    return Error(idNode, -32003, "MCP cannot modify Admin users.");
+                var roleArg = Arg("role");
+                var role = string.IsNullOrWhiteSpace(roleArg)
+                    ? UserRole.Viewer
+                    : Enum.TryParse<UserRole>(roleArg, true, out var parsed)
+                        ? parsed
+                        : throw new InvalidOperationException($"Invalid role '{roleArg}'.");
+                if (role == UserRole.Admin)
+                    return Error(idNode, -32003, "MCP cannot approve users as Admin. Only Viewer is permitted.");
+                user.Role = role;
+                user.Approved = true;
+                user.Disabled = false;
+                await _store.UpsertUserAsync(user, ct).ConfigureAwait(false);
+                await Audit("user.approve", user.Username, $"role={user.Role}");
+                return TextResult(idNode, new JsonObject
+                {
+                    ["approved"] = true,
+                    ["id"] = user.Id,
+                    ["username"] = user.Username,
+                    ["role"] = user.Role.ToString()
+                }.ToJsonString());
+            }
+
             case "list_users":
             {
                 var list = await _store.GetUsersAsync(ct).ConfigureAwait(false);
@@ -1047,6 +1118,8 @@ public sealed class McpServer
                 }
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("disabled", out _))
                     user.Disabled = ArgBool("disabled");
+                else if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("enabled", out _))
+                    user.Disabled = !ArgBool("enabled");
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("approved", out _))
                     user.Approved = ArgBool("approved");
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("email", out _))
@@ -1083,9 +1156,21 @@ public sealed class McpServer
                 if (user is null) return Error(idNode, -32602, "User not found.");
                 if (user.Role == UserRole.Admin)
                     return Error(idNode, -32003, "MCP cannot delete Admin users.");
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "delete_user",
+                        id = user.Id,
+                        username = user.Username,
+                        role = user.Role.ToString(),
+                        message = "Pass confirm: true to delete this user."
+                    }));
+                }
                 await _store.DeleteUserAsync(user.Id, ct).ConfigureAwait(false);
                 await Audit("user.delete", user.Username, null);
-                return TextResult(idNode, $"User '{user.Username}' deleted.");
+                return TextResult(idNode, JsonSerializer.Serialize(new { deleted = true, id = user.Id, username = user.Username }));
             }
 
             // ── Portal ───────────────────────────────────────────────────────
@@ -1812,7 +1897,8 @@ public sealed class McpServer
                     var health = "none";
                     DateTimeOffset? startedAt = null;
                     long restartCount = 0;
-                    double cpuPercent = 0, memoryMb = 0, memoryLimitMb = 0, memoryPeakMb = 0;
+                    double cpuPercent = 0, memoryMb = 0, memoryLimitMb = 0;
+                    double? memoryPeakMb = null;
                     long sizeRwBytes = 0;
                     long rx = 0, tx = 0, rxErr = 0, txErr = 0, rxDrop = 0, txDrop = 0, pids = 0;
                     int cores = 1;
@@ -1986,6 +2072,29 @@ public sealed class McpServer
                 var limit = ArgInt("limit");
                 limit = limit <= 0 ? 100 : Math.Clamp(limit, 1, 250);
                 return TextResult(idNode, JsonSerializer.Serialize(proxyLogs.GetLogs(subdomain, limit)));
+            }
+
+            case "clear_portal_app_logs":
+            {
+                var proxyLogs = OptionalService<Portal.PortalProxyLogService>();
+                if (proxyLogs is null) return Error(idNode, -32603, "PortalProxyLogService is unavailable.");
+                var subdomain = Arg("subdomain").Trim();
+                if (string.IsNullOrWhiteSpace(subdomain)) return Error(idNode, -32602, "subdomain is required.");
+                if (!ArgBool("confirm"))
+                {
+                    var existingCount = proxyLogs.GetLogs(subdomain, 250).Count;
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "clear_portal_app_logs",
+                        subdomain,
+                        existingEntries = existingCount,
+                        message = "Pass confirm: true to clear proxy logs for this portal app."
+                    }));
+                }
+                proxyLogs.Clear(subdomain);
+                await Audit("portal.logs.clear", subdomain, null);
+                return TextResult(idNode, JsonSerializer.Serialize(new { cleared = true, subdomain }));
             }
 
             case "get_portal_landing":
@@ -2873,9 +2982,36 @@ public sealed class McpServer
                     if (hostErr is not null) return Error(idNode, -32602, hostErr);
                 }
                 var sample = await collector.SampleOnceAsync(requestedHostId, ct).ConfigureAwait(false);
+                var includeAlerts = args.ValueKind != JsonValueKind.Object
+                    || !args.TryGetProperty("includeAlerts", out _)
+                    || ArgBool("includeAlerts");
+                IReadOnlyList<HostAlertItem>? alerts = null;
+                if (includeAlerts)
+                {
+                    var (_, rules) = await collector.GetAlertRulesAsync(sample.HostId, ct).ConfigureAwait(false);
+                    alerts = collector.EvaluateAlertItems(sample, rules);
+                }
                 var sections = ArgArray("sections");
                 if (sections.Length == 0)
-                    return TextResult(idNode, JsonSerializer.Serialize(sample));
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        sample.HostId,
+                        sample.TimestampUtc,
+                        sample.Capabilities,
+                        sample.Cpu,
+                        sample.Mem,
+                        sample.Pressure,
+                        sample.Load,
+                        sample.DiskIo,
+                        sample.Mounts,
+                        sample.Network,
+                        sample.Sensors,
+                        sample.Identity,
+                        sample.Processes,
+                        alerts
+                    }));
+                }
                 var set = new HashSet<string>(sections, StringComparer.OrdinalIgnoreCase);
                 return TextResult(idNode, JsonSerializer.Serialize(new
                 {
@@ -2891,7 +3027,30 @@ public sealed class McpServer
                     network = set.Contains("network") ? sample.Network : null,
                     sensors = set.Contains("sensors") ? sample.Sensors : null,
                     identity = set.Contains("identity") ? sample.Identity : null,
-                    processes = set.Contains("processes") ? sample.Processes : null
+                    processes = set.Contains("processes") ? sample.Processes : null,
+                    alerts = includeAlerts || set.Contains("alerts") ? alerts : null
+                }));
+            }
+
+            case "get_host_alerts":
+            {
+                var collector = OptionalService<HostMetricsCollector>();
+                if (collector is null) return Error(idNode, -32603, "HostMetricsCollector is unavailable.");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
+                var sample = await collector.SampleOnceAsync(requestedHostId, ct).ConfigureAwait(false);
+                var (resolvedId, rules) = await collector.GetAlertRulesAsync(sample.HostId, ct).ConfigureAwait(false);
+                var alerts = collector.EvaluateAlertItems(sample, rules);
+                return TextResult(idNode, JsonSerializer.Serialize(new
+                {
+                    hostId = resolvedId,
+                    timestampUtc = sample.TimestampUtc,
+                    rules,
+                    count = alerts.Count,
+                    alerts
                 }));
             }
 
@@ -2904,11 +3063,11 @@ public sealed class McpServer
                     var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
                     if (hostErr is not null) return Error(idNode, -32602, hostErr);
                 }
-                var range = string.IsNullOrWhiteSpace(Arg("range")) ? "10m" : Arg("range").Trim();
-                if (range is not ("10m" or "1h" or "24h" or "7d"))
-                    return Error(idNode, -32602, "range must be one of: 10m | 1h | 24h | 7d.");
-                var points = await collector.GetHistoryAsync(requestedHostId ?? 0, range, ct).ConfigureAwait(false);
-                return TextResult(idNode, JsonSerializer.Serialize(new { hostId = requestedHostId ?? 0, range, count = points.Count, points }));
+                var range = string.IsNullOrWhiteSpace(Arg("range")) ? "15m" : Arg("range").Trim();
+                if (!HostMetricsCollector.IsSupportedHistoryRange(range))
+                    return Error(idNode, -32602, "range must be one of: 1m | 5m | 10m | 15m | 30m | 1h | 12h | 1d | 24h | 7d | 1M.");
+                var (resolvedId, sinceUtc, points) = await collector.GetHistoryWithMetaAsync(requestedHostId, range, ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(new { hostId = resolvedId, range, sinceUtc, count = points.Count, points }));
             }
 
             case "list_host_processes":
@@ -3083,18 +3242,44 @@ public sealed class McpServer
 
             case "get_host_alert_rules":
             {
-                var targetId = requestedHostId ?? 0;
-                var rules = await _store.GetConfigObjectAsync($"host.alerts.{targetId}", new HostAlertRules(), ct).ConfigureAwait(false);
-                return TextResult(idNode, JsonSerializer.Serialize(new { hostId = targetId, rules }));
+                var collector = OptionalService<HostMetricsCollector>();
+                long resolvedId;
+                HostAlertRules rules;
+                if (collector is not null)
+                {
+                    (resolvedId, rules) = await collector.GetAlertRulesAsync(requestedHostId, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    var hosts = await _store.GetDockerHostsAsync(ct).ConfigureAwait(false);
+                    resolvedId = requestedHostId is > 0
+                        ? requestedHostId.Value
+                        : hosts.FirstOrDefault(h => h.Enabled && h.Kind == DockerHostKind.UnixSocket)?.Id ?? 0;
+                    rules = await _store.GetConfigObjectAsync($"host.alerts.{resolvedId}", new HostAlertRules(), ct).ConfigureAwait(false);
+                }
+                return TextResult(idNode, JsonSerializer.Serialize(new { hostId = resolvedId, rules }));
             }
 
             case "update_host_alert_rules":
             {
-                var targetId = requestedHostId ?? 0;
+                var collector = OptionalService<HostMetricsCollector>();
+                long resolvedId;
+                HostAlertRules existing;
+                if (collector is not null)
+                {
+                    (resolvedId, existing) = await collector.GetAlertRulesAsync(requestedHostId, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    var hosts = await _store.GetDockerHostsAsync(ct).ConfigureAwait(false);
+                    resolvedId = requestedHostId is > 0
+                        ? requestedHostId.Value
+                        : hosts.FirstOrDefault(h => h.Enabled && h.Kind == DockerHostKind.UnixSocket)?.Id ?? 0;
+                    existing = await _store.GetConfigObjectAsync($"host.alerts.{resolvedId}", new HostAlertRules(), ct).ConfigureAwait(false);
+                }
                 var rulesEl = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("rules", out var re) && re.ValueKind == JsonValueKind.Object
                     ? re
                     : args;
-                var existing = await _store.GetConfigObjectAsync($"host.alerts.{targetId}", new HostAlertRules(), ct).ConfigureAwait(false);
                 double ReadDbl(string prop, double fallback) => rulesEl.ValueKind == JsonValueKind.Object
                     && rulesEl.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number
                     ? v.GetDouble() : fallback;
@@ -3111,9 +3296,130 @@ public sealed class McpServer
                     TempWarnCelsius: Math.Clamp(ReadDbl("tempWarnCelsius", existing.TempWarnCelsius), 20, 130),
                     PressureSomeWarn: Math.Clamp(ReadDbl("pressureSomeWarn", existing.PressureSomeWarn), 1, 100),
                     ForwardToWebhooks: ReadBool("forwardToWebhooks", existing.ForwardToWebhooks));
-                await _store.SetConfigObjectAsync($"host.alerts.{targetId}", updated, ct).ConfigureAwait(false);
-                await Audit("host.alert_rules.update", $"host#{targetId}", null);
-                return TextResult(idNode, JsonSerializer.Serialize(new { saved = true, hostId = targetId, rules = updated }));
+                if (collector is not null)
+                    resolvedId = await collector.SaveAlertRulesAsync(resolvedId, updated, ct).ConfigureAwait(false);
+                else
+                    await _store.SetConfigObjectAsync($"host.alerts.{resolvedId}", updated, ct).ConfigureAwait(false);
+                await Audit("host.alert_rules.update", $"host#{resolvedId}", null);
+                return TextResult(idNode, JsonSerializer.Serialize(new { saved = true, hostId = resolvedId, rules = updated }));
+            }
+
+            // ── MCP API keys (P8.1–P8.5) ────────────────────────────────────
+            case "list_mcp_keys":
+            {
+                var keys = await _store.GetMcpApiKeysAsync(ct).ConfigureAwait(false);
+                var payload = keys.Select(k => new
+                {
+                    k.Id,
+                    k.Name,
+                    k.Prefix,
+                    k.Scopes,
+                    k.Enabled,
+                    k.CreatedAt,
+                    k.LastUsedAt
+                });
+                return TextResult(idNode, JsonSerializer.Serialize(payload));
+            }
+
+            case "create_mcp_key":
+            {
+                var name = Arg("name").Trim();
+                if (string.IsNullOrWhiteSpace(name)) return Error(idNode, -32602, "name is required.");
+                var scopesStr = Arg("scopes").Trim();
+                if (string.IsNullOrEmpty(scopesStr))
+                {
+                    var scopesArr = ArgArray("scopes");
+                    if (scopesArr.Length > 0) scopesStr = string.Join("; ", scopesArr);
+                }
+                if (string.IsNullOrWhiteSpace(scopesStr)) scopesStr = "read";
+                var keySvc = OptionalService<McpApiKeyService>() ?? new McpApiKeyService(_store);
+                var (created, plaintext) = await keySvc.CreateAsync(name, scopesStr, ct).ConfigureAwait(false);
+                await Audit("mcp.key.create", created.Name, $"scopes={created.Scopes}");
+                return TextResult(idNode, JsonSerializer.Serialize(new
+                {
+                    created.Id,
+                    created.Name,
+                    created.Prefix,
+                    created.Scopes,
+                    created.Enabled,
+                    created.CreatedAt,
+                    token = plaintext
+                }));
+            }
+
+            case "update_mcp_key":
+            {
+                var kid = ArgInt("id");
+                if (kid <= 0) return Error(idNode, -32602, "id is required.");
+                var existingKey = await _store.GetMcpApiKeyByIdAsync(kid, ct).ConfigureAwait(false);
+                if (existingKey is null) return Error(idNode, -32602, $"MCP key {kid} not found.");
+                var newName = Arg("name").Trim();
+                if (!string.IsNullOrWhiteSpace(newName)) existingKey.Name = newName;
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("scopes", out var scEl))
+                {
+                    var scStr = scEl.ValueKind == JsonValueKind.Array
+                        ? string.Join("; ", scEl.EnumerateArray().Select(e => e.GetString()).Where(s => !string.IsNullOrWhiteSpace(s)))
+                        : scEl.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(scStr)) existingKey.Scopes = scStr;
+                }
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("enabled", out _))
+                    existingKey.Enabled = ArgBool("enabled");
+                await _store.UpsertMcpApiKeyAsync(existingKey, ct).ConfigureAwait(false);
+                await Audit("mcp.key.update", existingKey.Name, $"enabled={existingKey.Enabled}; scopes={existingKey.Scopes}");
+                return TextResult(idNode, JsonSerializer.Serialize(new
+                {
+                    existingKey.Id,
+                    existingKey.Name,
+                    existingKey.Prefix,
+                    existingKey.Scopes,
+                    existingKey.Enabled,
+                    existingKey.CreatedAt,
+                    existingKey.LastUsedAt
+                }));
+            }
+
+            case "rotate_mcp_key":
+            {
+                var kid = ArgInt("id");
+                if (kid <= 0) return Error(idNode, -32602, "id is required.");
+                var keySvc = OptionalService<McpApiKeyService>() ?? new McpApiKeyService(_store);
+                var rotated = await keySvc.RotateAsync(kid, ct).ConfigureAwait(false);
+                if (rotated is null) return Error(idNode, -32602, $"MCP key {kid} not found.");
+                await Audit("mcp.key.rotate", rotated.Value.Key.Name, $"prefix={rotated.Value.Key.Prefix}");
+                return TextResult(idNode, JsonSerializer.Serialize(new
+                {
+                    rotated.Value.Key.Id,
+                    rotated.Value.Key.Name,
+                    rotated.Value.Key.Prefix,
+                    rotated.Value.Key.Scopes,
+                    rotated.Value.Key.Enabled,
+                    token = rotated.Value.Plaintext
+                }));
+            }
+
+            case "delete_mcp_key":
+            {
+                var kid = ArgInt("id");
+                if (kid <= 0) return Error(idNode, -32602, "id is required.");
+                if (kid == key.Id)
+                    return Error(idNode, -32003, "Cannot delete the MCP API key that is making this request.");
+                var targetKey = await _store.GetMcpApiKeyByIdAsync(kid, ct).ConfigureAwait(false);
+                if (targetKey is null) return Error(idNode, -32602, $"MCP key {kid} not found.");
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "delete_mcp_key",
+                        id = targetKey.Id,
+                        name = targetKey.Name,
+                        prefix = targetKey.Prefix,
+                        message = "Pass confirm: true to revoke this MCP API key."
+                    }));
+                }
+                await _store.DeleteMcpApiKeyAsync(kid, ct).ConfigureAwait(false);
+                await Audit("mcp.key.revoke", targetKey.Name, $"id={kid}");
+                return TextResult(idNode, JsonSerializer.Serialize(new { deleted = true, id = kid, name = targetKey.Name }));
             }
 
             // ── Kubernetes (cluster CRUD, HTTPRoutes, pod logs) ─────────────
@@ -3521,7 +3827,17 @@ public sealed class McpServer
         ["delete_cluster"] = new("cluster", "delete", "id"),
         ["list_k8s_httproutes"] = new("cluster", "read", "cluster"),
         ["get_k8s_pod_logs"] = new("cluster", "read", "cluster"),
-        ["save_stack_secret"] = new("stack", "write", "name")
+        ["save_stack_secret"] = new("stack", "write", "name"),
+        ["get_host_alerts"] = new("host", "read", null),
+        ["list_mcp_keys"] = new("system", "read", null),
+        ["create_mcp_key"] = new("system", "write", null),
+        ["update_mcp_key"] = new("system", "write", null),
+        ["rotate_mcp_key"] = new("system", "write", null),
+        ["delete_mcp_key"] = new("system", "delete", null),
+        ["list_pending_users"] = new("user", "list", null),
+        ["approve_user"] = new("user", "write", "username"),
+        ["set_stack_settings"] = new("stack", "write", "name"),
+        ["clear_portal_app_logs"] = new("portal", "delete", "subdomain")
     };
 
     private static JsonArray ToolDefinitions(McpScopes scopes)
@@ -3585,10 +3901,12 @@ public sealed class McpServer
             ("delete_webhook", Tool("delete_webhook", "Delete a webhook.", new JsonObject { ["id"] = Num("Webhook id") }, Req("id"))),
             ("test_webhook", Tool("test_webhook", "Send a test notification through a webhook.", new JsonObject { ["id"] = Num("Webhook id") }, Req("id"))),
             ("list_users", Tool("list_users", "List user accounts (Admin accounts are marked protected and cannot be modified via MCP).", new JsonObject(), Req())),
+            ("list_pending_users", Tool("list_pending_users", "List pending/unapproved user accounts awaiting admin approval (never returns password hashes).", new JsonObject(), Req())),
+            ("approve_user", Tool("approve_user", "Approve a pending user account with a non-admin role (Viewer; promoting to Admin via MCP is refused).", new JsonObject { ["id"] = Num("Target user id (optional if username is provided)"), ["username"] = Str("Target username (optional if id is provided)"), ["role"] = Str("Assigned role (Viewer; Admin is refused)") }, Req())),
             ("get_user", Tool("get_user", "Inspect a non-admin user account by username or id.", new JsonObject { ["username"] = Str("Username"), ["id"] = Num("User id (optional)") }, Req())),
             ("create_user", Tool("create_user", "Create a non-admin user account (Viewer or Pending only; Admin is forbidden).", new JsonObject { ["username"] = Str("Username"), ["password"] = Str("Password (>= 8 chars)"), ["email"] = Str("Email (optional)"), ["role"] = Str("Viewer | Pending") }, Req("username", "password"))),
-            ("update_user", Tool("update_user", "Update or approve a non-admin user (Admin accounts and promotion to Admin are forbidden).", new JsonObject { ["username"] = Str("Target username"), ["id"] = Num("Target user id (alternative)"), ["role"] = Str("Viewer | Pending"), ["disabled"] = Bool("Disable account"), ["approved"] = Bool("Approve account"), ["email"] = Str("Email"), ["password"] = Str("New password (>= 8 chars)") }, Req())),
-            ("delete_user", Tool("delete_user", "Delete a non-admin user account (Admin accounts cannot be deleted).", new JsonObject { ["username"] = Str("Target username"), ["id"] = Num("Target user id (alternative)") }, Req())),
+            ("update_user", Tool("update_user", "Update or approve a non-admin user (Admin accounts and promotion to Admin are forbidden).", new JsonObject { ["username"] = Str("Target username"), ["id"] = Num("Target user id (alternative)"), ["role"] = Str("Viewer | Pending"), ["disabled"] = Bool("Disable account"), ["enabled"] = Bool("Enable account (inverse of disabled)"), ["approved"] = Bool("Approve account"), ["email"] = Str("Email"), ["password"] = Str("New password (>= 8 chars)") }, Req())),
+            ("delete_user", Tool("delete_user", "Delete a non-admin user account (Admin accounts cannot be deleted; returns dry-run unless confirm is true).", new JsonObject { ["username"] = Str("Target username"), ["id"] = Num("Target user id (alternative)"), ["confirm"] = Bool("Set true to execute deletion") }, Req())),
             ("list_portal_apps", Tool("list_portal_apps", "List portal applications (capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["filter"] = Str("Subdomain/name/category substring filter (optional)"), ["status"] = Str("Auth mode filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
             ("save_portal_app", Tool("save_portal_app", "Create or update a portal app.", new JsonObject { ["subdomain"] = Str("Subdomain"), ["name"] = Str("Display name"), ["category"] = Str("Category"), ["icon"] = Str("Icon URL"), ["auth"] = Str("Public | Sso | Admin"), ["autoscale"] = Str("None | Idle15m | Idle1h"), ["targetPort"] = Num("Container port"), ["targetScheme"] = Str("http | https"), ["ignoreSslErrors"] = Bool("Ignore upstream SSL certificate errors"), ["expectedHost"] = Str("Optional Host header sent to upstream"), ["externalUrl"] = Str("External URL"), ["hidden"] = Bool("Hide from the portal"), ["disableOpen"] = Bool("Disable the Open button on the portal card") }, Req("subdomain"))),
             ("delete_portal_app", Tool("delete_portal_app", "Delete a portal app (DockManager's own entry is protected).", new JsonObject { ["subdomain"] = Str("Subdomain") }, Req("subdomain"))),
@@ -3671,8 +3989,9 @@ public sealed class McpServer
             ("delete_deployment", Tool("delete_deployment", "Delete a Kubernetes deployment (accepts cluster name or clusterId; returns dry-run unless confirm is true).", new JsonObject { ["cluster"] = Str("Cluster name or id (optional)"), ["clusterId"] = Num("Cluster id (optional alias for cluster)"), ["namespace"] = Str("Namespace (default 'default')"), ["name"] = Str("Deployment name"), ["confirm"] = Bool("Set true to execute deletion") }, Req("name"))),
             ("restart_statefulset", Tool("restart_statefulset", "Trigger a rolling restart of a Kubernetes StatefulSet.", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace (default 'default')"), ["name"] = Str("StatefulSet name") }, Req("name"))),
             ("set_deployment_image", Tool("set_deployment_image", "Update the container image of a Kubernetes Deployment.", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace (default 'default')"), ["name"] = Str("Deployment name"), ["image"] = Str("New container image"), ["container"] = Str("Container name (defaults to first container)") }, Req("name", "image"))),
-            ("get_host_metrics", Tool("get_host_metrics", "Read live host CPU, memory, pressure, load, disk, mount, network, sensor, identity and process metrics. Optional hostId targets a remote host; unsupported fields return null with capability reasons.", new JsonObject { ["hostId"] = Num("Docker host id (optional; defaults to local host)"), ["sections"] = Arr("Optional section filter: cpu, mem, pressure, load, disk, mounts, network, sensors, identity, processes") }, Req())),
-            ("get_host_history", Tool("get_host_history", "Read downsampled host metrics history (<= 360 points) for 10m, 1h, 24h, or 7d. Optional hostId targets a remote host.", new JsonObject { ["hostId"] = Num("Docker host id (optional)"), ["range"] = Str("10m | 1h | 24h | 7d (default 10m)"), ["series"] = Arr("Optional series names") }, Req())),
+            ("get_host_metrics", Tool("get_host_metrics", "Read live host CPU, memory, pressure, load, disk, mount, network, sensor, identity, process metrics, and computed alerts. Optional hostId (0 or omitted resolves to local host); unsupported fields return null with capability reasons.", new JsonObject { ["hostId"] = Num("Docker host id (optional; 0 or omitted resolves to local host)"), ["sections"] = Arr("Optional section filter: cpu, mem, pressure, load, disk, mounts, network, sensors, identity, processes, alerts"), ["includeAlerts"] = Bool("Include server-computed alerts array (default true)") }, Req())),
+            ("get_host_alerts", Tool("get_host_alerts", "Read server-computed active host alerts (ruleId, severity, observed, threshold, target, message) evaluated against the host's configured alert rules. Optional hostId (0 or omitted resolves to local host).", new JsonObject { ["hostId"] = Num("Docker host id (optional; 0 or omitted resolves to local host)") }, Req())),
+            ("get_host_history", Tool("get_host_history", "Read downsampled host metrics history (<= 360 points, SQLite-backed across restarts) for 1m, 5m, 15m, 30m, 1h, 12h, 1d, 7d, or 1M (legacy 10m/24h aliases accepted). Optional hostId (0 or omitted resolves to local host).", new JsonObject { ["hostId"] = Num("Docker host id (optional; 0 or omitted resolves to local host)"), ["range"] = Str("1m | 5m | 15m | 30m | 1h | 12h | 1d | 7d | 1M (default 15m)"), ["series"] = Arr("Optional series names") }, Req())),
             ("list_host_processes", Tool("list_host_processes", "List top host processes (sorted by cpu, mem, or threads; max 50). Returns available:false with reason when host PID namespace is unavailable.", new JsonObject { ["hostId"] = Num("Docker host id (optional)"), ["sort"] = Str("cpu | mem | threads (default cpu)"), ["limit"] = Num("Max processes (1-50, default 10)") }, Req())),
             ("list_host_sensors", Tool("list_host_sensors", "List host thermal zones and hwmon temperature sensors. Optional hostId targets a remote host.", new JsonObject { ["hostId"] = Num("Docker host id (optional)") }, Req())),
             ("get_host_disks", Tool("get_host_disks", "Read host block-device I/O rates and filesystem mount usage. Optional hostId targets a remote host.", new JsonObject { ["hostId"] = Num("Docker host id (optional)") }, Req())),
@@ -3688,7 +4007,14 @@ public sealed class McpServer
             ("delete_cluster", Tool("delete_cluster", "Delete a Kubernetes cluster (returns dry-run unless confirm is true).", new JsonObject { ["id"] = Num("Cluster id"), ["confirm"] = Bool("Set true to execute deletion") }, Req("id"))),
             ("list_k8s_httproutes", Tool("list_k8s_httproutes", "List Gateway API HTTPRoutes in a namespace (capped at 500; supports filter, limit, cursor).", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace"), ["filter"] = Str("Name/namespace substring filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
             ("get_k8s_pod_logs", Tool("get_k8s_pod_logs", "Fetch recent logs from a pod.", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace"), ["pod"] = Str("Pod name"), ["container"] = Str("Container (optional)"), ["tail"] = Num("Lines") }, Req("pod"))),
-            ("save_stack_secret", Tool("save_stack_secret", "Store an encrypted secret for stacks.", new JsonObject { ["name"] = Str("Stack name"), ["secretName"] = Str("Secret name"), ["value"] = Str("Secret value") }, Req("name", "secretName", "value")))
+            ("save_stack_secret", Tool("save_stack_secret", "Store an encrypted secret for stacks.", new JsonObject { ["name"] = Str("Stack name"), ["secretName"] = Str("Secret name"), ["value"] = Str("Secret value") }, Req("name", "secretName", "value"))),
+            ("set_stack_settings", Tool("set_stack_settings", "Update per-stack settings such as startDelayAfterRebootSeconds (0-86400s). Accepts either top-level fields or a nested settings object.", new JsonObject { ["name"] = Str("Stack name"), ["startDelayAfterRebootSeconds"] = Num("Delay in seconds after host reboot before starting the stack (0-86400)"), ["settings"] = new JsonObject { ["type"] = "object", ["description"] = "Optional nested settings object { startDelayAfterRebootSeconds? }" } }, Req("name"))),
+            ("clear_portal_app_logs", Tool("clear_portal_app_logs", "Clear the in-memory reverse-proxy request log ring for a portal app (returns dry-run unless confirm is true).", new JsonObject { ["subdomain"] = Str("Portal app subdomain"), ["confirm"] = Bool("Set true to clear proxy logs") }, Req("subdomain"))),
+            ("list_mcp_keys", Tool("list_mcp_keys", "List configured MCP API keys (id, name, prefix, scopes, enabled, createdAt, lastUsedAt; never returns secrets or hashes).", new JsonObject(), Req())),
+            ("create_mcp_key", Tool("create_mcp_key", "Create a new scoped MCP API key and return its plaintext bearer token once in this response only.", new JsonObject { ["name"] = Str("Key display name"), ["scopes"] = Str("Semicolon-separated scope string (e.g. '*:*' or 'stack:read; container:list') or array of scope strings") }, Req("name"))),
+            ("update_mcp_key", Tool("update_mcp_key", "Update an MCP API key's name, scopes, or enabled state without revealing or rotating its secret.", new JsonObject { ["id"] = Num("MCP key id"), ["name"] = Str("New display name (optional)"), ["scopes"] = Str("New scope string or array (optional)"), ["enabled"] = Bool("Enable or disable key (optional)") }, Req("id"))),
+            ("rotate_mcp_key", Tool("rotate_mcp_key", "Rotate an MCP API key secret, returning the new plaintext token once; the previous secret stops working immediately.", new JsonObject { ["id"] = Num("MCP key id") }, Req("id"))),
+            ("delete_mcp_key", Tool("delete_mcp_key", "Revoke and delete an MCP API key (refuses deleting the key making the request; returns dry-run unless confirm is true).", new JsonObject { ["id"] = Num("MCP key id"), ["confirm"] = Bool("Set true to revoke and delete the key") }, Req("id")))
         };
 
         var permitted = new JsonArray();

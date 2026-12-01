@@ -27,9 +27,13 @@ public sealed class ComposeService
     public string? User { get; set; }
     public string? WorkingDir { get; set; }
     public string? Entrypoint { get; set; }
+    public List<string>? EntrypointArgs { get; set; }
     public string? Command { get; set; }
+    public List<string>? CommandArgs { get; set; }
     public List<string> Ports { get; set; } = new();
     public List<string> Volumes { get; set; } = new();
+    public List<string> Devices { get; set; } = new();
+    public List<string> DeviceCgroupRules { get; set; } = new();
     public List<string> Networks { get; set; } = new();
     public List<string> DependsOn { get; set; } = new();
     public List<string> EnvFiles { get; set; } = new();
@@ -37,6 +41,7 @@ public sealed class ComposeService
     public Dictionary<string, string> Labels { get; set; } = new();
     public List<string> CapAdd { get; set; } = new();
     public List<string> CapDrop { get; set; } = new();
+    public List<string> UnsupportedKeys { get; set; } = new();
     public string? HealthcheckTest { get; set; }
     public int? HealthcheckIntervalSeconds { get; set; }
     public string? ImageId { get; set; }
@@ -62,9 +67,17 @@ public sealed class ComposeDocument
             canonical.Append(svc.Name).Append('|').Append(svc.Image).Append('|')
                 .Append(string.Join(',', svc.Ports.OrderBy(p => p, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(',', svc.Volumes.OrderBy(v => v, StringComparer.Ordinal))).Append('|')
+                .Append(string.Join(',', svc.Devices.OrderBy(d => d, StringComparer.Ordinal))).Append('|')
+                .Append(string.Join(',', svc.DeviceCgroupRules.OrderBy(r => r, StringComparer.Ordinal))).Append('|')
+                .Append(svc.Privileged == true ? "priv=1" : "priv=0").Append('|')
+                .Append(string.Join(',', svc.CapAdd.OrderBy(c => c, StringComparer.Ordinal))).Append('|')
+                .Append(string.Join(',', svc.CapDrop.OrderBy(c => c, StringComparer.Ordinal))).Append('|')
+                .Append(svc.Restart).Append('|').Append(svc.NetworkMode).Append('|')
+                .Append(svc.User).Append('|').Append(svc.WorkingDir).Append('|')
                 .Append(string.Join(',', svc.Environment.OrderBy(e => e.Key, StringComparer.Ordinal)
                     .Select(e => e.Key + "=" + e.Value))).Append('|')
-                .Append(svc.Command).Append('\n');
+                .Append(svc.EntrypointArgs is not null ? string.Join('\0', svc.EntrypointArgs) : svc.Entrypoint).Append('|')
+                .Append(svc.CommandArgs is not null ? string.Join('\0', svc.CommandArgs) : svc.Command).Append('\n');
         }
         return Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(canonical.ToString()))).ToLowerInvariant();
     }
@@ -152,6 +165,15 @@ public sealed class ComposeParser
         return result;
     }
 
+    /// <summary>Service keys actively applied by DockManager's compose deploy engine.</summary>
+    public static readonly HashSet<string> AppliedServiceKeys = new(StringComparer.Ordinal)
+    {
+        "image", "build", "container_name", "restart", "network_mode", "platform",
+        "user", "working_dir", "privileged", "entrypoint", "command",
+        "ports", "volumes", "devices", "device_cgroup_rules", "networks",
+        "depends_on", "env_file", "cap_add", "cap_drop", "environment", "labels", "healthcheck"
+    };
+
     private static ComposeService MapService(string name, Dictionary<object, object> map)
     {
         var svc = new ComposeService { Name = name };
@@ -172,11 +194,34 @@ public sealed class ComposeParser
         svc.Platform = Get("platform")?.ToString();
         svc.User = Get("user")?.ToString();
         svc.WorkingDir = Get("working_dir")?.ToString();
-        svc.Privileged = Get("privileged") is bool p ? p : null;
-        svc.Entrypoint = Stringify(Get("entrypoint"));
-        svc.Command = Stringify(Get("command"));
+        svc.Privileged = ParseBool(Get("privileged"));
+
+        var rawEntrypoint = Get("entrypoint");
+        if (rawEntrypoint is IEnumerable<object> epList && rawEntrypoint is not string)
+        {
+            svc.EntrypointArgs = epList.Select(x => x?.ToString() ?? string.Empty).ToList();
+            svc.Entrypoint = string.Join(" ", svc.EntrypointArgs);
+        }
+        else
+        {
+            svc.Entrypoint = Stringify(rawEntrypoint);
+        }
+
+        var rawCommand = Get("command");
+        if (rawCommand is IEnumerable<object> cmdList && rawCommand is not string)
+        {
+            svc.CommandArgs = cmdList.Select(x => x?.ToString() ?? string.Empty).ToList();
+            svc.Command = string.Join(" ", svc.CommandArgs);
+        }
+        else
+        {
+            svc.Command = Stringify(rawCommand);
+        }
+
         svc.Ports = StringList(Get("ports"));
         svc.Volumes = StringList(Get("volumes"));
+        svc.Devices = DeviceList(Get("devices"));
+        svc.DeviceCgroupRules = StringList(Get("device_cgroup_rules"));
         svc.Networks = NetworkList(Get("networks"));
         svc.DependsOn = StringList(Get("depends_on"));
         svc.EnvFiles = StringList(Get("env_file"));
@@ -185,6 +230,14 @@ public sealed class ComposeParser
         svc.Environment = KeyValues(Get("environment"));
         svc.Labels = KeyValues(Get("labels"));
 
+        foreach (var k in map.Keys)
+        {
+            var keyName = k?.ToString() ?? string.Empty;
+            if (keyName.Length == 0 || keyName.StartsWith("x-", StringComparison.Ordinal)) continue;
+            if (!AppliedServiceKeys.Contains(keyName))
+                svc.UnsupportedKeys.Add(keyName);
+        }
+
         if (Get("healthcheck") is IDictionary<object, object> hc)
         {
             svc.HealthcheckTest = Stringify(hc.TryGetValue("test", out var t) ? t : null);
@@ -192,6 +245,49 @@ public sealed class ComposeParser
                 svc.HealthcheckIntervalSeconds = ParseDuration(interval?.ToString());
         }
         return svc;
+    }
+
+    private static bool? ParseBool(object? value)
+    {
+        if (value is null) return null;
+        if (value is bool b) return b;
+        var s = value.ToString()?.Trim();
+        if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1" || string.Equals(s, "yes", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || s == "0" || string.Equals(s, "no", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return null;
+    }
+
+    private static List<string> DeviceList(object? value)
+    {
+        var result = new List<string>();
+        if (value is null) return result;
+        if (value is string s && !string.IsNullOrWhiteSpace(s))
+        {
+            result.Add(s.Trim());
+            return result;
+        }
+        if (value is IEnumerable<object> list)
+        {
+            foreach (var item in list)
+            {
+                if (item is IDictionary<object, object> m)
+                {
+                    var src = m.TryGetValue("source", out var sv) ? sv?.ToString()?.Trim() : null;
+                    var tgt = m.TryGetValue("target", out var tv) ? tv?.ToString()?.Trim() : src;
+                    var perms = m.TryGetValue("permissions", out var pv) ? pv?.ToString()?.Trim() : "rwm";
+                    if (!string.IsNullOrEmpty(src))
+                        result.Add($"{src}:{tgt ?? src}:{(string.IsNullOrEmpty(perms) ? "rwm" : perms)}");
+                }
+                else
+                {
+                    var str = item?.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(str)) result.Add(str);
+                }
+            }
+        }
+        return result;
     }
 
     private static List<string> StringList(object? value)
@@ -287,7 +383,7 @@ public sealed class ComposeParser
 
 /// <summary>Result of a compose deploy/recreate operation.</summary>
 public sealed record StackDeployResult(bool Success, string StackName, string? ConfigHash,
-    List<string> Recreated, List<string> Started, string? Error);
+    List<string> Recreated, List<string> Started, string? Error, List<string>? Warnings = null);
 
 /// <summary>
 /// Owns the on-disk compose stacks under <c>/data/stacks/{name}/compose.yaml</c> and orchestrates them
@@ -536,6 +632,16 @@ public sealed class ComposeStackService
         var configHash = doc.ComputeHash();
         var recreated = new List<string>();
         var started = new List<string>();
+        var warnings = new List<string>();
+        foreach (var svc in doc.Services.Values)
+        {
+            if (svc.UnsupportedKeys.Count > 0)
+            {
+                var msg = $"Service '{svc.Name}' ignores unsupported compose key(s): {string.Join(", ", svc.UnsupportedKeys)}";
+                warnings.Add(msg);
+                _log.LogWarning("Stack {Stack}: {Warning}", name, msg);
+            }
+        }
 
         try
         {
@@ -624,7 +730,7 @@ public sealed class ComposeStackService
                 Timestamp = DateTimeOffset.UtcNow
             }, ct).ConfigureAwait(false);
 
-            return new StackDeployResult(true, name, configHash, recreated, started, null);
+            return new StackDeployResult(true, name, configHash, recreated, started, null, warnings.Count > 0 ? warnings : null);
         }
         catch (Exception ex)
         {
@@ -632,7 +738,7 @@ public sealed class ComposeStackService
             meta.LastError = ex.Message;
             await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
             _log.LogError(ex, "Deploying stack {Stack} failed.", name);
-            return new StackDeployResult(false, name, configHash, recreated, started, ex.Message);
+            return new StackDeployResult(false, name, configHash, recreated, started, ex.Message, warnings.Count > 0 ? warnings : null);
         }
     }
 
@@ -665,7 +771,7 @@ public sealed class ComposeStackService
         }
     }
 
-    private static string BuildCreateConfig(string stackName, ComposeService service,
+    public static string BuildCreateConfig(string stackName, ComposeService service,
         Dictionary<string, string> environment, string configHash, ActorKind actor, string? actorDetail)
     {
         var labels = new Dictionary<string, string>(service.Labels)
@@ -708,6 +814,13 @@ public sealed class ComposeStackService
             else binds.Add(volume);
         }
 
+        var devices = new List<Dictionary<string, string>>();
+        foreach (var devSpec in service.Devices)
+        {
+            var parsed = ParseDeviceMapping(devSpec);
+            if (parsed is not null) devices.Add(parsed);
+        }
+
         var hostConfig = new Dictionary<string, object?>
         {
             ["PortBindings"] = portBindings,
@@ -722,6 +835,8 @@ public sealed class ComposeStackService
             ["CapAdd"] = service.CapAdd,
             ["CapDrop"] = service.CapDrop
         };
+        if (devices.Count > 0) hostConfig["Devices"] = devices;
+        if (service.DeviceCgroupRules.Count > 0) hostConfig["DeviceCgroupRules"] = service.DeviceCgroupRules;
 
         var config = new Dictionary<string, object?>
         {
@@ -732,8 +847,16 @@ public sealed class ComposeStackService
             ["Volumes"] = volumes,
             ["HostConfig"] = hostConfig
         };
-        if (!string.IsNullOrEmpty(service.Command)) config["Cmd"] = ShellSplit(service.Command).ToArray();
-        if (!string.IsNullOrEmpty(service.Entrypoint)) config["Entrypoint"] = ShellSplit(service.Entrypoint).ToArray();
+        if (service.CommandArgs is { Count: > 0 })
+            config["Cmd"] = service.CommandArgs.ToArray();
+        else if (!string.IsNullOrEmpty(service.Command))
+            config["Cmd"] = ShellSplit(service.Command).ToArray();
+
+        if (service.EntrypointArgs is { Count: > 0 })
+            config["Entrypoint"] = service.EntrypointArgs.ToArray();
+        else if (!string.IsNullOrEmpty(service.Entrypoint))
+            config["Entrypoint"] = ShellSplit(service.Entrypoint).ToArray();
+
         if (!string.IsNullOrEmpty(service.User)) config["User"] = service.User;
         if (!string.IsNullOrEmpty(service.WorkingDir)) config["WorkingDir"] = service.WorkingDir;
         if (!string.IsNullOrEmpty(service.ContainerName)) config["Hostname"] = service.ContainerName;
@@ -745,6 +868,22 @@ public sealed class ComposeStackService
             };
 
         return JsonSerializer.Serialize(config);
+    }
+
+    private static Dictionary<string, string>? ParseDeviceMapping(string spec)
+    {
+        if (string.IsNullOrWhiteSpace(spec)) return null;
+        var parts = spec.Trim().Split(':');
+        if (parts.Length == 0 || string.IsNullOrWhiteSpace(parts[0])) return null;
+        var hostPath = parts[0].Trim();
+        var containerPath = parts.Length >= 2 && !string.IsNullOrWhiteSpace(parts[1]) ? parts[1].Trim() : hostPath;
+        var perms = parts.Length >= 3 && !string.IsNullOrWhiteSpace(parts[2]) ? parts[2].Trim() : "rwm";
+        return new Dictionary<string, string>
+        {
+            ["PathOnHost"] = hostPath,
+            ["PathInContainer"] = containerPath,
+            ["CgroupPermissions"] = perms
+        };
     }
 
     private static (string HostIp, string HostPort, string ContainerPort, string Protocol) ParsePort(string port)

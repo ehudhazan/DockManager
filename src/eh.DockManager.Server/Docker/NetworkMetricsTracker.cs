@@ -27,7 +27,7 @@ public sealed record ExtendedContainerMetric(
     double CpuThrottledMs,
     double MemoryMb,
     double MemoryLimitMb,
-    double MemoryPeakMb,
+    double? MemoryPeakMb,
     long MemoryFailCount,
     long PidsCurrent,
     long PidsLimit,
@@ -557,7 +557,8 @@ public sealed class NetworkMetricsTracker : BackgroundService
                 }
             }
 
-            double memMb = 0, limitMb = 0, peakMb = 0;
+            double memMb = 0, limitMb = 0;
+            double? peakMb = null;
             long failCount = 0;
             if (root.TryGetProperty("memory_stats", out var mem) && mem.ValueKind == JsonValueKind.Object)
             {
@@ -576,7 +577,10 @@ public sealed class NetworkMetricsTracker : BackgroundService
                 if (mem.TryGetProperty("limit", out var limit) && limit.ValueKind == JsonValueKind.Number)
                     limitMb = limit.GetDouble() / 1048576.0;
                 if (mem.TryGetProperty("max_usage", out var maxU) && maxU.ValueKind == JsonValueKind.Number)
-                    peakMb = maxU.GetDouble() / 1048576.0;
+                {
+                    var rawPeak = maxU.GetDouble();
+                    if (rawPeak > 0) peakMb = Math.Round(rawPeak / 1048576.0, 1);
+                }
                 if (mem.TryGetProperty("failcnt", out var fc) && fc.ValueKind == JsonValueKind.Number)
                     failCount = fc.GetInt64();
             }
@@ -631,7 +635,7 @@ public sealed class NetworkMetricsTracker : BackgroundService
                 throttledMs,
                 Math.Round(memMb, 1),
                 Math.Round(limitMb, 1),
-                Math.Round(peakMb, 1),
+                peakMb,
                 failCount,
                 pidsCurrent,
                 pidsLimit,

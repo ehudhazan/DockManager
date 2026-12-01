@@ -1954,7 +1954,8 @@ stacks.MapGet("/{name}/stats", async (string name, HttpContext ctx, Cancellation
         var health = "none";
         var startedAt = (DateTimeOffset?)null;
         long restartCount = 0;
-        double cpuPercent = 0, memoryMb = 0, memoryLimitMb = 0, memoryPeakMb = 0;
+        double cpuPercent = 0, memoryMb = 0, memoryLimitMb = 0;
+        double? memoryPeakMb = null;
         long sizeRwBytes = 0;
         long rx = 0, tx = 0, rxErr = 0, txErr = 0, rxDrop = 0, txDrop = 0, pids = 0;
         int cores = 1;
@@ -2909,17 +2910,17 @@ hosts.MapGet("/{id:long}/capabilities", async (long id, HostMetricsCollector col
 hosts.MapGet("/{id:long}/metrics", async (long id, HostMetricsCollector collector, CancellationToken ct) =>
 {
     var sample = await collector.SampleOnceAsync(id == 0 ? null : id, ct);
-    var rules = await store.GetConfigObjectAsync($"host.alerts.{id}", new HostAlertRules(), ct);
-    var alerts = collector.EvaluateAlerts(sample, rules);
-    return Results.Json(new { sample, alerts });
+    var (_, rules) = await collector.GetAlertRulesAsync(sample.HostId, ct);
+    var alertItems = collector.EvaluateAlertItems(sample, rules);
+    var alerts = alertItems.Select(a => a.Message).ToList();
+    return Results.Json(new { sample, alerts, alertItems });
 });
 
 hosts.MapGet("/{id:long}/metrics/history", async (long id, HttpContext ctx, HostMetricsCollector collector, CancellationToken ct) =>
 {
-    var range = ctx.Request.Query["range"].FirstOrDefault() ?? "10m";
-    if (range is not ("10m" or "1h" or "24h" or "7d")) range = "10m";
-    var points = await collector.GetHistoryAsync(id, range, ct);
-    return Results.Json(new { hostId = id, range, points });
+    var range = HostMetricsCollector.NormalizeHistoryRange(ctx.Request.Query["range"].FirstOrDefault(), "15m");
+    var (resolvedHostId, sinceUtc, points) = await collector.GetHistoryWithMetaAsync(id == 0 ? null : id, range, ct);
+    return Results.Json(new { hostId = resolvedHostId, range, sinceUtc, points });
 });
 
 hosts.MapGet("/{id:long}/processes", async (long id, HttpContext ctx, HostMetricsCollector collector, CancellationToken ct) =>
@@ -2980,20 +2981,23 @@ hosts.MapGet("/{id:long}/network", async (long id, HostMetricsCollector collecto
     });
 });
 
-hosts.MapGet("/{id:long}/alert-rules", async (long id, CancellationToken ct) =>
-    Results.Json(await store.GetConfigObjectAsync($"host.alerts.{id}", new HostAlertRules(), ct)));
+hosts.MapGet("/{id:long}/alert-rules", async (long id, HostMetricsCollector collector, CancellationToken ct) =>
+{
+    var (_, rules) = await collector.GetAlertRulesAsync(id == 0 ? null : id, ct);
+    return Results.Json(rules);
+});
 
-hosts.MapPut("/{id:long}/alert-rules", async (long id, HttpContext ctx, CancellationToken ct) =>
+hosts.MapPut("/{id:long}/alert-rules", async (long id, HttpContext ctx, HostMetricsCollector collector, CancellationToken ct) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<HostAlertRules>(cancellationToken: ct);
     if (body is null) return Results.BadRequest();
-    await store.SetConfigObjectAsync($"host.alerts.{id}", body, ct);
+    var resolvedId = await collector.SaveAlertRulesAsync(id == 0 ? null : id, body, ct);
     await store.AddAuditAsync(new AuditLog
     {
         Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
-        Action = "host.alert_rules.save", Target = $"host:{id}", Timestamp = DateTimeOffset.UtcNow
+        Action = "host.alert_rules.save", Target = $"host:{resolvedId}", Timestamp = DateTimeOffset.UtcNow
     }, ct);
-    return Results.Ok(new { saved = true });
+    return Results.Ok(new { saved = true, hostId = resolvedId });
 });
 
 hosts.MapPost("/{id:long}/processes/{pid:int}/signal", async (long id, int pid, HttpContext ctx, HostMetricsCollector collector, CancellationToken ct) =>
@@ -3766,7 +3770,7 @@ internal readonly record struct ContainerMetric(string ContainerId, double CpuPe
 /// <summary>Per-container row returned by <c>GET /api/system/dashboard</c>.</summary>
 internal sealed record DashboardContainer(string Id, string Name, string Image, string State, string Status,
     double CpuPercent, int CpuCores, long CpuThrottledPeriods, double CpuThrottledMs,
-    double MemoryMb, double MemoryLimitMb, double MemoryPeakMb, long MemoryFailCount,
+    double MemoryMb, double MemoryLimitMb, double? MemoryPeakMb, long MemoryFailCount,
     long PidsCurrent, long PidsLimit,
     long BlockReadBytes, long BlockWriteBytes,
     long NetworkRxBytes, long NetworkTxBytes, long NetworkRxPackets, long NetworkTxPackets,

@@ -1187,7 +1187,9 @@ public sealed class SqliteWalStore
     public Task InsertHostSampleAsync(string table, long hostId, DateTimeOffset ts, Docker.HostMetricsSample sample, CancellationToken ct = default)
     {
         var safeTable = table == "host_samples_1m" ? "host_samples_1m" : "host_samples_10s";
-        var json = System.Text.Json.JsonSerializer.Serialize(sample);
+        // Strip high-cardinality process/mount/identity snapshots when persisting time-series history.
+        var compact = sample with { Processes = null, Mounts = null, Identity = null };
+        var json = System.Text.Json.JsonSerializer.Serialize(compact);
         return ExecAsync(
             $"INSERT OR REPLACE INTO {safeTable}(HostId, Timestamp, Payload) VALUES($h, $ts, $p)",
             ct, ("$h", hostId), ("$ts", Iso(ts)), ("$p", json));
@@ -1216,7 +1218,7 @@ public sealed class SqliteWalStore
     public async Task PruneHostSamplesAsync(CancellationToken ct = default)
     {
         await ExecAsync("DELETE FROM host_samples_10s WHERE Timestamp < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddHours(-24)))).ConfigureAwait(false);
-        await ExecAsync("DELETE FROM host_samples_1m WHERE Timestamp < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddDays(-7)))).ConfigureAwait(false);
+        await ExecAsync("DELETE FROM host_samples_1m WHERE Timestamp < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddDays(-31)))).ConfigureAwait(false);
     }
 }
 

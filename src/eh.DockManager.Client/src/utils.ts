@@ -206,6 +206,9 @@ export function formatAxisTimestamp(input: string | undefined, spanMs: number): 
   if (!input) return '';
   const date = new Date(input);
   if (Number.isNaN(date.getTime())) return '';
+  if (spanMs > 7 * 24 * 3600 * 1000) {
+    return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
   if (spanMs > 24 * 3600 * 1000) {
     const day = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
     const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });

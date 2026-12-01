@@ -17,6 +17,7 @@ import type {
   HostAlertRules,
   HostCapabilities,
   HostHistoryPoint,
+  HostHistoryRange,
   HostMetricsSample,
   HealthInfo,
   KubeClusterInfo,
@@ -559,8 +560,8 @@ export const api = {
   // ── Host Monitor (P5.5–P5.9) ────────────────────────────────────────────
   hostCapabilities: (id: number) => get<HostCapabilities>(`/api/hosts/${id}/capabilities`),
   hostMetrics: (id: number) => get<{ sample: HostMetricsSample; alerts: string[] }>(`/api/hosts/${id}/metrics`),
-  hostHistory: (id: number, range: '10m' | '1h' | '24h' | '7d') =>
-    get<{ hostId: number; range: string; points: HostHistoryPoint[] }>(`/api/hosts/${id}/metrics/history?range=${range}`),
+  hostHistory: (id: number, range: HostHistoryRange) =>
+    get<{ hostId: number; range: string; sinceUtc?: string | null; points: HostHistoryPoint[] }>(`/api/hosts/${id}/metrics/history?range=${encodeURIComponent(range)}`),
   hostAlertRules: (id: number) => get<HostAlertRules>(`/api/hosts/${id}/alert-rules`),
   saveHostAlertRules: (id: number, rules: HostAlertRules) =>
     put<{ saved: boolean }>(`/api/hosts/${id}/alert-rules`, rules),

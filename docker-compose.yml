@@ -48,6 +48,9 @@ services:
       # Read-only host root for the Monitor page (mounts, network, identity,
       # processes, sensors). Without it DockManager falls back to container-
       # relative values and marks those sections unavailable.
+      # Note: on Snap-packaged Docker, submounts like /boot or /boot/efi are
+      # not visible through a / bind and will show a reason instead of usage;
+      # run the host agent (--agent) for full-fidelity mount stats.
       # Security note: read-only access to `/` exposes host files readable by
       # uid 64198 (see docs/host-metrics.md). Remove this bind to opt out.
       - type: bind

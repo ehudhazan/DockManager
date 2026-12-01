@@ -64,6 +64,7 @@ import type {
   DockerVolumeInfo,
   HostAlertRules,
   HostHistoryPoint,
+  HostHistoryRange,
   HostMetricsSample,
   KubeClusterInfo,
   LandingResponse,
@@ -107,7 +108,7 @@ const NAV: NavItem[] = [
   { key: 'dashboard', label: 'Dashboard', icon: 'gauge', group: 'Overview', adminOnly: false,
     blurb: 'A live health and activity summary. Every tile links to the area it describes.' },
   { key: 'monitor', label: 'Monitor', icon: 'activity', group: 'Overview', adminOnly: true,
-    blurb: 'True host-level CPU, memory, disk, network, sensors, processes and 7-day history per Docker host.' },
+    blurb: 'True host-level CPU, memory, disk, network, sensors, processes and up to 1-month history per Docker host.' },
   { key: 'audit', label: 'Activity logs', icon: 'activity', group: 'Overview', adminOnly: true,
     blurb: 'Searchable live audit log of user work, MCP tool calls, auto-updater and CLI actions.' },
   { key: 'stacks', label: 'Stacks', icon: 'layers', group: 'Manage', adminOnly: true,
@@ -3174,7 +3175,7 @@ function DashboardView({
         description="Overall totals per Docker host. Click a panel to switch the active host."
         info="Each panel aggregates the host's own running containers, so you can compare machines at a glance. Offline hosts report their last error."
       >
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
           {(data?.hosts ?? []).map((host) => {
             const hostMemPct = host.memoryTotalMb > 0 ? (host.memoryUsedMb / host.memoryTotalMb) * 100 : 0;
             const active = (host.id ?? undefined) === activeHost;
@@ -3184,26 +3185,26 @@ function DashboardView({
                 type="button"
                 onClick={() => setActiveHost(host.id ?? undefined)}
                 className={classNames(
-                  'card flex flex-col gap-2 p-3 text-left outline outline-1 transition-colors',
+                  'card flex h-full min-w-0 flex-col justify-between gap-2 p-2.5 text-left outline outline-1 transition-colors',
                   active ? 'outline-accent-soft/60' : 'outline-transparent hover:outline-accent-soft/40'
                 )}
               >
-                <div className="flex items-center gap-2">
-                  <Icon name={host.kind === 'UnixSocket' ? 'plug' : 'server'} className="h-4 w-4 text-slate-400" />
-                  <span className="truncate text-sm font-medium">{host.name}</span>
-                  <span className="ml-auto"><StatusPill status={host.online ? 'online' : 'offline'} /></span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <Icon name={host.kind === 'UnixSocket' ? 'plug' : 'server'} className="h-4 w-4 shrink-0 text-slate-400" />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium" title={host.name}>{host.name}</span>
+                  <span className="shrink-0"><StatusPill status={host.online ? 'online' : 'offline'} /></span>
                 </div>
                 {host.error ? (
-                  <div className="text-[11px] text-red-300">{host.error}</div>
+                  <div className="line-clamp-2 text-[11px] text-red-300" title={host.error}>{host.error}</div>
                 ) : (
                   <>
-                    <div className="grid grid-cols-2 gap-1 text-[11px] text-slate-400">
-                      <span>CPU <span className="text-slate-200">{host.cpuPercent.toFixed(1)}%</span> <span className="text-slate-400">({host.cpuCores}c)</span></span>
-                      <span>Mem <span className="text-slate-200">{formatBytes(host.memoryUsedMb * 1024 * 1024)}</span></span>
-                      <span>Disk <span className="text-slate-200">{formatBytes(host.diskUsedBytes)}</span></span>
-                      <span>Containers <span className="text-slate-200">{host.containersRunning}/{host.containersTotal}</span></span>
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[11px] text-slate-400">
+                      <span className="truncate">CPU <span className="tabular-nums text-slate-200">{host.cpuPercent.toFixed(1)}%</span> <span className="text-slate-400">({host.cpuCores}c)</span></span>
+                      <span className="truncate">Mem <span className="tabular-nums text-slate-200">{formatBytes(host.memoryUsedMb * 1024 * 1024)}</span></span>
+                      <span className="truncate">Disk <span className="tabular-nums text-slate-200">{formatBytes(host.diskUsedBytes)}</span></span>
+                      <span className="truncate">Containers <span className="tabular-nums text-slate-200">{host.containersRunning}/{host.containersTotal}</span></span>
                     </div>
-                    <div className="text-[10px] text-slate-400">Memory {hostMemPct.toFixed(0)}% of {formatBytes(host.memoryTotalMb * 1024 * 1024)} · {host.images} images</div>
+                    <div className="truncate text-[10px] text-slate-400">Memory {hostMemPct.toFixed(0)}% of {formatBytes(host.memoryTotalMb * 1024 * 1024)} · {host.images} images</div>
                   </>
                 )}
               </button>
@@ -3432,6 +3433,13 @@ function ActorBadge({ actor }: { actor: string }) {
 // ────────────────────────────────────────────────────────────────────────────
 // View 3 — Stacks
 // ────────────────────────────────────────────────────────────────────────────
+const MONITOR_RANGES: readonly HostHistoryRange[] = ['1m', '5m', '15m', '30m', '1h', '12h', '1d', '7d', '1M'];
+
+function normalizeMonitorRange(raw: string): HostHistoryRange {
+  if (raw === '24h') return '1d';
+  return (MONITOR_RANGES as readonly string[]).includes(raw) ? (raw as HostHistoryRange) : '15m';
+}
+
 function MonitorView({
   hosts,
   activeHost,
@@ -3451,7 +3459,9 @@ function MonitorView({
   const [history, setHistory] = useState<HostHistoryPoint[]>([]);
   const [containers, setContainers] = useState<DashboardContainerInfo[]>([]);
   const [netSummary, setNetSummary] = useState<NetworkSummary | null>(null);
-  const [range, setRange] = useState<'10m' | '1h' | '24h' | '7d'>('10m');
+  const [storedRange, setStoredRange] = usePersistentState<string>('ehdm.monitor.range', '15m');
+  const range = normalizeMonitorRange(storedRange);
+  const setRange = (next: HostHistoryRange) => setStoredRange(next);
   const [tab, setTab] = useState<'cpu' | 'memory' | 'disk' | 'network' | 'sensors' | 'processes' | 'containers'>('cpu');
   const [paused, setPaused] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.monitor', 2);
@@ -3521,8 +3531,8 @@ function MonitorView({
   const mem = sample?.mem;
   const load = sample?.load;
   const mounts = sample?.mounts ?? [];
-  const mountsWithUsage = mounts.filter((m) => m.usage !== null && !m.usageReason && m.sizeBytes > 0);
-  const busiestMount = mountsWithUsage.length > 0 ? mountsWithUsage.reduce((a, b) => (b.usedPercent > a.usedPercent ? b : a), mountsWithUsage[0]) : null;
+  const mountsWithUsage = mounts.filter((m) => m.usage != null && !m.usageReason && (m.sizeBytes ?? 0) > 0);
+  const busiestMount = mountsWithUsage.length > 0 ? mountsWithUsage.reduce((a, b) => ((b.usedPercent ?? 0) > (a.usedPercent ?? 0) ? b : a), mountsWithUsage[0]) : null;
   const netList = sample?.network ?? [];
   const primaryNet = netList.filter((n) => n.role === 'physical');
   const rateNet = primaryNet.length > 0 ? primaryNet : netList.filter((n) => n.role !== 'loopback');
@@ -3574,7 +3584,7 @@ function MonitorView({
         subtitle={
           sample?.identity
             ? `${sample.identity.hostname ?? 'host'} · ${sample.identity.distro ?? 'Linux'} (${sample.identity.kernel ?? '—'}) · up ${formatDuration(sample.identity.uptimeSeconds)}${load ? ` · load ${load.load1.toFixed(2)} / ${load.load5.toFixed(2)} / ${load.load15.toFixed(2)}` : ''}`
-            : 'True host-level metrics per Docker host (7-day retention).'
+            : 'True host-level metrics per Docker host (up to 30-day retention).'
         }
         actions={
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
@@ -3587,12 +3597,20 @@ function MonitorView({
               <option value="">Local host</option>
               {hosts.map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}
             </select>
-            <div className="inline-flex rounded-lg border border-ink-800 bg-ink-900 p-0.5 text-xs">
-              {(['10m', '1h', '24h', '7d'] as const).map((r) => (
+            <div
+              role="group"
+              aria-label="Chart time range"
+              className="grid w-full grid-cols-5 gap-0.5 rounded-lg border border-ink-800 bg-ink-900 p-0.5 text-xs sm:inline-flex sm:w-auto sm:flex-wrap sm:gap-0"
+            >
+              {MONITOR_RANGES.map((r) => (
                 <button
                   key={r}
                   type="button"
-                  className={classNames('rounded-md px-2 py-1', range === r ? 'bg-accent text-ink-950 font-medium' : 'text-slate-400 hover:text-slate-200')}
+                  aria-pressed={range === r}
+                  className={classNames(
+                    'rounded-md px-2 py-1 text-center transition-colors',
+                    range === r ? 'bg-accent font-medium text-ink-950' : 'text-slate-400 hover:text-slate-200'
+                  )}
                   onClick={() => setRange(r)}
                 >{r}</button>
               ))}
@@ -3638,8 +3656,9 @@ function MonitorView({
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
         <StatTile
+          compact
           label="Host CPU"
           value={cpu ? formatPercent(cpu.total) : '—'}
           hint={cpu ? `${cpu.logicalCores} cores` : (caps?.cpu.reason ?? 'Unavailable')}
@@ -3647,20 +3666,23 @@ function MonitorView({
           tone={cpu && cpu.total >= rules.cpuWarnPercent ? 'warn' : 'accent'}
         />
         <StatTile
+          compact
           label="Memory"
-          value={mem ? `${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}` : '—'}
-          hint={mem ? `${formatPercent(mem.usedPercent)} used` : (caps?.memory.reason ?? 'Unavailable')}
+          value={mem ? formatPercent(mem.usedPercent) : '—'}
+          hint={mem ? `${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}` : (caps?.memory.reason ?? 'Unavailable')}
           icon="hardDrive"
           tone={mem && mem.usedPercent >= rules.memWarnPercent ? 'warn' : 'ok'}
         />
         <StatTile
+          compact
           label="Swap"
-          value={mem ? (mem.swapTotalBytes > 0 ? `${formatBytes(mem.swapUsedBytes)} / ${formatBytes(mem.swapTotalBytes)}` : '0 B') : '—'}
-          hint={mem ? `${formatPercent(mem.swapPercent)}` : (caps?.memory.reason ?? 'Unavailable')}
+          value={mem ? (mem.swapTotalBytes > 0 ? formatPercent(mem.swapPercent) : '0 B') : '—'}
+          hint={mem ? (mem.swapTotalBytes > 0 ? `${formatBytes(mem.swapUsedBytes)} / ${formatBytes(mem.swapTotalBytes)}` : 'No swap') : (caps?.memory.reason ?? 'Unavailable')}
           icon="layers"
           tone={mem && mem.swapTotalBytes > 0 && mem.swapPercent >= rules.swapWarnPercent ? 'warn' : undefined}
         />
         <StatTile
+          compact
           label="Busiest mount"
           value={busiestMount ? formatPercent(busiestMount.usedPercent) : '—'}
           hint={busiestMount ? busiestMount.path : (caps?.mounts.reason ?? 'Unavailable')}
@@ -3668,24 +3690,26 @@ function MonitorView({
           tone={busiestMount?.crit ? 'bad' : busiestMount?.warn ? 'warn' : undefined}
         />
         <StatTile
+          compact
           label="Network I/O"
           value={
             caps?.network.available
-              ? `${formatRate(totalRxBps)} / ${formatRate(totalTxBps)}`
+              ? formatRate(totalRxBps + totalTxBps)
               : netSummary
-                ? `${formatRate(netSummaryRxBps)} / ${formatRate(netSummaryTxBps)}`
+                ? formatRate(netSummaryRxBps + netSummaryTxBps)
                 : '—'
           }
           hint={
             caps?.network.available
-              ? `${netList.length} interface(s)`
+              ? `↓ ${formatRate(totalRxBps)} · ↑ ${formatRate(totalTxBps)}`
               : netSummary
-                ? `Container aggregate · 1h ${formatBytes(netSummary.rxLast1hBytes + netSummary.txLast1hBytes)}`
+                ? `↓ ${formatRate(netSummaryRxBps)} · ↑ ${formatRate(netSummaryTxBps)}`
                 : (caps?.network.reason ?? 'Unavailable')
           }
           icon="network"
         />
         <StatTile
+          compact
           label="Max temp"
           value={maxTemp !== null ? `${maxTemp.toFixed(1)} °C` : '—'}
           hint={sensors.length > 0 ? `${sensors.length} sensor(s)` : (caps?.sensors.reason ?? 'No sensors')}
@@ -3850,13 +3874,13 @@ function MonitorView({
                       <tr key={m.path} className="border-b border-ink-900/70" title={[m.majorMinor ? `dev ${m.majorMinor}` : null, m.options].filter(Boolean).join(' · ') || undefined}>
                         <td className="py-1.5 pr-3 font-mono text-slate-200">{m.path}</td>
                         <td className="py-1.5 pr-3 text-slate-400">{m.device} ({m.fsType})</td>
-                        {m.usageReason ? (
-                          <td colSpan={3} className="py-1.5 text-slate-400 italic">{m.usageReason}</td>
+                        {m.usage == null || m.usageReason ? (
+                          <td colSpan={3} className="py-1.5 text-slate-400 italic">{m.usageReason ?? 'Usage unavailable'}</td>
                         ) : (
                           <>
-                            <td className="py-1.5 pr-3 tabular-nums">{formatBytes(m.usedBytes)} / {formatBytes(m.sizeBytes)}</td>
-                            <td className={classNames('py-1.5 pr-3 tabular-nums font-medium', m.crit ? 'text-red-300' : m.warn ? 'text-amber-300' : 'text-slate-200')}>{m.usedPercent}%</td>
-                            <td className="py-1.5 tabular-nums text-slate-400">{m.inodePercent}%</td>
+                            <td className="py-1.5 pr-3 tabular-nums">{formatBytes(m.usedBytes ?? 0)} / {formatBytes(m.sizeBytes ?? 0)}</td>
+                            <td className={classNames('py-1.5 pr-3 tabular-nums font-medium', m.crit ? 'text-red-300' : m.warn ? 'text-amber-300' : 'text-slate-200')}>{m.usedPercent ?? 0}%</td>
+                            <td className="py-1.5 tabular-nums text-slate-400">{m.inodePercent != null ? `${m.inodePercent}%` : '—'}</td>
                           </>
                         )}
                       </tr>
@@ -4249,10 +4273,6 @@ function MonitorView({
           </div>
         </Section>
       )}
-
-      <div className="rounded-lg border border-ink-800/60 bg-ink-900/30 px-3 py-2 text-[11px] text-slate-500">
-        Glances features intentionally omitted in v1: wifi, ports, folders, amps, alerts-plugin, raid, SMART, irq.
-      </div>
 
       {rulesOpen && (
         <Modal title="Host alert threshold rules" onClose={() => setRulesOpen(false)}>
@@ -5478,7 +5498,7 @@ function StackStatsPanel({
               <div>
                 <MetricRow label="CPU" value={formatPercent(svc.cpuPercent)} hint={`of ${svc.cpuCores} cores`} />
                 <MetricRow label="Memory" value={formatBytes(svc.memoryMb * 1024 * 1024)} hint={svc.memoryLimitMb > 0 ? `of ${formatBytes(svc.memoryLimitMb * 1024 * 1024)}` : undefined} />
-                <MetricRow label="Memory peak" value={formatBytes(svc.memoryPeakMb * 1024 * 1024)} />
+                <MetricRow label="Memory peak" value={svc.memoryPeakMb != null ? formatBytes(svc.memoryPeakMb * 1024 * 1024) : '—'} />
                 <MetricRow label="Processes" value={formatNumber(svc.pidsCurrent)} />
                 <MetricRow label="Writable layer" value={formatBytes(svc.sizeRwBytes)} />
               </div>
@@ -6296,7 +6316,7 @@ function ContainerCounterCards({
         <MetricRow label="CPU usage" value={formatPercent(metric.cpuPercent)} hint={`of ${metric.cpuCores} cores`} />
         <MetricRow label="CPU throttled" value={`${formatNumber(metric.cpuThrottledPeriods)} periods · ${formatNumber(metric.cpuThrottledMs, 1)} ms`} />
         <MetricRow label="Memory limit" value={metric.memoryLimitMb > 0 ? formatBytes(metric.memoryLimitMb * 1024 * 1024) : 'unlimited'} />
-        <MetricRow label="Memory peak" value={formatBytes(metric.memoryPeakMb * 1024 * 1024)} />
+        <MetricRow label="Memory peak" value={metric.memoryPeakMb != null ? formatBytes(metric.memoryPeakMb * 1024 * 1024) : '—'} />
         <MetricRow label="Allocation failures" value={formatNumber(metric.memoryFailCount)} />
         <MetricRow label="Processes / threads" value={formatNumber(metric.pidsCurrent)} hint={metric.pidsLimit > 0 ? `limit ${formatNumber(metric.pidsLimit)}` : undefined} />
         <MetricRow label="Block read / written" value={`${formatBytes(metric.blockReadBytes)} / ${formatBytes(metric.blockWriteBytes)}`} />
@@ -6318,7 +6338,7 @@ function ContainerCounterCards({
         <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">Memory</div>
         <MetricRow label="Used" value={formatBytes(metric.memoryMb * 1024 * 1024)} />
         <MetricRow label="Limit" value={metric.memoryLimitMb > 0 ? formatBytes(metric.memoryLimitMb * 1024 * 1024) : 'unlimited'} />
-        <MetricRow label="Peak" value={formatBytes(metric.memoryPeakMb * 1024 * 1024)} />
+        <MetricRow label="Peak" value={metric.memoryPeakMb != null ? formatBytes(metric.memoryPeakMb * 1024 * 1024) : '—'} />
         <MetricRow label="Allocation failures" value={formatNumber(metric.memoryFailCount)} />
       </div>
       <div className="card p-3">
@@ -8888,61 +8908,69 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
               <li>Click <em>Test</em>, then pick the host in the top-bar host switcher to manage it from this single location.</li>
             </ol>
           </Section>
-          {hosts.map((host) => (
-            <Section
-              key={host.id}
-              title={
-                <span className="flex min-w-0 items-center gap-2">
-                  <Icon name={host.kind === 'UnixSocket' ? 'plug' : 'server'} className="h-4 w-4 shrink-0 text-slate-400" />
-                  <span className="truncate" title={host.name}>{host.name}</span>
-                  <span className="badge border border-transparent bg-ink-800 text-slate-300">{host.kind}</span>
-                </span>
-              }
-              description={
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <span className="break-all font-mono text-[11px]">{host.endpoint}</span>
-                  <button
-                    type="button"
-                    className="btn-ghost px-1 py-0.5 text-[10px]"
-                    onClick={() => { void navigator.clipboard?.writeText(host.endpoint); notify('Endpoint copied', 'success'); }}
-                    aria-label={`Copy endpoint for ${host.name}`}
-                    title="Copy endpoint"
-                  >
-                    <Icon name="copy" className="h-3 w-3" />
-                  </button>
-                </span>
-              }
-              info="Test checks the Docker API. Wake-on-LAN needs a MAC address. Edit to change the endpoint, credentials or Wake-on-LAN settings."
-              actions={
-                <>
-                  <Toggle checked={host.enabled} onChange={async (value) => { await api.saveHost({ id: host.id, name: host.name, endpoint: host.endpoint, kind: host.kind, enabled: value, wakeOnLanMac: host.wakeOnLanMac }); load(); refreshHosts(); }} label="Enabled" />
-                  <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const online = (await api.testHost(host.id)).online; notify(online ? `${host.name} is online` : `${host.name} is unreachable`, online ? 'success' : 'error'); }}><Icon name="activity" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Test</span></button>
-                  {host.wakeOnLanMac && <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => { const sent = (await api.wakeHost(host.id)).sent; notify(sent ? 'Magic packet sent' : 'Failed to send', sent ? 'success' : 'error'); }}><Icon name="wifi" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Wake</span></button>}
-                  <button className="btn-ghost px-2 py-1 text-xs" onClick={() => { setEditing(host); setPendingCerts(undefined); }}><Icon name="pencil" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Edit</span></button>
-                  {host.kind !== 'UnixSocket' ? (
-                    <button className="btn-danger px-2 py-1 text-xs" onClick={() => { setDeleteTarget(host); setDeleteConfirmText(''); }}>
-                      <Icon name="trash" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Remove</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn-ghost px-2 py-1 text-xs opacity-50"
-                      disabled
-                      title="The local Docker host that owns DockManager cannot be deleted."
-                    >
-                      <Icon name="lock" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Local</span>
-                    </button>
-                  )}
-                </>
-              }
-            >
-              <div className="flex flex-wrap gap-4 text-xs text-slate-400">
-                <span className="flex items-center gap-1"><Icon name="wifi" className="h-3.5 w-3.5" /> WoL MAC: {host.wakeOnLanMac || 'not set'}</span>
-                <span className="flex items-center gap-1"><Icon name="clock" className="h-3.5 w-3.5" /> Last seen: {host.lastSeenAt ? new Date(host.lastSeenAt).toLocaleString() : 'never'}</span>
-                {host.lastError && <span className="flex items-center gap-1 text-red-300"><Icon name="alertTriangle" className="h-3.5 w-3.5" /> {host.lastError}</span>}
-              </div>
-            </Section>
-          ))}
+          {hosts.length > 0 && (
+            <div className="grid gap-2.5 lg:grid-cols-2">
+              {hosts.map((host) => (
+                <div key={host.id} className="card flex h-full min-w-0 flex-col justify-between gap-2.5 p-3">
+                  <div className="space-y-1.5">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Icon name={host.kind === 'UnixSocket' ? 'plug' : 'server'} className="h-4 w-4 shrink-0 text-slate-400" />
+                        <span className="min-w-0 truncate text-sm font-semibold" title={host.name}>{host.name}</span>
+                        <span className="badge shrink-0 border border-transparent bg-ink-800 text-[10px] text-slate-300">{host.kind}</span>
+                      </div>
+                      <Toggle
+                        checked={host.enabled}
+                        onChange={async (value) => { await api.saveHost({ id: host.id, name: host.name, endpoint: host.endpoint, kind: host.kind, enabled: value, wakeOnLanMac: host.wakeOnLanMac }); load(); refreshHosts(); }}
+                        label="Enabled"
+                      />
+                    </div>
+                    <div className="flex min-w-0 items-center gap-1.5 text-slate-400">
+                      <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={host.endpoint}>{host.endpoint}</span>
+                      <button
+                        type="button"
+                        className="btn-ghost min-h-0 shrink-0 px-1.5 py-0.5 text-[10px]"
+                        onClick={() => { void navigator.clipboard?.writeText(host.endpoint); notify('Endpoint copied', 'success'); }}
+                        aria-label={`Copy endpoint for ${host.name}`}
+                        title="Copy endpoint"
+                      >
+                        <Icon name="copy" className="h-3 w-3" />
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                      <span className="flex items-center gap-1"><Icon name="wifi" className="h-3 w-3 shrink-0" /> WoL: {host.wakeOnLanMac || 'not set'}</span>
+                      <span className="flex items-center gap-1"><Icon name="clock" className="h-3 w-3 shrink-0" /> Seen: {host.lastSeenAt ? formatRelative(host.lastSeenAt) : 'never'}</span>
+                    </div>
+                    {host.lastError && (
+                      <div className="line-clamp-2 flex items-start gap-1 text-[11px] text-red-300" title={host.lastError}>
+                        <Icon name="alertTriangle" className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span className="min-w-0 break-words">{host.lastError}</span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-ink-800/70 pt-2">
+                    <button type="button" className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={async () => { const online = (await api.testHost(host.id)).online; notify(online ? `${host.name} is online` : `${host.name} is unreachable`, online ? 'success' : 'error'); }}><Icon name="activity" className="h-3.5 w-3.5" /> Test</button>
+                    {host.wakeOnLanMac && <button type="button" className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={async () => { const sent = (await api.wakeHost(host.id)).sent; notify(sent ? 'Magic packet sent' : 'Failed to send', sent ? 'success' : 'error'); }}><Icon name="wifi" className="h-3.5 w-3.5" /> Wake</button>}
+                    <button type="button" className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => { setEditing(host); setPendingCerts(undefined); }}><Icon name="pencil" className="h-3.5 w-3.5" /> Edit</button>
+                    {host.kind !== 'UnixSocket' ? (
+                      <button type="button" className="btn-danger ml-auto min-h-0 px-2 py-1 text-xs" onClick={() => { setDeleteTarget(host); setDeleteConfirmText(''); }}>
+                        <Icon name="trash" className="h-3.5 w-3.5" /> Remove
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-ghost ml-auto min-h-0 px-2 py-1 text-xs opacity-50"
+                        disabled
+                        title="The local Docker host that owns DockManager cannot be deleted."
+                      >
+                        <Icon name="lock" className="h-3.5 w-3.5" /> Local
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {hosts.length === 0 && <EmptyState icon="server" title="No Docker hosts yet" hint="Add the local socket or a remote host to start managing containers." action={<button className="btn-primary" onClick={() => { setEditing(emptyHost); setPendingCerts(undefined); }}><Icon name="plus" className="h-4 w-4" /> Add host</button>} />}
         </div>
       )}
@@ -9466,7 +9494,7 @@ const MCP_RESOURCES: { key: string; label: string; hint: string; actions: McpAct
   { key: 'webhook', label: 'Webhooks', hint: 'Notification targets.', actions: ['list', 'write', 'delete'] },
   { key: 'portal', label: 'Portal apps', hint: 'List, edit, hide, reorder, delete and rediscover published apps.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'user', label: 'Users', hint: 'Non-admin user management — Admin accounts are always protected.', actions: ['list', 'read', 'write', 'delete'] },
-  { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update and certificate regeneration.', actions: ['read', 'write'] },
+  { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update, MCP keys and certificate regeneration.', actions: ['read', 'write', 'delete'] },
   { key: 'audit', label: 'Audit & events', hint: 'Read the activity log and event history.', actions: ['list', 'read'] },
   { key: 'convert', label: 'Converters', hint: 'docker run ↔ Compose ↔ Kubernetes conversion.', actions: ['read'] }
 ];

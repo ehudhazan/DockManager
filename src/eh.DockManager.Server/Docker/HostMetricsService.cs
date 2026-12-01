@@ -72,14 +72,20 @@ public sealed record HostDiskIoSample(
 
 public sealed record HostMountUsage(
     long SizeBytes, long UsedBytes, long AvailBytes,
-    double UsedPercent, long InodesTotal, long InodesUsed, double InodePercent);
+    double UsedPercent, long? InodesTotal, long? InodesUsed, double? InodePercent,
+    string? FsId = null);
 
 public sealed record HostMountSample(
     string Path, string Device, string FsType,
-    long SizeBytes, long UsedBytes, long AvailBytes,
-    double UsedPercent, double InodePercent, bool Warn, bool Crit,
+    long? SizeBytes, long? UsedBytes, long? AvailBytes,
+    double? UsedPercent, double? InodePercent, bool Warn, bool Crit,
     string? Options = null, string? MajorMinor = null,
-    HostMountUsage? Usage = null, string? UsageReason = null);
+    HostMountUsage? Usage = null, string? UsageReason = null,
+    string? FsId = null, bool IdentityVerified = false, bool ReadOnly = false);
+
+public sealed record HostAlertItem(
+    string RuleId, string Severity, string Message,
+    double Observed, double Threshold, string? Target = null);
 
 public sealed record HostNetworkSample(
     string Interface, double RxBps, double TxBps, double RxPps, double TxPps,
@@ -150,18 +156,37 @@ internal sealed class ProcDeltaState
     public long TotalCpuTicks { get; set; }
 }
 
+/// <summary>Result of a <c>statx</c> device-identity probe for a filesystem mount path.</summary>
+public readonly record struct StatDevResult(bool Ok, uint Major, uint Minor, int Errno);
+
+/// <summary>Result of a <c>statvfs</c> filesystem usage probe.</summary>
+public readonly record struct StatVfsResult(
+    bool Ok, ulong BlockSize, ulong Blocks, ulong BlocksFree, ulong BlocksAvail,
+    ulong Files, ulong FilesFree, ulong FsId, ulong Flags, int Errno);
+
 /// <summary>Parses Linux <c>/proc</c> and <c>/sys</c> filesystems for host-wide and host-root-scoped metrics.</summary>
 public sealed class LinuxProcHostSource : IHostMetricsSource
 {
     private readonly string? _hostRoot;
     private readonly bool _isDirectHost;
+    private readonly ILogger? _log;
+    private readonly Func<string, StatDevResult> _statDev;
+    private readonly Func<string, StatVfsResult> _statVfs;
     private readonly ProcDeltaState _delta = new();
     private readonly object _gate = new();
 
-    public LinuxProcHostSource(string? hostRoot = null, bool? isDirectHost = null)
+    public LinuxProcHostSource(
+        string? hostRoot = null,
+        bool? isDirectHost = null,
+        ILogger? log = null,
+        Func<string, StatDevResult>? statDev = null,
+        Func<string, StatVfsResult>? statVfs = null)
     {
         _hostRoot = string.IsNullOrWhiteSpace(hostRoot) ? null : hostRoot.TrimEnd('/');
         _isDirectHost = isDirectHost ?? DetectDirectHost();
+        _log = log;
+        _statDev = statDev ?? DefaultStatDev;
+        _statVfs = statVfs ?? DefaultStatVfs;
     }
 
     public string SourceKind => _isDirectHost ? "DirectProc" : (_hostRoot is not null ? "HostRoot" : "ContainerFallback");
@@ -382,8 +407,23 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         return Task.FromResult(Kill(pid, sigNum) == 0);
     }
 
+    private const int AT_FDCWD = -100;
+    private const uint STATX_BASIC_STATS = 0x000007ffu;
+    private const ulong ST_RDONLY = 1;
+
     [DllImport("libc", SetLastError = true, EntryPoint = "kill")]
     private static extern int Kill(int pid, int sig);
+
+    [DllImport("libc", SetLastError = true, EntryPoint = "statx")]
+    private static extern int StatX(int dirfd, string pathname, int flags, uint mask, out StatXBuf buf);
+
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct StatXBuf
+    {
+        [FieldOffset(0)] public uint stx_mask;
+        [FieldOffset(136)] public uint stx_dev_major;
+        [FieldOffset(140)] public uint stx_dev_minor;
+    }
 
     [DllImport("libc", SetLastError = true, EntryPoint = "statvfs")]
     private static extern int StatVfs(string path, out StatVfsBuf buf);
@@ -403,6 +443,21 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         public ulong f_flag;
         public ulong f_namemax;
         private int _spare0, _spare1, _spare2, _spare3, _spare4, _spare5;
+    }
+
+    public static StatDevResult DefaultStatDev(string path)
+    {
+        if (StatX(AT_FDCWD, path, 0, STATX_BASIC_STATS, out var buf) != 0)
+            return new StatDevResult(false, 0, 0, Marshal.GetLastPInvokeError());
+        return new StatDevResult(true, buf.stx_dev_major, buf.stx_dev_minor, 0);
+    }
+
+    public static StatVfsResult DefaultStatVfs(string path)
+    {
+        if (StatVfs(path, out var st) != 0)
+            return new StatVfsResult(false, 0, 0, 0, 0, 0, 0, 0, 0, Marshal.GetLastPInvokeError());
+        var bsize = st.f_frsize > 0 ? st.f_frsize : st.f_bsize;
+        return new StatVfsResult(true, bsize, st.f_blocks, st.f_bfree, st.f_bavail, st.f_files, st.f_ffree, st.f_fsid, st.f_flag, 0);
     }
 
     private HostCpuSample? ParseCpu(double elapsedSec)
@@ -739,6 +794,20 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         return source.StartsWith("/dev/", StringComparison.Ordinal);
     }
 
+    private static bool IsReadOnlyMount(string? options, string? fsType)
+    {
+        if (string.Equals(fsType, "squashfs", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (string.IsNullOrWhiteSpace(options))
+            return false;
+        foreach (var opt in options.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(opt, "ro", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     private IReadOnlyList<HostMountSample>? ParseMounts()
     {
         var mountInfoPath = HostPath("proc/1/mountinfo");
@@ -760,63 +829,118 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
             var list = new List<HostMountSample>(parsed.Count);
             foreach (var entry in parsed)
             {
-                var probePath = _hostRoot is not null
-                    ? (entry.MountPoint == "/" ? _hostRoot : $"{_hostRoot}{entry.MountPoint}")
-                    : entry.MountPoint;
+                var isReadOnly = IsReadOnlyMount(entry.Options, entry.FsType);
+                var candidates = BuildMountProbeCandidates(entry.MountPoint);
+                HostMountSample? resolved = null;
+                string? failureReason = null;
 
-                if (!Directory.Exists(probePath))
+                foreach (var candidatePath in candidates)
                 {
-                    list.Add(new HostMountSample(
+                    var dev = _statDev(candidatePath);
+                    if (!dev.Ok)
+                    {
+                        _log?.LogDebug(
+                            "Mount {MountPoint}: statx({Candidate}) failed errno={Errno} (expected {Expected})",
+                            entry.MountPoint, candidatePath, dev.Errno, entry.MajorMinor);
+                        failureReason ??= dev.Errno == 13
+                            ? $"submount not visible through bind (permission denied on {candidatePath})"
+                            : $"Mount path not accessible at {candidatePath} (errno {dev.Errno})";
+                        continue;
+                    }
+
+                    var actualDev = $"{dev.Major}:{dev.Minor}";
+                    if (!string.IsNullOrEmpty(entry.MajorMinor)
+                        && !string.Equals(actualDev, entry.MajorMinor, StringComparison.Ordinal))
+                    {
+                        _log?.LogDebug(
+                            "Mount {MountPoint}: candidate={Candidate} st_dev={Actual} != expected={Expected}; rejecting",
+                            entry.MountPoint, candidatePath, actualDev, entry.MajorMinor);
+                        failureReason = $"submount not visible through bind (expected {entry.MajorMinor}, saw {actualDev})";
+                        continue;
+                    }
+
+                    var vfs = _statVfs(candidatePath);
+                    if (!vfs.Ok)
+                    {
+                        _log?.LogDebug(
+                            "Mount {MountPoint}: statvfs({Candidate}) failed errno={Errno}",
+                            entry.MountPoint, candidatePath, vfs.Errno);
+                        failureReason = $"statvfs failed (errno {vfs.Errno})";
+                        break;
+                    }
+
+                    if (vfs.Blocks == 0)
+                    {
+                        failureReason = "statvfs reported 0 blocks";
+                        break;
+                    }
+
+                    var ro = isReadOnly || (vfs.Flags & ST_RDONLY) != 0;
+                    var size = (long)(vfs.Blocks * vfs.BlockSize);
+                    var avail = (long)(vfs.BlocksAvail * vfs.BlockSize);
+                    var free = (long)(vfs.BlocksFree * vfs.BlockSize);
+                    var used = Math.Max(0, size - free);
+                    var denom = used + avail;
+                    var usedPct = denom > 0 ? Math.Round(used * 100.0 / denom, 2) : 0;
+
+                    long? inodesTotal = null;
+                    long? inodesUsed = null;
+                    double? inodePct = null;
+                    if (vfs.Files > 0)
+                    {
+                        inodesTotal = (long)vfs.Files;
+                        inodesUsed = (long)(vfs.Files >= vfs.FilesFree ? vfs.Files - vfs.FilesFree : 0);
+                        inodePct = Math.Round(inodesUsed.Value * 100.0 / vfs.Files, 2);
+                    }
+
+                    var fsId = vfs.FsId != 0 ? $"0x{vfs.FsId:x}" : actualDev;
+                    var identityVerified = !string.IsNullOrEmpty(entry.MajorMinor) || _isDirectHost;
+
+                    _log?.LogDebug(
+                        "Mount {MountPoint}: resolved={Candidate} st_dev={Actual} expected={Expected} f_fsid={FsId} ro={ReadOnly}",
+                        entry.MountPoint, candidatePath, actualDev, entry.MajorMinor, fsId, ro);
+
+                    var usage = new HostMountUsage(size, used, avail, usedPct, inodesTotal, inodesUsed, inodePct, fsId);
+                    var canAlert = identityVerified && !ro && !string.Equals(entry.FsType, "squashfs", StringComparison.OrdinalIgnoreCase);
+
+                    resolved = new HostMountSample(
                         entry.MountPoint, entry.Source, entry.FsType,
-                        0, 0, 0, 0, 0, false, false,
+                        size, used, avail, usedPct, inodePct,
+                        canAlert && usedPct >= 85, canAlert && usedPct >= 92,
                         entry.Options, entry.MajorMinor,
-                        Usage: null, UsageReason: $"Mount path not accessible at {probePath}"));
-                    continue;
+                        usage, UsageReason: null,
+                        FsId: fsId, IdentityVerified: identityVerified, ReadOnly: ro);
+                    break;
                 }
 
-                if (StatVfs(probePath, out var st) != 0)
-                {
-                    var errno = Marshal.GetLastPInvokeError();
-                    list.Add(new HostMountSample(
-                        entry.MountPoint, entry.Source, entry.FsType,
-                        0, 0, 0, 0, 0, false, false,
-                        entry.Options, entry.MajorMinor,
-                        Usage: null, UsageReason: $"statvfs failed (errno {errno})"));
-                    continue;
-                }
-
-                if (st.f_blocks == 0)
-                {
-                    list.Add(new HostMountSample(
-                        entry.MountPoint, entry.Source, entry.FsType,
-                        0, 0, 0, 0, 0, false, false,
-                        entry.Options, entry.MajorMinor,
-                        Usage: null, UsageReason: "statvfs reported 0 blocks"));
-                    continue;
-                }
-
-                var bsize = st.f_frsize > 0 ? st.f_frsize : st.f_bsize;
-                var size = (long)(st.f_blocks * bsize);
-                var avail = (long)(st.f_bavail * bsize);
-                var free = (long)(st.f_bfree * bsize);
-                var used = Math.Max(0, size - free);
-                var denom = used + avail;
-                var usedPct = denom > 0 ? Math.Round(used * 100.0 / denom, 2) : 0;
-                var inodesTotal = (long)st.f_files;
-                var inodesUsed = (long)(st.f_files >= st.f_ffree ? st.f_files - st.f_ffree : 0);
-                var inodePct = st.f_files > 0 ? Math.Round(inodesUsed * 100.0 / st.f_files, 2) : 0;
-                var usage = new HostMountUsage(size, used, avail, usedPct, inodesTotal, inodesUsed, inodePct);
-
-                list.Add(new HostMountSample(
+                list.Add(resolved ?? new HostMountSample(
                     entry.MountPoint, entry.Source, entry.FsType,
-                    size, used, avail, usedPct, inodePct,
-                    usedPct >= 85, usedPct >= 92,
-                    entry.Options, entry.MajorMinor,
-                    usage, UsageReason: null));
+                    SizeBytes: null, UsedBytes: null, AvailBytes: null,
+                    UsedPercent: null, InodePercent: null,
+                    Warn: false, Crit: false,
+                    Options: entry.Options, MajorMinor: entry.MajorMinor,
+                    Usage: null, UsageReason: failureReason ?? "submount not visible through bind",
+                    FsId: null, IdentityVerified: false, ReadOnly: isReadOnly));
             }
             return list;
         }
         catch { return null; }
+    }
+
+    private IReadOnlyList<string> BuildMountProbeCandidates(string mountPoint)
+    {
+        if (_isDirectHost)
+            return new[] { mountPoint };
+        if (_hostRoot is null)
+            return Array.Empty<string>();
+        var suffix = mountPoint == "/" ? "" : mountPoint;
+        // Candidate A: host mount namespace via /proc/1/root; Candidate B: direct /host bind.
+        // Both are gated by st_dev == mountinfo major:minor so a wrong filesystem is never reported.
+        return new[]
+        {
+            $"{_hostRoot}/proc/1/root{suffix}",
+            string.IsNullOrEmpty(suffix) ? _hostRoot : $"{_hostRoot}{suffix}"
+        };
     }
 
     public static string ClassifyInterfaceRole(string iface, string? sysNetDir = null)
@@ -1157,7 +1281,7 @@ public sealed class HostMetricsCollector : BackgroundService
         else if (Directory.Exists("/host/proc"))
             _hostRoot = "/host";
 
-        _localSource = new LinuxProcHostSource(_hostRoot);
+        _localSource = new LinuxProcHostSource(_hostRoot, log: _log);
         var bootSample = _localSource.SampleAsync(0, CancellationToken.None).GetAwaiter().GetResult();
         RecordSample(0, bootSample);
         var rootLabel = _localSource.SourceKind == "DirectProc" ? "/" : (_hostRoot ?? "none");
@@ -1189,7 +1313,8 @@ public sealed class HostMetricsCollector : BackgroundService
         lock (ring) { return ring.Last?.Value; }
     }
 
-    private async Task<long> ResolveTargetHostIdAsync(long? hostId, CancellationToken ct)
+    /// <summary>Resolves <c>0</c> or <c>null</c> to the canonical local UnixSocket host ID.</summary>
+    public async Task<long> ResolveTargetHostIdAsync(long? hostId, CancellationToken ct)
     {
         if (hostId.HasValue && hostId.Value > 0) return hostId.Value;
         try
@@ -1202,22 +1327,70 @@ public sealed class HostMetricsCollector : BackgroundService
         return 0;
     }
 
+    public async Task<(long HostId, HostAlertRules Rules)> GetAlertRulesAsync(long? hostId, CancellationToken ct)
+    {
+        var resolvedId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
+        var raw = await _store.GetConfigAsync($"host.alerts.{resolvedId}", ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(raw) && resolvedId > 0)
+            raw = await _store.GetConfigAsync("host.alerts.0", ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<HostAlertRules>(raw, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                if (parsed is not null) return (resolvedId, parsed);
+            }
+            catch { }
+        }
+        return (resolvedId, new HostAlertRules());
+    }
+
+    public async Task<long> SaveAlertRulesAsync(long? hostId, HostAlertRules rules, CancellationToken ct)
+    {
+        var resolvedId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
+        await _store.SetConfigObjectAsync($"host.alerts.{resolvedId}", rules, ct).ConfigureAwait(false);
+        return resolvedId;
+    }
+
+    public static HostMetricsSample ApplyAlertRulesToSample(HostMetricsSample sample, HostAlertRules rules)
+    {
+        if (sample.Mounts is null || sample.Mounts.Count == 0) return sample;
+        var updated = new List<HostMountSample>(sample.Mounts.Count);
+        foreach (var m in sample.Mounts)
+        {
+            var canAlert = m.Usage is not null
+                && m.IdentityVerified
+                && !m.ReadOnly
+                && !string.Equals(m.FsType, "squashfs", StringComparison.OrdinalIgnoreCase);
+            var warn = canAlert && m.Usage!.UsedPercent >= rules.MountWarnPercent;
+            var crit = canAlert && m.Usage!.UsedPercent >= rules.MountCritPercent;
+            updated.Add(m with { Warn = warn, Crit = crit });
+        }
+        return sample with { Mounts = updated };
+    }
+
     public async Task<HostMetricsSample> SampleOnceAsync(long? hostId, CancellationToken ct)
     {
         var targetId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
+        HostMetricsSample sample;
         if (GetLatest(targetId) is { } cached && (DateTimeOffset.UtcNow - cached.TimestampUtc).TotalSeconds < 2.5)
-            return cached;
-
-        DockerHost? host = targetId > 0 ? await _store.GetDockerHostByIdAsync(targetId, ct).ConfigureAwait(false) : null;
-        DockerSocketClient? client = null;
-        if (host is not null && host.Kind == DockerHostKind.AgentMtls)
         {
-            try { client = await _docker.GetAsync(host.Id, ct).ConfigureAwait(false); } catch { }
+            sample = cached;
         }
-        var source = GetSourceFor(host, client);
-        var sample = await source.SampleAsync(targetId, ct).ConfigureAwait(false);
-        RecordSample(targetId, sample);
-        return sample;
+        else
+        {
+            DockerHost? host = targetId > 0 ? await _store.GetDockerHostByIdAsync(targetId, ct).ConfigureAwait(false) : null;
+            DockerSocketClient? client = null;
+            if (host is not null && host.Kind == DockerHostKind.AgentMtls)
+            {
+                try { client = await _docker.GetAsync(host.Id, ct).ConfigureAwait(false); } catch { }
+            }
+            var source = GetSourceFor(host, client);
+            sample = await source.SampleAsync(targetId, ct).ConfigureAwait(false);
+            RecordSample(targetId, sample);
+        }
+        var (_, rules) = await GetAlertRulesAsync(targetId, ct).ConfigureAwait(false);
+        return ApplyAlertRulesToSample(sample, rules);
     }
 
     public async Task<HostCapabilities> GetCapabilitiesAsync(long? hostId, CancellationToken ct)
@@ -1232,58 +1405,157 @@ public sealed class HostMetricsCollector : BackgroundService
         return GetSourceFor(host, client).GetCapabilities();
     }
 
+    public static readonly string[] HistoryRanges =
+    {
+        "1m", "5m", "15m", "30m", "1h", "12h", "1d", "7d", "1M"
+    };
+
+    public static bool IsSupportedHistoryRange(string? range) => range is
+        "1m" or "5m" or "10m" or "15m" or "30m" or "1h" or "12h" or "1d" or "24h" or "7d" or "1M";
+
+    public static string NormalizeHistoryRange(string? range, string fallback = "15m")
+        => IsSupportedHistoryRange(range) ? range! : fallback;
+
     public async Task<IReadOnlyList<HostHistoryPoint>> GetHistoryAsync(long hostId, string range, CancellationToken ct)
     {
-        var targetId = await ResolveTargetHostIdAsync(hostId == 0 ? null : hostId, ct).ConfigureAwait(false);
-        var now = DateTimeOffset.UtcNow;
-        List<HostMetricsSample> raw;
-        if (range == "10m")
-        {
-            raw = GetRingSnapshot(targetId, now.AddMinutes(-10));
-        }
-        else if (range == "1h")
-        {
-            var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddHours(-1), ct).ConfigureAwait(false);
-            raw = from10s.Count > 0 ? from10s : GetRingSnapshot(targetId, now.AddHours(-1));
-        }
-        else if (range == "24h")
-        {
-            raw = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddHours(-24), ct).ConfigureAwait(false);
-        }
-        else
-        {
-            raw = await _store.QueryHostSamplesAsync("host_samples_1m", targetId, now.AddDays(-7), ct).ConfigureAwait(false);
-        }
-        return Downsample(raw, 360);
+        var (_, _, points) = await GetHistoryWithMetaAsync(hostId == 0 ? null : hostId, range, ct).ConfigureAwait(false);
+        return points;
     }
 
-    public IReadOnlyList<string> EvaluateAlerts(HostMetricsSample sample, HostAlertRules rules)
+    public async Task<(long HostId, DateTimeOffset? SinceUtc, IReadOnlyList<HostHistoryPoint> Points)> GetHistoryWithMetaAsync(
+        long? hostId, string range, CancellationToken ct)
     {
-        var alerts = new List<string>();
+        var targetId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+        List<HostMetricsSample> raw;
+        switch (range)
+        {
+            case "1m":
+                raw = await MergeShortRangeWithSqliteAsync(targetId, now.AddMinutes(-1), ct).ConfigureAwait(false);
+                break;
+            case "5m":
+                raw = await MergeShortRangeWithSqliteAsync(targetId, now.AddMinutes(-5), ct).ConfigureAwait(false);
+                break;
+            case "10m":
+                raw = await MergeShortRangeWithSqliteAsync(targetId, now.AddMinutes(-10), ct).ConfigureAwait(false);
+                break;
+            case "15m":
+            {
+                var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddMinutes(-15), ct).ConfigureAwait(false);
+                raw = from10s.Count > 1 ? from10s : GetRingSnapshot(targetId, now.AddMinutes(-15));
+                break;
+            }
+            case "30m":
+            {
+                var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddMinutes(-30), ct).ConfigureAwait(false);
+                raw = from10s.Count > 1 ? from10s : GetRingSnapshot(targetId, now.AddMinutes(-30));
+                break;
+            }
+            case "1h":
+            {
+                var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddHours(-1), ct).ConfigureAwait(false);
+                raw = from10s.Count > 1 ? from10s : GetRingSnapshot(targetId, now.AddHours(-1));
+                break;
+            }
+            case "12h":
+            {
+                var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddHours(-12), ct).ConfigureAwait(false);
+                raw = from10s.Count > 1 ? from10s : GetRingSnapshot(targetId, now.AddHours(-12));
+                break;
+            }
+            case "1d":
+            case "24h":
+            {
+                var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddHours(-24), ct).ConfigureAwait(false);
+                if (from10s.Count > 1)
+                    raw = from10s;
+                else
+                {
+                    var from1m = await _store.QueryHostSamplesAsync("host_samples_1m", targetId, now.AddHours(-24), ct).ConfigureAwait(false);
+                    raw = from1m.Count > 1 ? from1m : GetRingSnapshot(targetId, now.AddHours(-24));
+                }
+                break;
+            }
+            case "7d":
+            {
+                var from1m = await _store.QueryHostSamplesAsync("host_samples_1m", targetId, now.AddDays(-7), ct).ConfigureAwait(false);
+                raw = from1m.Count > 1 ? from1m : await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddDays(-7), ct).ConfigureAwait(false);
+                break;
+            }
+            case "1M":
+            {
+                var from1m = await _store.QueryHostSamplesAsync("host_samples_1m", targetId, now.AddDays(-30), ct).ConfigureAwait(false);
+                raw = from1m.Count > 1 ? from1m : await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddDays(-30), ct).ConfigureAwait(false);
+                break;
+            }
+            default:
+            {
+                var from10s = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, now.AddMinutes(-15), ct).ConfigureAwait(false);
+                raw = from10s.Count > 1 ? from10s : GetRingSnapshot(targetId, now.AddMinutes(-15));
+                break;
+            }
+        }
+        var points = Downsample(raw, 360);
+        var sinceUtc = points.Count > 0 ? points[0].TimestampUtc : (DateTimeOffset?)null;
+        return (targetId, sinceUtc, points);
+    }
+
+    private async Task<List<HostMetricsSample>> MergeShortRangeWithSqliteAsync(long targetId, DateTimeOffset since, CancellationToken ct)
+    {
+        var ring = GetRingSnapshot(targetId, since);
+        var persisted = await _store.QueryHostSamplesAsync("host_samples_10s", targetId, since, ct).ConfigureAwait(false);
+        if (persisted.Count == 0) return ring;
+        if (ring.Count == 0) return persisted;
+        var ringStart = ring[0].TimestampUtc;
+        var merged = new List<HostMetricsSample>(persisted.Count + ring.Count);
+        foreach (var p in persisted)
+        {
+            if (p.TimestampUtc < ringStart)
+                merged.Add(p);
+        }
+        merged.AddRange(ring);
+        return merged;
+    }
+
+    public IReadOnlyList<HostAlertItem> EvaluateAlertItems(HostMetricsSample sample, HostAlertRules rules)
+    {
+        var alerts = new List<HostAlertItem>();
         if (sample.Cpu is { } cpu && cpu.Total >= rules.CpuWarnPercent)
-            alerts.Add($"CPU {cpu.Total:F1}% >= {rules.CpuWarnPercent:F0}%");
+            alerts.Add(new HostAlertItem("cpu_warn", "warning", $"CPU {cpu.Total:F1}% >= {rules.CpuWarnPercent:F0}%", cpu.Total, rules.CpuWarnPercent));
         if (sample.Mem is { } mem)
         {
             if (mem.UsedPercent >= rules.MemWarnPercent)
-                alerts.Add($"Memory {mem.UsedPercent:F1}% >= {rules.MemWarnPercent:F0}%");
+                alerts.Add(new HostAlertItem("mem_warn", "warning", $"Memory {mem.UsedPercent:F1}% >= {rules.MemWarnPercent:F0}%", mem.UsedPercent, rules.MemWarnPercent));
             if (mem.SwapTotalBytes > 0 && mem.SwapPercent >= rules.SwapWarnPercent)
-                alerts.Add($"Swap {mem.SwapPercent:F1}% >= {rules.SwapWarnPercent:F0}%");
+                alerts.Add(new HostAlertItem("swap_warn", "warning", $"Swap {mem.SwapPercent:F1}% >= {rules.SwapWarnPercent:F0}%", mem.SwapPercent, rules.SwapWarnPercent));
         }
         if (sample.Mounts is { } mounts)
         {
-            foreach (var m in mounts.Where(m => m.UsedPercent >= rules.MountWarnPercent))
-                alerts.Add($"Mount {m.Path} {m.UsedPercent:F1}% >= {rules.MountWarnPercent:F0}%");
+            foreach (var m in mounts)
+            {
+                // P7.4: alert only on verified, writable, non-squashfs mounts with non-null usage.
+                if (m.Usage is null || !m.IdentityVerified || m.ReadOnly
+                    || string.Equals(m.FsType, "squashfs", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (m.Usage.UsedPercent >= rules.MountCritPercent)
+                    alerts.Add(new HostAlertItem("mount_crit", "critical", $"Mount {m.Path} {m.Usage.UsedPercent:F1}% >= {rules.MountCritPercent:F0}%", m.Usage.UsedPercent, rules.MountCritPercent, m.Path));
+                else if (m.Usage.UsedPercent >= rules.MountWarnPercent)
+                    alerts.Add(new HostAlertItem("mount_warn", "warning", $"Mount {m.Path} {m.Usage.UsedPercent:F1}% >= {rules.MountWarnPercent:F0}%", m.Usage.UsedPercent, rules.MountWarnPercent, m.Path));
+            }
         }
-        if (sample.Sensors is { } sensors)
+        if (sample.Sensors is { Count: > 0 } sensors)
         {
-            var maxTemp = sensors.Select(s => s.ValueCelsius).DefaultIfEmpty(0).Max();
+            var maxTemp = sensors.Max(s => s.ValueCelsius);
             if (maxTemp >= rules.TempWarnCelsius)
-                alerts.Add($"Temperature {maxTemp:F1}°C >= {rules.TempWarnCelsius:F0}°C");
+                alerts.Add(new HostAlertItem("temp_warn", "warning", $"Temperature {maxTemp:F1}°C >= {rules.TempWarnCelsius:F0}°C", maxTemp, rules.TempWarnCelsius));
         }
         if (sample.Pressure?.CpuSome10 is { } psi && psi >= rules.PressureSomeWarn)
-            alerts.Add($"CPU pressure {psi:F1}% >= {rules.PressureSomeWarn:F0}%");
+            alerts.Add(new HostAlertItem("pressure_warn", "warning", $"CPU pressure {psi:F1}% >= {rules.PressureSomeWarn:F0}%", psi, rules.PressureSomeWarn));
         return alerts;
     }
+
+    public IReadOnlyList<string> EvaluateAlerts(HostMetricsSample sample, HostAlertRules rules)
+        => EvaluateAlertItems(sample, rules).Select(a => a.Message).ToList();
 
     public static IReadOnlyList<HostHistoryPoint> Downsample(IReadOnlyList<HostMetricsSample> samples, int maxPoints = 360)
     {
@@ -1392,7 +1664,7 @@ public sealed class HostMetricsCollector : BackgroundService
                             await _store.InsertHostSampleAsync("host_samples_1m", id, now, sample, stoppingToken).ConfigureAwait(false);
                         }
 
-                        var rules = await _store.GetConfigObjectAsync($"host.alerts.{id}", new HostAlertRules(), stoppingToken).ConfigureAwait(false);
+                        var (_, rules) = await GetAlertRulesAsync(id, stoppingToken).ConfigureAwait(false);
                         if (rules.ForwardToWebhooks)
                         {
                             var activeAlerts = EvaluateAlerts(sample, rules);

@@ -696,7 +696,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 142, $"Expected 142 MCP tools after Phase 6, got {tools.Count}");
+        Assert(tools.Count == 152, $"Expected 152 MCP tools after Phase 8, got {tools.Count}");
         foreach (var t in tools)
         {
             var name = t?["name"]?.GetValue<string>();
@@ -970,7 +970,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 142, $"Expected 142 MCP tools, got {tools.Count}");
+        Assert(tools.Count == 152, $"Expected 152 MCP tools, got {tools.Count}");
         var byName = tools.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!["description"]!.GetValue<string>());
         Assert(byName["get_settings"].Contains("get_system_settings", StringComparison.Ordinal), "get_settings description must clarify difference from get_system_settings");
         Assert(byName["get_system_settings"].Contains("get_settings", StringComparison.Ordinal), "get_system_settings description must clarify difference from get_settings");
@@ -1236,7 +1236,24 @@ try
         await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "100", "stat"), "100 (hermes) S 1 100 100 0 -1 4194304 0 0 0 0 50 10 0 0 20 0 4 0 1000 1048576 256 18446744073709551615\n");
         await File.WriteAllTextAsync(Path.Combine(fakeRoot, "proc", "100", "status"), "Name:\thermes\nUid:\t10000\t10000\t10000\t10000\n");
 
-        var hostSrc = new LinuxProcHostSource(fakeRoot, isDirectHost: false);
+        var hostSrc = new LinuxProcHostSource(
+            fakeRoot,
+            isDirectHost: false,
+            statDev: p =>
+            {
+                if (p == fakeRoot || p == $"{fakeRoot}/proc/1/root") return new StatDevResult(true, 252, 0, 0);
+                if (p == $"{fakeRoot}/boot" || p == $"{fakeRoot}/proc/1/root/boot") return new StatDevResult(true, 8, 2, 0);
+                if (p == $"{fakeRoot}/boot/efi" || p == $"{fakeRoot}/proc/1/root/boot/efi") return new StatDevResult(true, 8, 1, 0);
+                return new StatDevResult(false, 0, 0, 2);
+            },
+            statVfs: p =>
+            {
+                if (p.EndsWith("/boot/efi", StringComparison.Ordinal))
+                    return new StatVfsResult(true, 4096, 280000, 278400, 278400, 0, 0, 0x801, 0, 0);
+                if (p.EndsWith("/boot", StringComparison.Ordinal))
+                    return new StatVfsResult(true, 4096, 512000, 460000, 434000, 131072, 130759, 0x802, 0, 0);
+                return new StatVfsResult(true, 4096, 25690112, 19922944, 18612224, 6553600, 6000683, 0xfc00, 0, 0);
+            });
         Assert(hostSrc.SourceKind == "HostRoot", $"Expected HostRoot, got {hostSrc.SourceKind}");
         var hostCaps = hostSrc.GetCapabilities();
         foreach (var cf in new[] { hostCaps.Cpu, hostCaps.Memory, hostCaps.Pressure, hostCaps.Load, hostCaps.DiskIo, hostCaps.Mounts, hostCaps.Network, hostCaps.Sensors, hostCaps.Identity, hostCaps.Processes })
@@ -1275,6 +1292,319 @@ try
         var fbSample = await fbSrc.SampleAsync(1, CancellationToken.None);
         Assert(fbSample.Mounts is null, "Mounts must be null in ContainerFallback");
         Assert(fbSample.Network is null, "Network must be null in ContainerFallback (no container NIC leak)");
+    });
+
+    // ── 33. Phase 7 & 10: Mount identity invariant, honest nulls, persistent short-range history & alert agreement ──
+    await TestAsync("33. Phase 7 & 10 (P7.1–P7.10, P10.1, P10.2): mount identity, vfat inodes, alert suppression, history & peak null", async () =>
+    {
+        var p7Root = Path.Combine(tempRoot, "p7-host-root");
+        Directory.CreateDirectory(Path.Combine(p7Root, "proc", "1", "net"));
+        Directory.CreateDirectory(Path.Combine(p7Root, "etc"));
+        await File.WriteAllTextAsync(Path.Combine(p7Root, "proc", "stat"), "cpu  100 0 50 1000 10 0 0 0 0 0\n");
+        await File.WriteAllTextAsync(Path.Combine(p7Root, "proc", "meminfo"), "MemTotal: 16384000 kB\nMemFree: 8192000 kB\nMemAvailable: 10240000 kB\n");
+        await File.WriteAllTextAsync(Path.Combine(p7Root, "proc", "loadavg"), "0.25 0.30 0.35 1/200 1234\n");
+        await File.WriteAllTextAsync(Path.Combine(p7Root, "proc", "1", "mountinfo"), string.Join('\n', new[]
+        {
+            "26 1 252:0 / / rw,relatime shared:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw",
+            "54 26 8:2 / /boot rw,relatime shared:29 - ext4 /dev/sda2 rw",
+            "55 54 8:1 / /boot/efi rw,relatime shared:30 - vfat /dev/sda1 rw",
+            "56 26 8:3 / /mnt/ro ro,relatime shared:31 - ext4 /dev/sda3 ro"
+        }));
+
+        // (a) Candidate A (/host/proc/1/root) succeeds with distinct fsIds; vfat has null inodes; ro at 100% does NOT alert
+        var srcA = new LinuxProcHostSource(
+            p7Root,
+            isDirectHost: false,
+            statDev: p =>
+            {
+                if (p == $"{p7Root}/proc/1/root") return new StatDevResult(true, 252, 0, 0);
+                if (p == $"{p7Root}/proc/1/root/boot") return new StatDevResult(true, 8, 2, 0);
+                if (p == $"{p7Root}/proc/1/root/boot/efi") return new StatDevResult(true, 8, 1, 0);
+                if (p == $"{p7Root}/proc/1/root/mnt/ro") return new StatDevResult(true, 8, 3, 0);
+                return new StatDevResult(false, 0, 0, 2);
+            },
+            statVfs: p =>
+            {
+                if (p.EndsWith("/boot/efi", StringComparison.Ordinal))
+                    return new StatVfsResult(true, 4096, 280000, 278400, 278400, 0, 0, 0x801, 0, 0);
+                if (p.EndsWith("/boot", StringComparison.Ordinal))
+                    return new StatVfsResult(true, 4096, 512000, 460000, 434000, 131072, 130759, 0x802, 0, 0);
+                if (p.EndsWith("/mnt/ro", StringComparison.Ordinal))
+                    return new StatVfsResult(true, 4096, 10000, 0, 0, 1000, 0, 0x803, 1, 0); // 100% used, read-only
+                return new StatVfsResult(true, 4096, 25690112, 19922944, 18612224, 6553600, 6000683, 0xfc00, 0, 0);
+            });
+        var sampleA = await srcA.SampleAsync(1, CancellationToken.None);
+        Assert(sampleA.Mounts is { Count: 4 }, $"Expected 4 mounts, got {sampleA.Mounts?.Count}");
+        var fsIds = sampleA.Mounts!.Select(m => m.FsId).ToHashSet(StringComparer.Ordinal);
+        Assert(fsIds.Count == 4, $"Expected 4 distinct fsIds, got {fsIds.Count}");
+        var efi = sampleA.Mounts!.Single(m => m.Path == "/boot/efi");
+        Assert(efi.Usage is not null && efi.Usage.InodesTotal is null && efi.Usage.InodePercent is null && efi.InodePercent is null,
+            "vfat /boot/efi must report null inodes, not 0%");
+        var roMount = sampleA.Mounts!.Single(m => m.Path == "/mnt/ro");
+        Assert(roMount.ReadOnly && !roMount.Warn && !roMount.Crit, "100% read-only mount must never fire Warn/Crit");
+        Assert(sampleA.Mounts!.All(m => !m.Warn && !m.Crit), "No mount should fire Warn/Crit at rest");
+
+        // (b) Snap-Docker simulation: Candidate A EACCES, Candidate B returns wrong st_dev (7:7) for /boot -> Usage == null, no copy, no alert
+        var srcB = new LinuxProcHostSource(
+            p7Root,
+            isDirectHost: false,
+            statDev: p =>
+            {
+                if (p.Contains("/proc/1/root", StringComparison.Ordinal)) return new StatDevResult(false, 0, 0, 13); // EACCES
+                if (p == p7Root) return new StatDevResult(true, 252, 0, 0);
+                return new StatDevResult(true, 7, 7, 0); // wrong squashfs device
+            },
+            statVfs: _ => new StatVfsResult(true, 4096, 1000, 50, 50, 100, 0, 0x707, 0, 0)); // 95% used
+        var sampleB = await srcB.SampleAsync(1, CancellationToken.None);
+        var rootB = sampleB.Mounts!.Single(m => m.Path == "/");
+        var bootB = sampleB.Mounts!.Single(m => m.Path == "/boot");
+        Assert(rootB.Usage is not null && rootB.IdentityVerified && rootB.Crit, "Verified 95% writable / must fire Crit");
+        Assert(bootB.Usage is null && bootB.SizeBytes is null && !bootB.Warn && !bootB.Crit && !bootB.IdentityVerified
+            && bootB.UsageReason is not null && bootB.UsageReason.Contains("submount", StringComparison.OrdinalIgnoreCase),
+            $"Mismatched st_dev /boot must emit Usage=null + reason and never alert (got {bootB})");
+
+        // (c) P10.1 Data-honesty contract & P10.2 Alert-rule -> payload agreement
+        var dbP7 = Path.Combine(tempRoot, "p7.db");
+        var storeP7 = new SqliteWalStore(dbP7);
+        await storeP7.InitializeAsync();
+        var localHost = new DockerHost { Name = "local", Endpoint = "/var/run/docker.sock", Kind = DockerHostKind.UnixSocket, Enabled = true };
+        await storeP7.UpsertDockerHostAsync(localHost);
+        var vaultP7 = new CryptoVault(Path.Combine(tempRoot, "p7.master.key"));
+        var dockerFactoryP7 = new DockerClientFactory(storeP7, vaultP7, certs, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var notifierP7 = new WebhookNotifier(storeP7, null!, vaultP7, NullLogger<WebhookNotifier>.Instance);
+        var collectorP7 = new HostMetricsCollector(dockerFactoryP7, storeP7, notifierP7, NullLogger<HostMetricsCollector>.Instance);
+
+        var rulesP7 = new HostAlertRules(MountWarnPercent: 85, MountCritPercent: 92);
+        var itemsB = collectorP7.EvaluateAlertItems(sampleB, rulesP7);
+        Assert(itemsB.Any(a => a.RuleId == "mount_crit" && a.Target == "/" && a.Severity == "critical"),
+            "Verified 95% writable mount must produce mount_crit alert item");
+        Assert(!itemsB.Any(a => a.Target == "/boot"), "Unverified Usage=null mount must never produce an alert");
+        var itemsA = collectorP7.EvaluateAlertItems(sampleA, rulesP7);
+        Assert(!itemsA.Any(a => a.Target == "/mnt/ro"), "Read-only 100% mount must never produce an alert");
+
+        // (d) P7.7 hostId identity & P7.8 persistent 10m history across restart
+        var resolvedId = await collectorP7.SaveAlertRulesAsync(0, new HostAlertRules(CpuWarnPercent: 77), CancellationToken.None);
+        Assert(resolvedId == localHost.Id, $"Expected hostId=0 alias to resolve to {localHost.Id}, got {resolvedId}");
+        var (gotId, gotRules) = await collectorP7.GetAlertRulesAsync(0, CancellationToken.None);
+        Assert(gotId == localHost.Id && Math.Abs(gotRules.CpuWarnPercent - 77) < 0.01, "GetAlertRulesAsync must resolve 0 to local hostId");
+
+        var oldTs = DateTimeOffset.UtcNow.AddMinutes(-7);
+        await storeP7.InsertHostSampleAsync("host_samples_10s", localHost.Id, oldTs, sampleA with { HostId = localHost.Id, TimestampUtc = oldTs });
+        var (histHostId, sinceUtc, histPoints) = await collectorP7.GetHistoryWithMetaAsync(0, "10m", CancellationToken.None);
+        Assert(histHostId == localHost.Id, $"Expected history hostId {localHost.Id}, got {histHostId}");
+        Assert(histPoints.Count >= 1 && sinceUtc is not null && sinceUtc.Value <= oldTs.AddSeconds(1),
+            "10m history must include SQLite-persisted points older than process start");
+
+        // (e) P7.9 container memoryPeakMb is null when Docker omits max_usage (cgroup v2)
+        var cgroupV2Stats = """{"cpu_stats":{"cpu_usage":{"total_usage":100},"system_cpu_usage":1000,"online_cpus":2},"precpu_stats":{"cpu_usage":{"total_usage":50},"system_cpu_usage":500},"memory_stats":{"usage":10485760,"limit":104857600}}""";
+        var parsedMetric = NetworkMetricsTracker.ParseExtendedMetric("cid1", cgroupV2Stats);
+        Assert(parsedMetric is not null && parsedMetric.MemoryPeakMb is null,
+            $"Expected MemoryPeakMb == null on cgroup v2 stats without max_usage, got {parsedMetric?.MemoryPeakMb}");
+
+        // (f) Live kernel statx() P/Invoke sanity check on Linux
+        if (OperatingSystem.IsLinux())
+        {
+            var liveRoot = LinuxProcHostSource.DefaultStatDev("/");
+            Assert(liveRoot.Ok, $"DefaultStatDev('/') failed with errno {liveRoot.Errno}");
+            var liveMounts = LinuxProcHostSource.ParseMountInfoLines(
+                (LinuxProcHostSource.ReadProcText("/proc/1/mountinfo") ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries));
+            var liveRootEntry = liveMounts.FirstOrDefault(m => m.MountPoint == "/");
+            if (liveRootEntry is not null && !string.IsNullOrEmpty(liveRootEntry.MajorMinor))
+                Assert($"{liveRoot.Major}:{liveRoot.Minor}" == liveRootEntry.MajorMinor,
+                    $"Live statx('/') returned {liveRoot.Major}:{liveRoot.Minor}, expected {liveRootEntry.MajorMinor}");
+        }
+    });
+
+    // ── 34. Phase 8: MCP exposure residue (MCP keys, pending/approve/delete user, stack settings, clear portal logs) ──
+    await TestAsync("34. Phase 8 (P8.1–P8.12): MCP keys CRUD/self-delete, pending/approve users, stack settings & portal logs clear", async () =>
+    {
+        var dbP8 = Path.Combine(tempRoot, "p8.db");
+        var storeP8 = new SqliteWalStore(dbP8);
+        await storeP8.InitializeAsync();
+        var vaultP8 = new CryptoVault(Path.Combine(tempRoot, "p8.master.key"));
+        var dockerFactoryP8 = new DockerClientFactory(storeP8, vaultP8, certs, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var composeParserP8 = new ComposeParser();
+        var composeSvcP8 = new ComposeStackService(storeP8, dockerFactoryP8, vaultP8, composeParserP8, NullLogger<ComposeStackService>.Instance);
+        var kubeP8 = new KubeClusterService(storeP8, vaultP8, NullLogger<KubeClusterService>.Instance);
+        var proxyCfgP8 = new DynamicProxyConfigProvider();
+        var portalCfgP8 = new PortalProxyConfigurator(storeP8, proxyCfgP8, new ConfigurationBuilder().Build(), NullLogger<PortalProxyConfigurator>.Instance);
+        var notifierP8 = new WebhookNotifier(storeP8, null!, vaultP8, NullLogger<WebhookNotifier>.Instance);
+        var wolP8 = new WakeOnLanService(NullLogger<WakeOnLanService>.Instance);
+        var keySvcP8 = new McpApiKeyService(storeP8);
+        var proxyLogsP8 = new PortalProxyLogService();
+        var collectorP8 = new HostMetricsCollector(dockerFactoryP8, storeP8, notifierP8, NullLogger<HostMetricsCollector>.Instance);
+
+        var spP8 = new ServiceCollection()
+            .AddSingleton(keySvcP8)
+            .AddSingleton(proxyLogsP8)
+            .AddSingleton(collectorP8)
+            .BuildServiceProvider();
+        var mcpP8 = new McpServer(composeSvcP8, composeParserP8, new ComposeSchemaValidator(), dockerFactoryP8,
+            kubeP8, storeP8, portalCfgP8, null!, certs, vaultP8, notifierP8, wolP8, NullLogger<McpServer>.Instance, spP8);
+
+        var (callerKey, _) = await keySvcP8.CreateAsync("caller-admin", "*:*");
+        var (readOnlyKey, _) = await keySvcP8.CreateAsync("readonly-key", "stack:list");
+
+        async Task<JsonNode?> CallP8(McpApiKey k, string tool, object? argObj = null)
+        {
+            var payload = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = tool, arguments = argObj ?? new { } } });
+            using var doc = JsonDocument.Parse(payload);
+            return await mcpP8.HandleAsync(doc.RootElement, k, CancellationToken.None);
+        }
+
+        // tools/list count >= 149
+        using (var listDoc = JsonDocument.Parse("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""))
+        {
+            var listRes = await mcpP8.HandleAsync(listDoc.RootElement, callerKey, CancellationToken.None);
+            var toolsArr = listRes!["result"]!["tools"]!.AsArray();
+            Assert(toolsArr.Count >= 149, $"Expected >= 149 MCP tools, got {toolsArr.Count}");
+        }
+
+        // Non-admin key refused on admin MCP key tool
+        var denied = await CallP8(readOnlyKey, "list_mcp_keys");
+        Assert(denied!["error"]!["code"]!.GetValue<int>() == -32003, "Non-admin key must be refused on list_mcp_keys (-32003)");
+
+        // create_mcp_key returns token once; list_mcp_keys never leaks secret/hash
+        var createdResp = await CallP8(callerKey, "create_mcp_key", new { name = "temp-agent", scopes = new[] { "stack:read", "container:list" } });
+        var createdJson = createdResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        using var createdDoc = JsonDocument.Parse(createdJson);
+        var newKeyId = createdDoc.RootElement.GetProperty("Id").GetInt64();
+        var firstToken = createdDoc.RootElement.GetProperty("token").GetString()!;
+        Assert(firstToken.StartsWith("ehdm_", StringComparison.Ordinal), "create_mcp_key must return ehdm_ token");
+
+        var listKeysText = (await CallP8(callerKey, "list_mcp_keys"))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(!listKeysText.Contains(firstToken, StringComparison.Ordinal) && !listKeysText.Contains("TokenHash", StringComparison.OrdinalIgnoreCase),
+            "list_mcp_keys must never expose token or hash");
+
+        // update_mcp_key
+        var updText = (await CallP8(callerKey, "update_mcp_key", new { id = newKeyId, name = "temp-agent-v2", enabled = true }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(updText.Contains("temp-agent-v2", StringComparison.Ordinal) && !updText.Contains(firstToken, StringComparison.Ordinal) && !updText.Contains("TokenHash", StringComparison.OrdinalIgnoreCase),
+            "update_mcp_key must update name without leaking token");
+
+        // rotate_mcp_key invalidates old token immediately
+        var rotText = (await CallP8(callerKey, "rotate_mcp_key", new { id = newKeyId }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        using var rotDoc = JsonDocument.Parse(rotText);
+        var rotatedToken = rotDoc.RootElement.GetProperty("token").GetString()!;
+        Assert(rotatedToken != firstToken && rotatedToken.StartsWith("ehdm_", StringComparison.Ordinal), "rotate_mcp_key must issue a new token");
+        Assert(await keySvcP8.ValidateAsync(firstToken) is null, "Old token must stop working immediately after rotate");
+        Assert(await keySvcP8.ValidateAsync(rotatedToken) is not null, "Rotated token must authenticate");
+
+        // delete_mcp_key refuses self-delete (-32003), dry-runs without confirm, deletes with confirm
+        var selfDel = await CallP8(callerKey, "delete_mcp_key", new { id = callerKey.Id, confirm = true });
+        Assert(selfDel!["error"]!["code"]!.GetValue<int>() == -32003, "delete_mcp_key must refuse deleting the calling key");
+        var dryDel = (await CallP8(callerKey, "delete_mcp_key", new { id = newKeyId }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(dryDel.Contains("\"dryRun\":true", StringComparison.Ordinal), "delete_mcp_key without confirm must dry-run");
+        Assert(await storeP8.GetMcpApiKeyByIdAsync(newKeyId) is not null, "Dry-run must not delete key");
+        await CallP8(callerKey, "delete_mcp_key", new { id = newKeyId, confirm = true });
+        Assert(await storeP8.GetMcpApiKeyByIdAsync(newKeyId) is null, "delete_mcp_key with confirm must delete key");
+
+        // Users: list_pending_users, approve_user (refuses Admin), delete_user dry-run + confirm
+        var pendingUser = new User { Username = "newbie", Email = "n@example.com", Role = UserRole.Pending, Approved = false, Provider = IdentityProvider.Local };
+        await storeP8.UpsertUserAsync(pendingUser);
+        var pendText = (await CallP8(callerKey, "list_pending_users"))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(pendText.Contains("newbie", StringComparison.Ordinal) && !pendText.Contains("PasswordHash", StringComparison.OrdinalIgnoreCase),
+            "list_pending_users must include newbie without hash");
+        var adminApprove = await CallP8(callerKey, "approve_user", new { id = pendingUser.Id, role = "Admin" });
+        Assert(adminApprove!["error"]!["code"]!.GetValue<int>() == -32003, "approve_user must refuse Admin promotion via MCP");
+        await CallP8(callerKey, "approve_user", new { id = pendingUser.Id, role = "Viewer" });
+        var approvedUser = await storeP8.GetUserByIdAsync(pendingUser.Id);
+        Assert(approvedUser is { Approved: true, Role: UserRole.Viewer }, "approve_user must approve as Viewer");
+        var dryDelUser = (await CallP8(callerKey, "delete_user", new { id = pendingUser.Id }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(dryDelUser.Contains("\"dryRun\":true", StringComparison.Ordinal), "delete_user without confirm must dry-run");
+        Assert(await storeP8.GetUserByIdAsync(pendingUser.Id) is not null, "Dry-run must not delete user");
+        await CallP8(callerKey, "delete_user", new { id = pendingUser.Id, confirm = true });
+        Assert(await storeP8.GetUserByIdAsync(pendingUser.Id) is null, "delete_user with confirm must delete user");
+
+        // set_stack_settings
+        await CallP8(callerKey, "set_stack_settings", new { name = "demo", startDelayAfterRebootSeconds = 45 });
+        var stackMeta = await storeP8.GetStackAsync("demo");
+        Assert(stackMeta is { StartDelayAfterRebootSeconds: 45 }, "set_stack_settings must persist startDelayAfterRebootSeconds");
+
+        // clear_portal_app_logs
+        var httpCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        httpCtx.Request.Method = "GET";
+        httpCtx.Request.Path = "/";
+        httpCtx.Response.StatusCode = 200;
+        proxyLogsP8.Record("app1", httpCtx, TimeSpan.FromMilliseconds(12));
+        var dryClear = (await CallP8(callerKey, "clear_portal_app_logs", new { subdomain = "app1" }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(dryClear.Contains("\"dryRun\":true", StringComparison.Ordinal) && proxyLogsP8.GetLogs("app1", 10).Count == 1,
+            "clear_portal_app_logs without confirm must dry-run");
+        await CallP8(callerKey, "clear_portal_app_logs", new { subdomain = "app1", confirm = true });
+        Assert(proxyLogsP8.GetLogs("app1", 10).Count == 0, "clear_portal_app_logs with confirm must clear logs");
+    });
+
+    // ── 35. Phase 9 (P9.1–P9.3): Compose devices, privileged, device_cgroup_rules, argv fidelity & unsupported-key warnings ──
+    await TestAsync("35. Phase 9 (P9.1–P9.3): Compose HostConfig fidelity, list-form argv & unsupported-key warnings", () =>
+    {
+        var parser = new ComposeParser();
+        var validator = new ComposeSchemaValidator();
+        var yaml1 = """
+            services:
+              app:
+                image: alpine:latest
+                privileged: true
+                devices:
+                  - "/dev/null:/dev/null"
+                  - "/dev/ttyUSB0:/dev/ttyUSB0:rw"
+                device_cgroup_rules:
+                  - "c 189:* rmw"
+                cap_add:
+                  - NET_ADMIN
+                command: ["sh", "-c", "echo A B; sleep 3"]
+                shm_size: 128m
+            """;
+        var doc1 = parser.Parse(yaml1, "fidelity-test");
+        var svc1 = doc1.Services["app"];
+        Assert(svc1.Privileged == true, $"Expected Privileged == true (parsed from YAML), got {svc1.Privileged}");
+        Assert(svc1.Devices.Count == 2, $"Expected 2 devices, got {svc1.Devices.Count}");
+        Assert(svc1.DeviceCgroupRules.Count == 1 && svc1.DeviceCgroupRules[0] == "c 189:* rmw", "Expected device_cgroup_rules parsed");
+        Assert(svc1.CommandArgs is { Count: 3 } && svc1.CommandArgs[2] == "echo A B; sleep 3",
+            $"List-form command must preserve spaces 1:1, got: {string.Join("|", svc1.CommandArgs ?? new())}");
+        Assert(svc1.UnsupportedKeys.Contains("shm_size"), "Unsupported key shm_size must be recorded on ComposeService");
+
+        var createJson = ComposeStackService.BuildCreateConfig("fidelity-test", svc1, new Dictionary<string, string>(), doc1.ComputeHash(), ActorKind.Mcp, "test");
+        using var createDoc = JsonDocument.Parse(createJson);
+        var hostCfg = createDoc.RootElement.GetProperty("HostConfig");
+        Assert(hostCfg.GetProperty("Privileged").GetBoolean(), "HostConfig.Privileged must be true");
+        var devs = hostCfg.GetProperty("Devices");
+        Assert(devs.GetArrayLength() == 2, "HostConfig.Devices must contain 2 entries");
+        Assert(devs[0].GetProperty("PathOnHost").GetString() == "/dev/null"
+            && devs[0].GetProperty("PathInContainer").GetString() == "/dev/null"
+            && devs[0].GetProperty("CgroupPermissions").GetString() == "rwm",
+            "First device mapping must default permissions to rwm");
+        Assert(devs[1].GetProperty("CgroupPermissions").GetString() == "rw", "Second device mapping must preserve :rw");
+        Assert(hostCfg.GetProperty("DeviceCgroupRules")[0].GetString() == "c 189:* rmw", "HostConfig.DeviceCgroupRules must match");
+
+        var cmd = createDoc.RootElement.GetProperty("Cmd");
+        Assert(cmd.GetArrayLength() == 3 && cmd[0].GetString() == "sh" && cmd[1].GetString() == "-c" && cmd[2].GetString() == "echo A B; sleep 3",
+            "Config.Cmd must NOT word-split list-form command entries");
+
+        // Config hash must change when devices or privileged changes
+        var yamlNoDev = string.Join('\n', yaml1.Split('\n').Where(l => !l.Contains("/dev/ttyUSB0", StringComparison.Ordinal)));
+        var docNoDev = parser.Parse(yamlNoDev, "fidelity-test");
+        Assert(doc1.ComputeHash() != docNoDev.ComputeHash(), "Config hash must change when devices change");
+        var yamlNoPriv = yaml1.Replace("privileged: true", "privileged: false");
+        var docNoPriv = parser.Parse(yamlNoPriv, "fidelity-test");
+        Assert(doc1.ComputeHash() != docNoPriv.ComputeHash(), "Config hash must change when privileged changes");
+
+        // String-form command still shell-splits properly
+        var yamlStrCmd = """
+            services:
+              app:
+                image: alpine:latest
+                command: "sh -c 'echo A B'"
+            """;
+        var docStr = parser.Parse(yamlStrCmd, "str-cmd");
+        var createStrJson = ComposeStackService.BuildCreateConfig("str-cmd", docStr.Services["app"], new Dictionary<string, string>(), docStr.ComputeHash(), ActorKind.WebUi, "admin");
+        using var createStrDoc = JsonDocument.Parse(createStrJson);
+        var strCmd = createStrDoc.RootElement.GetProperty("Cmd");
+        Assert(strCmd.GetArrayLength() == 3 && strCmd[2].GetString() == "echo A B", "String-form command must shell-split respecting quotes");
+
+        // validate_stack must warn on unsupported key shm_size
+        var valRes = validator.Validate(yaml1);
+        Assert(valRes.Issues.Any(i => i.Severity == "warning" && i.Message.Contains("shm_size", StringComparison.Ordinal)),
+            "ComposeSchemaValidator must warn when a compose key is not applied by the deploy engine");
+        return Task.CompletedTask;
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

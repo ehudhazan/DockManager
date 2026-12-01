@@ -267,7 +267,7 @@ export interface MetricSample {
   cpuCores: number;
   memoryMb: number;
   memoryLimitMb: number;
-  memoryPeakMb: number;
+  memoryPeakMb: number | null;
   pidsCurrent: number;
   pidsLimit: number;
   blockReadBytes: number;
@@ -370,7 +370,7 @@ export interface DashboardContainerInfo {
   cpuThrottledMs: number;
   memoryMb: number;
   memoryLimitMb: number;
-  memoryPeakMb: number;
+  memoryPeakMb: number | null;
   memoryFailCount: number;
   pidsCurrent: number;
   pidsLimit: number;
@@ -498,7 +498,7 @@ export interface ExtendedContainerMetric {
   cpuThrottledMs: number;
   memoryMb: number;
   memoryLimitMb: number;
-  memoryPeakMb: number;
+  memoryPeakMb: number | null;
   memoryFailCount: number;
   pidsCurrent: number;
   pidsLimit: number;
@@ -533,7 +533,7 @@ export interface StackServiceStats {
   cpuCores: number;
   memoryMb: number;
   memoryLimitMb: number;
-  memoryPeakMb: number;
+  memoryPeakMb: number | null;
   pidsCurrent: number;
   sizeRwBytes: number;
   networkRxBytes: number;
@@ -634,9 +634,10 @@ export interface HostMountUsage {
   usedBytes: number;
   availBytes: number;
   usedPercent: number;
-  inodesTotal: number;
-  inodesUsed: number;
-  inodePercent: number;
+  inodesTotal?: number | null;
+  inodesUsed?: number | null;
+  inodePercent?: number | null;
+  fsId?: string | null;
 }
 
 export interface HostCapabilities {
@@ -678,10 +679,11 @@ export interface HostMetricsSample {
   diskIo?: { device: string; readBps: number; writeBps: number; readIops: number; writeIops: number; busyPercent: number; avgQueue: number; awaitMs: number }[] | null;
   mounts?: {
     path: string; device: string; fsType: string;
-    sizeBytes: number; usedBytes: number; availBytes: number;
-    usedPercent: number; inodePercent: number; warn: boolean; crit: boolean;
+    sizeBytes?: number | null; usedBytes?: number | null; availBytes?: number | null;
+    usedPercent?: number | null; inodePercent?: number | null; warn: boolean; crit: boolean;
     options?: string | null; majorMinor?: string | null;
     usage?: HostMountUsage | null; usageReason?: string | null;
+    fsId?: string | null; identityVerified?: boolean; readOnly?: boolean;
   }[] | null;
   network?: {
     interface: string; rxBps: number; txBps: number; rxPps: number; txPps: number;
@@ -693,6 +695,8 @@ export interface HostMetricsSample {
   identity?: { uptimeSeconds: number; kernel?: string | null; distro?: string | null; hostname?: string | null; virtualization?: string | null; bootTimeUtc?: string | null } | null;
   processes?: { pid: number; ppid: number; name: string; user: string; state: string; cpuPercent: number; memPercent: number; rssBytes: number; threads: number; startTimeTicks: number }[] | null;
 }
+
+export type HostHistoryRange = '1m' | '5m' | '15m' | '30m' | '1h' | '12h' | '1d' | '7d' | '1M';
 
 export interface HostHistoryPoint {
   timestampUtc: string;

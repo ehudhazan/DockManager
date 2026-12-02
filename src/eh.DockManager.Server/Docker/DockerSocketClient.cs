@@ -1108,6 +1108,14 @@ public sealed class DockerClientFactory : IDisposable
     }
 }
 
+/// <summary>Honest result of an agentless CVE scan (distinguishes "0 findings" from "no package DB found").</summary>
+public sealed record CveScanResult(
+    bool InventoryFound,
+    int PackagesScanned,
+    string? Ecosystem,
+    string? Reason,
+    List<CveFinding> Findings);
+
 /// <summary>
 /// Agentless vulnerability scanner: reads the package inventory from inside a container
 /// (Debian <c>dpkg</c> or Alpine <c>apk</c>) and batch-queries the OSV.dev API.
@@ -1126,16 +1134,21 @@ public sealed class DockerCveScanner
     }
 
     public async Task<List<CveFinding>> ScanAsync(string containerId, CancellationToken ct = default, long? hostId = null)
+        => (await ScanDetailedAsync(containerId, ct, hostId).ConfigureAwait(false)).Findings;
+
+    public async Task<CveScanResult> ScanDetailedAsync(string containerId, CancellationToken ct = default, long? hostId = null)
     {
         var client = hostId.HasValue
             ? await _factory.GetAsync(hostId.Value, ct).ConfigureAwait(false)
             : await _factory.GetDefaultAsync(ct).ConfigureAwait(false);
         var packages = new List<(string Name, string Version, string Ecosystem)>();
+        string? ecosystem = null;
 
         try
         {
             var dpkg = await client.ReadArchiveFileAsync(containerId, "/var/lib/dpkg/status", ct).ConfigureAwait(false);
             packages.AddRange(ParseDpkg(Encoding.UTF8.GetString(dpkg)));
+            if (packages.Count > 0) ecosystem = "Debian";
         }
         catch (Exception ex) { _log.LogDebug(ex, "dpkg inventory unavailable for {Id}.", containerId); }
 
@@ -1145,11 +1158,20 @@ public sealed class DockerCveScanner
             {
                 var apk = await client.ReadArchiveFileAsync(containerId, "/lib/apk/db/installed", ct).ConfigureAwait(false);
                 packages.AddRange(ParseApk(Encoding.UTF8.GetString(apk)));
+                if (packages.Count > 0) ecosystem = "Alpine";
             }
             catch (Exception ex) { _log.LogDebug(ex, "apk inventory unavailable for {Id}.", containerId); }
         }
 
-        if (packages.Count == 0) return new List<CveFinding>();
+        if (packages.Count == 0)
+        {
+            return new CveScanResult(
+                InventoryFound: false,
+                PackagesScanned: 0,
+                Ecosystem: null,
+                Reason: "No supported package database found (/var/lib/dpkg/status or /lib/apk/db/installed); image may be distroless or use an unsupported package manager.",
+                Findings: new List<CveFinding>());
+        }
 
         var queries = packages.Select(p => new
         {
@@ -1164,7 +1186,12 @@ public sealed class DockerCveScanner
         if (!resp.IsSuccessStatusCode)
         {
             _log.LogWarning("OSV.dev batch query returned {Status}.", resp.StatusCode);
-            return new List<CveFinding>();
+            return new CveScanResult(
+                InventoryFound: true,
+                PackagesScanned: packages.Count,
+                Ecosystem: ecosystem,
+                Reason: $"OSV.dev batch query failed (HTTP {(int)resp.StatusCode}).",
+                Findings: new List<CveFinding>());
         }
 
         var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -1193,7 +1220,12 @@ public sealed class DockerCveScanner
                 }
             }
         }
-        return findings;
+        return new CveScanResult(
+            InventoryFound: true,
+            PackagesScanned: packages.Count,
+            Ecosystem: ecosystem,
+            Reason: null,
+            Findings: findings);
     }
 
     private static IEnumerable<(string Name, string Version, string Ecosystem)> ParseDpkg(string status)

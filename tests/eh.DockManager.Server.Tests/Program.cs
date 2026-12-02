@@ -696,7 +696,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 145, $"Expected 145 MCP tools after security policy, got {tools.Count}");
+        Assert(tools.Count == 146, $"Expected 146 MCP tools after security policy + P8.13, got {tools.Count}");
         foreach (var t in tools)
         {
             var name = t?["name"]?.GetValue<string>();
@@ -970,7 +970,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 145, $"Expected 145 MCP tools, got {tools.Count}");
+        Assert(tools.Count == 146, $"Expected 146 MCP tools, got {tools.Count}");
         var byName = tools.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!["description"]!.GetValue<string>());
         Assert(byName["get_settings"].Contains("get_system_settings", StringComparison.Ordinal), "get_settings description must clarify difference from get_system_settings");
         Assert(byName["get_system_settings"].Contains("get_settings", StringComparison.Ordinal), "get_system_settings description must clarify difference from get_settings");
@@ -1457,13 +1457,13 @@ try
             var listRes = await mcpP8.HandleAsync(listDoc.RootElement, callerKey, CancellationToken.None);
             var toolsArr = listRes!["result"]!["tools"]!.AsArray();
             var toolNames = toolsArr.Select(t => t!["name"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
-            Assert(toolsArr.Count == 145, $"Expected 145 MCP tools, got {toolsArr.Count}");
-            foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key" })
+            Assert(toolsArr.Count == 146, $"Expected 146 MCP tools, got {toolsArr.Count}");
+            foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key", "clear_portal_app_logs" })
                 Assert(!toolNames.Contains(forbidden), $"Forbidden tool '{forbidden}' must not be exposed via MCP");
         }
 
         // Calling forbidden tools must return an error
-        foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key" })
+        foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key", "clear_portal_app_logs" })
         {
             var errResp = await CallP8(callerKey, forbidden, new { id = 1 });
             Assert(errResp!["error"] is not null, $"Calling forbidden tool '{forbidden}' must return an error");
@@ -1502,17 +1502,18 @@ try
         var stackMeta = await storeP8.GetStackAsync("demo");
         Assert(stackMeta is { StartDelayAfterRebootSeconds: 45 }, "set_stack_settings must persist startDelayAfterRebootSeconds");
 
-        // clear_portal_app_logs
+        // Portal proxy logs: read allowed via get_portal_app_logs, delete/clear forbidden via MCP
         var httpCtx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
         httpCtx.Request.Method = "GET";
         httpCtx.Request.Path = "/";
         httpCtx.Response.StatusCode = 200;
         proxyLogsP8.Record("app1", httpCtx, TimeSpan.FromMilliseconds(12));
-        var dryClear = (await CallP8(callerKey, "clear_portal_app_logs", new { subdomain = "app1" }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
-        Assert(dryClear.Contains("\"dryRun\":true", StringComparison.Ordinal) && proxyLogsP8.GetLogs("app1", 10).Count == 1,
-            "clear_portal_app_logs without confirm must dry-run");
-        await CallP8(callerKey, "clear_portal_app_logs", new { subdomain = "app1", confirm = true });
-        Assert(proxyLogsP8.GetLogs("app1", 10).Count == 0, "clear_portal_app_logs with confirm must clear logs");
+        var readLogs = (await CallP8(callerKey, "get_portal_app_logs", new { subdomain = "app1" }))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert(readLogs.Contains("\"statusCode\":200", StringComparison.OrdinalIgnoreCase) || readLogs.Contains("200", StringComparison.Ordinal),
+            "get_portal_app_logs must allow reading proxy logs");
+        var clearDenied = await CallP8(callerKey, "clear_portal_app_logs", new { subdomain = "app1", confirm = true });
+        Assert(clearDenied!["error"] is not null && proxyLogsP8.GetLogs("app1", 10).Count == 1,
+            "clear_portal_app_logs must be refused via MCP and leave logs intact");
     });
 
     // ── 35. Phase 9 (P9.1–P9.3): Compose devices, privileged, device_cgroup_rules, argv fidelity & unsupported-key warnings ──
@@ -1587,6 +1588,202 @@ try
         Assert(valRes.Issues.Any(i => i.Severity == "warning" && i.Message.Contains("shm_size", StringComparison.Ordinal)),
             "ComposeSchemaValidator must warn when a compose key is not applied by the deploy engine");
         return Task.CompletedTask;
+    });
+
+    // 36. Revision 4 (P7.2 Candidate B, P10.3/P12.6 self-update labels, P12.1-P12.4, P12.7, P8.13)
+    await TestAsync("36. Rev 4: P7.2 mount helper fallback, P10.3/P12.6 self-update image config, P12.1-P12.4/P12.7 & P8.13", async () =>
+    {
+        // (a) P7.2 Candidate B: ProbeHostMountsJson + ParseHelperOutput round-trip & HostRoot Snap fallback
+        var fakeRoot = Path.Combine(tempRoot, "rev4-hostroot");
+        Directory.CreateDirectory(Path.Combine(fakeRoot, "proc", "1"));
+        File.WriteAllText(Path.Combine(fakeRoot, "proc", "stat"), "cpu  10 0 5 100 0 0 0 0 0 0\n");
+        File.WriteAllText(Path.Combine(fakeRoot, "proc", "1", "mountinfo"), string.Join('\n',
+            "26 1 252:0 / / rw,relatime shared:1 - ext4 /dev/vda2 rw",
+            "27 26 8:2 / /boot rw,relatime shared:2 - ext4 /dev/sda2 rw",
+            "28 27 8:1 / /boot/efi rw,relatime shared:3 - vfat /dev/sda1 rw"));
+
+        var probeJson = LinuxProcHostSource.ProbeHostMountsJson(
+            new[] { "/", "/boot", "/boot/efi" },
+            rootPrefix: "/proc/1/root",
+            statDev: p => p switch
+            {
+                "/proc/1/root" => new StatDevResult(true, 252, 0, 0),
+                "/proc/1/root/boot" => new StatDevResult(true, 8, 2, 0),
+                "/proc/1/root/boot/efi" => new StatDevResult(true, 8, 1, 0),
+                _ => new StatDevResult(false, 0, 0, 2)
+            },
+            statVfs: p => p switch
+            {
+                "/proc/1/root" => new StatVfsResult(true, 4096, 25_000_000, 19_250_000, 19_250_000, 6_000_000, 5_500_000, 0xaaa1UL, 0, 0),
+                "/proc/1/root/boot" => new StatVfsResult(true, 4096, 524_288, 466_000, 466_000, 131_072, 130_000, 0xbbb2UL, 0, 0),
+                "/proc/1/root/boot/efi" => new StatVfsResult(true, 4096, 262_144, 260_000, 260_000, 0, 0, 0xccc3UL, 0, 0),
+                _ => new StatVfsResult(false, 0, 0, 0, 0, 0, 0, 0, 0, 2)
+            });
+        var parsedProbes = DockerHostMountHelper.ParseHelperOutput(probeJson);
+        Assert(parsedProbes.Count == 3, $"Expected 3 parsed helper probes, got {parsedProbes.Count}");
+
+        // Simulate Snap Docker where Candidate A always sees wrong device 0:45, then Candidate B resolves all 3.
+        var snapSrcWithHelper = new LinuxProcHostSource(
+            hostRoot: fakeRoot,
+            isDirectHost: false,
+            statDev: _ => new StatDevResult(true, 0, 45, 0),
+            mountHelper: _ => (parsedProbes, null));
+        var sampleWithHelper = await snapSrcWithHelper.SampleAsync(1, CancellationToken.None);
+        Assert(sampleWithHelper.Mounts is { Count: 3 }, "Expected 3 mounts resolved via Candidate B");
+        var mRoot = sampleWithHelper.Mounts!.First(m => m.Path == "/");
+        var mBoot = sampleWithHelper.Mounts!.First(m => m.Path == "/boot");
+        var mEfi = sampleWithHelper.Mounts!.First(m => m.Path == "/boot/efi");
+        Assert(mRoot.IdentityVerified && mRoot.Usage is not null && mRoot.Usage.FsId == "0xaaa1" && !mRoot.Warn && !mRoot.Crit,
+            "Root mount must resolve cleanly via Candidate B");
+        Assert(mBoot.IdentityVerified && mBoot.Usage is not null && mBoot.Usage.FsId == "0xbbb2",
+            "/boot mount must resolve cleanly via Candidate B");
+        Assert(mEfi.IdentityVerified && mEfi.Usage is not null && mEfi.Usage.InodesTotal is null && mEfi.InodePercent is null,
+            "/boot/efi vfat inodes must be null");
+
+        // When Candidate B is denied, mounts stay Usage=null with reason and no alerts.
+        var snapSrcDenied = new LinuxProcHostSource(
+            hostRoot: fakeRoot,
+            isDirectHost: false,
+            statDev: _ => new StatDevResult(true, 0, 45, 0),
+            mountHelper: _ => (null, "host-namespace helper denied"));
+        var sampleDenied = await snapSrcDenied.SampleAsync(1, CancellationToken.None);
+        Assert(sampleDenied.Mounts!.All(m => m.Usage is null && !m.Warn && !m.Crit && (m.UsageReason?.Contains("denied") ?? false)),
+            "Denied Candidate B must keep Usage=null, no alerts, and include denial reason");
+
+        // (b) P10.3 + P12.6: SelfUpdateService.BuildCloneCreateConfig adopts new image labels/config
+        using var oldContainerDoc = JsonDocument.Parse("""
+        {
+          "Id": "old123",
+          "Config": {
+            "Image": "ehudhazan/dockmanager:latest",
+            "Env": ["EHDM_PORTAL_DOMAIN=home.lan", "APP_UID=64198"],
+            "Labels": {
+              "org.opencontainers.image.version": "2026.12.1.43",
+              "com.docker.compose.project": "eh-dockmanager",
+              "com.docker.compose.image": "sha256:oldimage000"
+            },
+            "User": "64198",
+            "WorkingDir": "/app",
+            "Cmd": null,
+            "Entrypoint": ["/app/eh.DockManager.Server"]
+          },
+          "HostConfig": {
+            "Binds": ["/var/run/docker.sock:/var/run/docker.sock:ro", "./data:/data"],
+            "RestartPolicy": { "Name": "unless-stopped" }
+          }
+        }
+        """);
+        using var newImageDoc = JsonDocument.Parse("""
+        {
+          "Id": "sha256:newimage999",
+          "Config": {
+            "Env": ["APP_UID=64198", "DOTNET_VERSION=11.0"],
+            "Labels": {
+              "org.opencontainers.image.version": "2026.12.2.50",
+              "org.opencontainers.image.title": "eh.DockManager"
+            },
+            "User": "64198",
+            "WorkingDir": "/app",
+            "Entrypoint": ["/app/eh.DockManager.Server"],
+            "Healthcheck": { "Test": ["CMD", "/app/eh.DockManager.Server", "--health-probe"] }
+          }
+        }
+        """);
+        var clonedJson = SelfUpdateService.BuildCloneCreateConfig(
+            oldContainerDoc.RootElement, "ehudhazan/dockmanager:latest", newImageDoc.RootElement, "sha256:newimage999");
+        using var clonedDoc = JsonDocument.Parse(clonedJson);
+        var clonedLabels = clonedDoc.RootElement.GetProperty("Labels");
+        Assert(clonedLabels.GetProperty("org.opencontainers.image.version").GetString() == "2026.12.2.50",
+            "P10.3: org.opencontainers.image.version must match the newly pulled image");
+        Assert(clonedLabels.GetProperty("com.docker.compose.image").GetString() == "sha256:newimage999",
+            "P12.6: com.docker.compose.image must update to the new image ID");
+        Assert(clonedLabels.GetProperty("com.docker.compose.project").GetString() == "eh-dockmanager",
+            "User/compose project label must be preserved");
+        var clonedEnv = clonedDoc.RootElement.GetProperty("Env").EnumerateArray().Select(e => e.GetString()).ToList();
+        Assert(clonedEnv.Contains("EHDM_PORTAL_DOMAIN=home.lan") && clonedEnv.Contains("DOTNET_VERSION=11.0"),
+            "Merged Env must keep user overrides and adopt new image env vars");
+        Assert(clonedDoc.RootElement.TryGetProperty("Healthcheck", out _),
+            "P12.6: Healthcheck from newly pulled image must be applied");
+
+        // (c) P12.1, P12.2, P12.3, P12.4, P12.7, P8.13 via live McpServer
+        var proxyProvider = new DynamicProxyConfigProvider();
+        var cfgR4 = new ConfigurationBuilder().Build();
+        var portalCfg = new PortalProxyConfigurator(store, proxyProvider, cfgR4,
+            loggerFactory.CreateLogger<PortalProxyConfigurator>(), dockerFactory);
+        var kube = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var notifier = new WebhookNotifier(store, new ServiceCollection().AddHttpClient().BuildServiceProvider().GetRequiredService<IHttpClientFactory>(),
+            vault, loggerFactory.CreateLogger<WebhookNotifier>());
+        var wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp = new McpServer(compose, parser, new ComposeSchemaValidator(), dockerFactory,
+            kube, store, portalCfg, null!, certs, vault, notifier, wol, loggerFactory.CreateLogger<McpServer>());
+        var fullKey = new McpApiKey { Id = 1, Name = "rev4-key", Scopes = "*:*", Enabled = true };
+
+        async Task<JsonNode?> CallRev4(string json)
+        {
+            using var d = JsonDocument.Parse(json);
+            return await mcp.HandleAsync(d.RootElement, fullKey, CancellationToken.None);
+        }
+
+        // tools/list assertions: P8.13 (test_oidc_provider, test_saml_sp), P12.2 (hostId), P12.3 (create_container), P12.7 (deprecated alias)
+        var listResp = await CallRev4("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""");
+        var toolsArr = listResp!["result"]!["tools"]!.AsArray();
+        var toolMap = toolsArr.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!.AsObject());
+        Assert(toolMap.ContainsKey("test_oidc_provider") && toolMap.ContainsKey("test_saml_sp"),
+            "P8.13: test_oidc_provider and test_saml_sp must be registered");
+        foreach (var stackTool in new[] { "get_stack", "delete_stack", "save_stack_secret", "delete_stack_secret" })
+            Assert(toolMap[stackTool]["inputSchema"]!["properties"]!["hostId"] is not null,
+                $"P12.2: {stackTool} must advertise optional hostId");
+        var createProps = toolMap["create_container"]["inputSchema"]!["properties"]!.AsObject();
+        foreach (var f in new[] { "volumes", "networks", "labels", "devices", "privileged", "memoryLimitMb", "cpuLimit", "healthcheck" })
+            Assert(createProps.ContainsKey(f), $"P12.3: create_container must advertise {f}");
+        Assert(toolMap["get_settings"]["description"]!.GetValue<string>().Contains("Deprecated alias", StringComparison.OrdinalIgnoreCase),
+            "P12.7: get_settings must be documented as deprecated alias");
+
+        // P12.1: list_portal_apps round-trip fields
+        await CallRev4("""
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"save_portal_app","arguments":{
+          "subdomain":"rt-app","name":"RoundTrip","category":"Tools","icon":"https://example.com/i.png",
+          "auth":"Sso","autoscale":"Idle15m","targetPort":8080,"targetScheme":"https",
+          "expectedHost":"rt.internal","ignoreSslErrors":true,"containerName":"rt-ctr",
+          "hidden":false,"disableOpen":true,"sortOrder":42
+        }}}
+        """);
+        var appsResp = await CallRev4("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_portal_apps","arguments":{"filter":"rt-app"}}}""");
+        var appsJson = appsResp!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        using var appsDoc = JsonDocument.Parse(appsJson);
+        var appsRoot = appsDoc.RootElement.ValueKind == JsonValueKind.Array
+            ? appsDoc.RootElement
+            : appsDoc.RootElement.GetProperty("items");
+        var rtItem = appsRoot.EnumerateArray().First(x => x.GetProperty("subdomain").GetString() == "rt-app");
+        Assert(rtItem.GetProperty("targetPort").GetInt32() == 8080
+            && rtItem.GetProperty("targetScheme").GetString() == "https"
+            && rtItem.GetProperty("expectedHost").GetString() == "rt.internal"
+            && rtItem.GetProperty("ignoreSslErrors").GetBoolean()
+            && rtItem.GetProperty("containerName").GetString() == "rt-ctr"
+            && rtItem.GetProperty("icon").GetString() == "https://example.com/i.png"
+            && rtItem.GetProperty("disableOpen").GetBoolean()
+            && rtItem.GetProperty("sortOrder").GetInt32() == 42,
+            "P12.1: list_portal_apps must return every field save_portal_app writes");
+
+        // P12.4: delete_portal_app without confirm -> dry run, no audit row, resource still exists
+        var auditBefore = (await store.GetAuditLogsAsync(500)).Count;
+        var dryDelPortal = await CallRev4("""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete_portal_app","arguments":{"subdomain":"rt-app"}}}""");
+        Assert(dryDelPortal!["result"]!["content"]![0]!["text"]!.GetValue<string>().Contains("\"dryRun\":true"),
+            "P12.4: delete_portal_app without confirm must return dryRun:true");
+        Assert((await store.GetAuditLogsAsync(500)).Count == auditBefore,
+            "P12.4: dry-run delete must not write an audit row");
+        Assert(await store.GetPortalAppBySubdomainAsync("rt-app") is not null,
+            "P12.4: dry-run delete must not remove the portal app");
+
+        // With confirm: true -> actually deletes
+        await CallRev4("""{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"delete_portal_app","arguments":{"subdomain":"rt-app","confirm":true}}}""");
+        Assert(await store.GetPortalAppBySubdomainAsync("rt-app") is null,
+            "P12.4: delete_portal_app with confirm:true must delete the app");
+
+        // P12.2: get_stack with invalid hostId returns -32602
+        var badHostStack = await CallRev4("""{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_stack","arguments":{"name":"any","hostId":99999}}}""");
+        Assert(badHostStack!["error"]!["code"]!.GetValue<int>() == -32602,
+            "P12.2: get_stack with unknown hostId must return -32602");
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

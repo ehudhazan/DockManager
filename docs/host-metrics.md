@@ -48,9 +48,10 @@ On hosts running **Snap-packaged Docker** (`snap install docker`), the container
 DockManager verifies every mount row's `st_dev` (`major:minor`) against `/host/proc/1/mountinfo` before calling `statvfs`:
 
 * It first probes `/host/proc/1/root/<mountpoint>` (host mount namespace), then falls back to `/host/<mountpoint>`.
-* If neither path's `st_dev` matches `mountinfo` (for example, when unprivileged uid `64198` cannot traverse `/host/proc/1/root` and the bind does not carry submounts), the row reports `usage: null` with a plain reason (`submount not visible through bind`) instead of fabricating numbers or firing false alerts.
+* When those bind probes fail `st_dev` verification on Snap-packaged Docker, DockManager automatically falls back to a short-lived `--host-stat` helper container (`--pid=host --privileged --read-only --network=none`) running its own image via the Docker socket (results cached 30 s, error backoff 60 s). This measures `/proc/1/root/<mountpoint>` inside the host mount namespace while still verifying `st_dev` against `mountinfo`. Set `EHDM_HOST_MOUNT_HELPER=false` to disable the helper and keep `usage: null` + reason.
+* If both bind probes and the helper are unavailable or denied, the row reports `usage: null` with a plain reason (`submount not visible through bind`) instead of fabricating numbers or firing false alerts.
 * Read-only filesystems and `squashfs` never trigger `Warn`/`Crit` alerts, and filesystems without inodes (such as `vfat` on `/boot/efi`) report `null` inodes rather than `0%`.
-* **Full-fidelity path:** For full submount visibility on Snap Docker hosts (or remote hosts), deploy DockManager's built-in host agent (`--agent`) directly on the host, or use standard `docker-ce` (`apt`) instead of Snap.
+* **Agent alternative:** For remote hosts or environments where `--pid=host` helper containers are disallowed, deploy DockManager's built-in host agent (`--agent`) directly on the host, or use standard `docker-ce` (`apt`) instead of Snap.
 
 ## `pid: host` is NOT required
 

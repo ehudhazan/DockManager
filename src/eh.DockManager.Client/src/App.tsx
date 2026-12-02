@@ -28,6 +28,7 @@ import {
   Expand,
   MetricRow,
   NetworkPair,
+  PortalAppIcon,
   RefreshControl,
   TrafficChart,
   counterRate,
@@ -43,13 +44,14 @@ import {
 } from './ui';
 import type { Notify, OpenTerminal } from './ui';
 import { lintEnums, mergeIssues, type YamlIssue } from './yaml';
-import { downloadTextFile, formatPullEvent, isSensitiveEnvKey, parseAnsiSegments } from './utils';
+import { downloadTextFile, exceededDragThreshold, formatPullEvent, getPortalOpenMeta, isSensitiveEnvKey, parseAnsiSegments } from './utils';
 import type {
   AcmeSettings,
   AuditLogEntry,
   CertificateInfo,
   ContainerNetworkHistory,
   CveFinding,
+  CveScanResult,
   DashboardContainerInfo,
   DashboardResponse,
   ExtendedContainerMetric,
@@ -2102,6 +2104,8 @@ function PortalCard({
   const [dragOver, setDragOver] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [iconFailed, setIconFailed] = useState(false);
+  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const dragMovedRef = useRef(false);
 
   useEffect(() => {
     setIconFailed(false);
@@ -2113,13 +2117,28 @@ function PortalCard({
   const stateBadge = app.containerState
     ? (app.containerState.toLowerCase() === 'exited' && app.autoscale !== 'None' ? 'sleeping' : app.containerState)
     : null;
-  const openHref = !app.self && !app.disableOpen && app.url && /^https?:\/\//i.test(app.url) ? app.url : undefined;
+  const { openHref, disabledTitle } = getPortalOpenMeta(app);
 
   return (
     <div
       draggable={canEdit}
-      onDragStart={canEdit ? onDragStart : undefined}
-      onDragEnd={canEdit ? () => { setDragOver(false); onDragEnd?.(); } : undefined}
+      onPointerDown={(e) => {
+        pointerStartRef.current = { x: e.clientX, y: e.clientY };
+        dragMovedRef.current = false;
+      }}
+      onPointerMove={(e) => {
+        if (exceededDragThreshold(pointerStartRef.current, { x: e.clientX, y: e.clientY })) {
+          dragMovedRef.current = true;
+        }
+      }}
+      onPointerUp={() => { pointerStartRef.current = null; }}
+      onPointerCancel={() => { pointerStartRef.current = null; }}
+      onDragStart={canEdit ? () => { dragMovedRef.current = true; onDragStart?.(); } : undefined}
+      onDragEnd={canEdit ? () => {
+        setDragOver(false);
+        onDragEnd?.();
+        setTimeout(() => { dragMovedRef.current = false; }, 0);
+      } : undefined}
       onDragOver={canEdit ? (e) => { e.preventDefault(); setDragOver(true); } : undefined}
       onDragLeave={canEdit ? () => setDragOver(false) : undefined}
       onDrop={canEdit ? (e) => { e.preventDefault(); setDragOver(false); onDropOn?.(); } : undefined}
@@ -2137,11 +2156,21 @@ function PortalCard({
           : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_5rem]'
       )}>
         <div className="flex min-w-0 flex-1 basis-[10rem] items-center gap-3 xl:basis-auto">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base">
-            {!iconFailed
-              ? <img src={iconSrc} alt="" className="h-5 w-5 object-contain" onError={() => setIconFailed(true)} />
-              : app.name.slice(0, 1).toUpperCase()}
-          </div>
+          <PortalAppIcon
+            name={app.name}
+            iconSrc={iconSrc}
+            iconFailed={iconFailed}
+            onIconError={() => setIconFailed(true)}
+            openHref={openHref}
+            disabledTitle={disabledTitle}
+            shouldSuppressClick={() => {
+              if (dragMovedRef.current) {
+                dragMovedRef.current = false;
+                return true;
+              }
+              return false;
+            }}
+          />
           <button
             type="button"
             onClick={() => setMoreOpen((v) => !v)}
@@ -2196,7 +2225,7 @@ function PortalCard({
               type="button"
               className="btn-primary min-h-0 shrink-0 p-1.5 text-xs"
               disabled
-              title={app.self ? 'Current app' : app.disableOpen ? 'Open is disabled for this app' : `Open ${app.name}`}
+              title={disabledTitle}
               aria-label={`Open ${app.name}`}
             >
               <Icon name="externalLink" className="h-3.5 w-3.5" />
@@ -2791,6 +2820,7 @@ function DashboardView({
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [cves, setCves] = useState<(CveFinding & { containerName?: string })[]>([]);
+  const [cveNote, setCveNote] = useState<{ tone: 'info' | 'warn' | 'ok'; text: string } | null>(null);
   const [scanTargetId, setScanTargetId] = useState<string>('');
   const [scanning, setScanning] = useState(false);
   const [scanLabel, setScanLabel] = useState('');
@@ -2868,9 +2898,23 @@ function DashboardView({
     setScanning(true);
     setScanLabel(target.name);
     try {
-      const findings = await api.cveScan(target.id, activeHost);
-      setCves(findings.map((f) => ({ ...f, containerName: target.name })));
-      notify(`${findings.length} finding${findings.length === 1 ? '' : 's'} in ${target.name}`, findings.length ? 'error' : 'success');
+      const res = await api.cveScan(target.id, activeHost);
+      setCves(res.findings.map((f) => ({ ...f, containerName: target.name })));
+      if (!res.inventoryFound) {
+        const msg = `${target.name}: not scannable — ${res.reason ?? 'no supported package database found.'}`;
+        setCveNote({ tone: 'warn', text: msg });
+        notify(msg, 'info');
+      } else if (res.reason) {
+        const msg = `${target.name}: scan incomplete — ${res.reason}`;
+        setCveNote({ tone: 'warn', text: msg });
+        notify(msg, 'error');
+      } else {
+        setCveNote({
+          tone: res.findings.length ? 'warn' : 'ok',
+          text: `${target.name}: ${res.findings.length} finding${res.findings.length === 1 ? '' : 's'} across ${res.packagesScanned} ${res.ecosystem ?? ''} package${res.packagesScanned === 1 ? '' : 's'}.`
+        });
+        notify(`${res.findings.length} finding${res.findings.length === 1 ? '' : 's'} in ${target.name} (${res.packagesScanned} pkgs)`, res.findings.length ? 'error' : 'success');
+      }
     } catch (error) {
       notify((error as Error).message, 'error');
     } finally {
@@ -2887,12 +2931,19 @@ function DashboardView({
     setScanning(true);
     const all: (CveFinding & { containerName?: string })[] = [];
     let failed = 0;
+    let unscannable = 0;
+    let scannedPackages = 0;
     for (let idx = 0; idx < runningContainers.length; idx += 1) {
       const target = runningContainers[idx];
       setScanLabel(`${idx + 1}/${runningContainers.length} · ${target.name}`);
       try {
-        const findings = await api.cveScan(target.id, activeHost);
-        all.push(...findings.map((f) => ({ ...f, containerName: target.name })));
+        const res = await api.cveScan(target.id, activeHost);
+        if (!res.inventoryFound) {
+          unscannable += 1;
+        } else {
+          scannedPackages += res.packagesScanned;
+          all.push(...res.findings.map((f) => ({ ...f, containerName: target.name })));
+        }
       } catch {
         failed += 1;
       }
@@ -2900,10 +2951,12 @@ function DashboardView({
     setCves(all);
     setScanning(false);
     setScanLabel('');
-    notify(
-      `Scanned ${runningContainers.length} container${runningContainers.length === 1 ? '' : 's'}: ${all.length} findings${failed ? ` (${failed} skipped)` : ''}`,
-      all.length > 0 ? 'error' : 'success'
-    );
+    const scannableCount = runningContainers.length - unscannable - failed;
+    const summary = scannableCount === 0
+      ? `0 of ${runningContainers.length} containers scannable (no dpkg/apk inventory found${failed ? `, ${failed} failed` : ''}).`
+      : `Scanned ${scannableCount}/${runningContainers.length} container${runningContainers.length === 1 ? '' : 's'} (${scannedPackages} pkgs): ${all.length} findings${unscannable ? ` · ${unscannable} not scannable` : ''}${failed ? ` · ${failed} failed` : ''}.`;
+    setCveNote({ tone: all.length > 0 || scannableCount === 0 || unscannable > 0 ? 'warn' : 'ok', text: summary });
+    notify(summary, all.length > 0 ? 'error' : scannableCount === 0 ? 'info' : 'success');
   };
 
   if (!isAdmin) {
@@ -3243,6 +3296,16 @@ function DashboardView({
           }
         >
           <div className="max-h-80 space-y-1 overflow-y-auto text-xs">
+            {cveNote && (
+              <div className={classNames(
+                'mb-2 rounded-lg border px-2.5 py-1.5 text-xs',
+                cveNote.tone === 'ok'
+                  ? 'border-emerald-800/60 bg-emerald-950/30 text-emerald-200'
+                  : 'border-amber-800/60 bg-amber-950/30 text-amber-200'
+              )}>
+                {cveNote.text}
+              </div>
+            )}
             {cves.map((cve, idx) => (
               <div key={`${cve.containerName ?? ''}-${cve.id}-${cve.package}-${idx}`} className="flex flex-wrap items-center gap-2 border-b border-ink-800/60 py-1">
                 {cve.containerName && <span className="badge border border-ink-700 bg-ink-800 text-[10px] text-slate-300">{cve.containerName}</span>}
@@ -3251,7 +3314,7 @@ function DashboardView({
                 <span className="text-slate-400">{cve.version}</span>
               </div>
             ))}
-            {cves.length === 0 && <div className="py-6 text-center text-slate-400">Pick a container or run Scan all to check OSV.dev.</div>}
+            {cves.length === 0 && !cveNote && <div className="py-6 text-center text-slate-400">Pick a container or run Scan all to check OSV.dev.</div>}
           </div>
         </Section>
     </div>
@@ -6591,7 +6654,7 @@ function ContainerInspector({
   const [uploadingFile, setUploadingFile] = useState(false);
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
   const [exportModal, setExportModal] = useState<{ yaml: string; name: string; saving: boolean } | null>(null);
-  const [cves, setCves] = useState<CveFinding[]>([]);
+  const [cveResult, setCveResult] = useState<CveScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
   const [logTimestamps, setLogTimestamps] = usePersistentState<boolean>('ehdm.logs.timestamps', true);
 
@@ -6609,7 +6672,7 @@ function ContainerInspector({
   useEffect(() => {
     setInspectData(null);
     setRevealedEnv(new Set());
-    setCves([]);
+    setCveResult(null);
     setFilesLoaded(false);
     setEntries([]);
     setPath('/');
@@ -6925,9 +6988,15 @@ function ContainerInspector({
               <button className="btn-ghost w-full" disabled={scanning} onClick={async () => {
                 setScanning(true);
                 try {
-                  const found = await api.cveScan(id, hostId);
-                  setCves(found);
-                  notify(`${found.length} CVE finding${found.length === 1 ? '' : 's'}`, found.length ? 'error' : 'success');
+                  const res = await api.cveScan(id, hostId);
+                  setCveResult(res);
+                  if (!res.inventoryFound) {
+                    notify(`Not scannable: ${res.reason ?? 'no dpkg/apk inventory found.'}`, 'info');
+                  } else if (res.reason) {
+                    notify(res.reason, 'error');
+                  } else {
+                    notify(`${res.findings.length} CVE finding${res.findings.length === 1 ? '' : 's'} (${res.packagesScanned} pkgs)`, res.findings.length ? 'error' : 'success');
+                  }
                 } catch (error) {
                   notify((error as Error).message, 'error');
                 } finally {
@@ -6936,7 +7005,22 @@ function ContainerInspector({
               }}>
                 <Icon name="shieldCheck" className="h-4 w-4" /> {scanning ? 'Scanning…' : 'Run agentless CVE scan (OSV.dev)'}
               </button>
-              {cves.map((cve) => (
+              {cveResult && !cveResult.inventoryFound && (
+                <Callout tone="warn" title="Not scannable">
+                  {cveResult.reason ?? 'No supported package database found (distroless or unsupported image).'}
+                </Callout>
+              )}
+              {cveResult && cveResult.inventoryFound && cveResult.reason && (
+                <Callout tone="warn" title="Scan incomplete">
+                  {cveResult.reason}
+                </Callout>
+              )}
+              {cveResult && cveResult.inventoryFound && !cveResult.reason && cveResult.findings.length === 0 && (
+                <Callout tone="ok" title="No known vulnerabilities">
+                  Scanned {cveResult.packagesScanned} {cveResult.ecosystem ?? ''} package{cveResult.packagesScanned === 1 ? '' : 's'} via OSV.dev.
+                </Callout>
+              )}
+              {(cveResult?.findings ?? []).map((cve) => (
                 <div key={cve.id + cve.package} className="rounded border border-red-900/50 bg-red-950/30 p-2 text-xs">
                   <span className="font-semibold text-red-300">{cve.id}</span> · {cve.package} <span className="text-slate-400">{cve.version}</span>
                   {cve.summary && <div className="mt-0.5 text-[11px] text-slate-300">{cve.summary}</div>}
@@ -9492,7 +9576,7 @@ const MCP_RESOURCES: { key: string; label: string; hint: string; actions: McpAct
   { key: 'host', label: 'Docker hosts', hint: 'List hosts, metrics, alerts, alert rules, test connectivity, Wake-on-LAN and delete remote hosts.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'cluster', label: 'Kubernetes', hint: 'Namespaces, pods, deployments, services, scale, restart, apply manifests and deletes.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'webhook', label: 'Webhooks', hint: 'Notification targets.', actions: ['list', 'write', 'delete'] },
-  { key: 'portal', label: 'Portal apps', hint: 'List, edit, hide, reorder, proxy logs (read/clear), delete and rediscover published apps.', actions: ['list', 'read', 'write', 'delete'] },
+  { key: 'portal', label: 'Portal apps', hint: 'List, edit, hide, reorder, read proxy logs, delete and rediscover published apps.', actions: ['list', 'read', 'write', 'delete'] },
   { key: 'user', label: 'Users', hint: 'Non-admin user management (list, pending, create, update, disable only — cannot activate, approve or delete users; Admin accounts are protected).', actions: ['list', 'read', 'write'] },
   { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update and certificate regeneration.', actions: ['read', 'write'] },
   { key: 'audit', label: 'Audit & events', hint: 'Read the activity log and event history.', actions: ['list', 'read'] },

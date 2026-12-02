@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Models;
 
@@ -164,6 +165,13 @@ public readonly record struct StatVfsResult(
     bool Ok, ulong BlockSize, ulong Blocks, ulong BlocksFree, ulong BlocksAvail,
     ulong Files, ulong FilesFree, ulong FsId, ulong Flags, int Errno);
 
+/// <summary>Serialized mount probe output emitted by <c>--host-stat</c> (P7.2 Candidate B).</summary>
+public sealed record HostMountStatProbe(
+    string MountPoint,
+    bool DevOk, uint Major, uint Minor, int DevErrno,
+    bool VfsOk, ulong BlockSize, ulong Blocks, ulong BlocksFree, ulong BlocksAvail,
+    ulong Files, ulong FilesFree, ulong FsId, ulong Flags, int VfsErrno);
+
 /// <summary>Parses Linux <c>/proc</c> and <c>/sys</c> filesystems for host-wide and host-root-scoped metrics.</summary>
 public sealed class LinuxProcHostSource : IHostMetricsSource
 {
@@ -172,6 +180,7 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     private readonly ILogger? _log;
     private readonly Func<string, StatDevResult> _statDev;
     private readonly Func<string, StatVfsResult> _statVfs;
+    private readonly Func<IReadOnlyList<string>, (IReadOnlyDictionary<string, HostMountStatProbe>? Results, string? Error)>? _mountHelper;
     private readonly ProcDeltaState _delta = new();
     private readonly object _gate = new();
 
@@ -180,13 +189,45 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         bool? isDirectHost = null,
         ILogger? log = null,
         Func<string, StatDevResult>? statDev = null,
-        Func<string, StatVfsResult>? statVfs = null)
+        Func<string, StatVfsResult>? statVfs = null,
+        Func<IReadOnlyList<string>, (IReadOnlyDictionary<string, HostMountStatProbe>? Results, string? Error)>? mountHelper = null)
     {
         _hostRoot = string.IsNullOrWhiteSpace(hostRoot) ? null : hostRoot.TrimEnd('/');
         _isDirectHost = isDirectHost ?? DetectDirectHost();
         _log = log;
         _statDev = statDev ?? DefaultStatDev;
         _statVfs = statVfs ?? DefaultStatVfs;
+        _mountHelper = mountHelper;
+    }
+
+    /// <summary>
+    /// Probes <paramref name="mountPoints"/> under <paramref name="rootPrefix"/> (default <c>/proc/1/root</c>)
+    /// using <c>statx</c> + <c>statvfs</c> and returns a JSON array of <see cref="HostMountStatProbe"/>.
+    /// Executed by the short-lived <c>--host-stat</c> helper container when Snap Docker hides host submounts.
+    /// </summary>
+    public static string ProbeHostMountsJson(
+        IReadOnlyList<string> mountPoints,
+        string rootPrefix = "/proc/1/root",
+        Func<string, StatDevResult>? statDev = null,
+        Func<string, StatVfsResult>? statVfs = null)
+    {
+        var devFn = statDev ?? DefaultStatDev;
+        var vfsFn = statVfs ?? DefaultStatVfs;
+        var prefix = rootPrefix.TrimEnd('/');
+        var results = new List<HostMountStatProbe>(mountPoints.Count);
+        foreach (var rawMp in mountPoints)
+        {
+            if (string.IsNullOrWhiteSpace(rawMp)) continue;
+            var mp = rawMp.StartsWith('/') ? rawMp : "/" + rawMp;
+            var probePath = mp == "/" ? prefix : $"{prefix}/{mp.TrimStart('/')}";
+            var dev = devFn(probePath);
+            var vfs = dev.Ok ? vfsFn(probePath) : new StatVfsResult(false, 0, 0, 0, 0, 0, 0, 0, 0, dev.Errno);
+            results.Add(new HostMountStatProbe(
+                mp, dev.Ok, dev.Major, dev.Minor, dev.Errno,
+                vfs.Ok, vfs.BlockSize, vfs.Blocks, vfs.BlocksFree, vfs.BlocksAvail,
+                vfs.Files, vfs.FilesFree, vfs.FsId, vfs.Flags, vfs.Errno));
+        }
+        return JsonSerializer.Serialize(results, new JsonSerializerOptions(JsonSerializerDefaults.Web));
     }
 
     public string SourceKind => _isDirectHost ? "DirectProc" : (_hostRoot is not null ? "HostRoot" : "ContainerFallback");
@@ -869,62 +910,151 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                         break;
                     }
 
-                    if (vfs.Blocks == 0)
+                    var resolvedSample = BuildResolvedMountSample(entry, isReadOnly, actualDev, vfs, candidatePath);
+                    if (resolvedSample is null)
                     {
                         failureReason = "statvfs reported 0 blocks";
                         break;
                     }
-
-                    var ro = isReadOnly || (vfs.Flags & ST_RDONLY) != 0;
-                    var size = (long)(vfs.Blocks * vfs.BlockSize);
-                    var avail = (long)(vfs.BlocksAvail * vfs.BlockSize);
-                    var free = (long)(vfs.BlocksFree * vfs.BlockSize);
-                    var used = Math.Max(0, size - free);
-                    var denom = used + avail;
-                    var usedPct = denom > 0 ? Math.Round(used * 100.0 / denom, 2) : 0;
-
-                    long? inodesTotal = null;
-                    long? inodesUsed = null;
-                    double? inodePct = null;
-                    if (vfs.Files > 0)
-                    {
-                        inodesTotal = (long)vfs.Files;
-                        inodesUsed = (long)(vfs.Files >= vfs.FilesFree ? vfs.Files - vfs.FilesFree : 0);
-                        inodePct = Math.Round(inodesUsed.Value * 100.0 / vfs.Files, 2);
-                    }
-
-                    var fsId = vfs.FsId != 0 ? $"0x{vfs.FsId:x}" : actualDev;
-                    var identityVerified = !string.IsNullOrEmpty(entry.MajorMinor) || _isDirectHost;
-
-                    _log?.LogDebug(
-                        "Mount {MountPoint}: resolved={Candidate} st_dev={Actual} expected={Expected} f_fsid={FsId} ro={ReadOnly}",
-                        entry.MountPoint, candidatePath, actualDev, entry.MajorMinor, fsId, ro);
-
-                    var usage = new HostMountUsage(size, used, avail, usedPct, inodesTotal, inodesUsed, inodePct, fsId);
-                    var canAlert = identityVerified && !ro && !string.Equals(entry.FsType, "squashfs", StringComparison.OrdinalIgnoreCase);
-
-                    resolved = new HostMountSample(
-                        entry.MountPoint, entry.Source, entry.FsType,
-                        size, used, avail, usedPct, inodePct,
-                        canAlert && usedPct >= 85, canAlert && usedPct >= 92,
-                        entry.Options, entry.MajorMinor,
-                        usage, UsageReason: null,
-                        FsId: fsId, IdentityVerified: identityVerified, ReadOnly: ro);
+                    resolved = resolvedSample;
                     break;
                 }
 
-                list.Add(resolved ?? new HostMountSample(
-                    entry.MountPoint, entry.Source, entry.FsType,
-                    SizeBytes: null, UsedBytes: null, AvailBytes: null,
-                    UsedPercent: null, InodePercent: null,
-                    Warn: false, Crit: false,
-                    Options: entry.Options, MajorMinor: entry.MajorMinor,
-                    Usage: null, UsageReason: failureReason ?? "submount not visible through bind",
-                    FsId: null, IdentityVerified: false, ReadOnly: isReadOnly));
+                if (resolved is not null)
+                {
+                    list.Add(resolved);
+                }
+                else
+                {
+                    list.Add(new HostMountSample(
+                        entry.MountPoint, entry.Source, entry.FsType,
+                        SizeBytes: null, UsedBytes: null, AvailBytes: null,
+                        UsedPercent: null, InodePercent: null,
+                        Warn: false, Crit: false,
+                        Options: entry.Options, MajorMinor: entry.MajorMinor,
+                        Usage: null, UsageReason: failureReason ?? "submount not visible through bind",
+                        FsId: null, IdentityVerified: false, ReadOnly: isReadOnly));
+                }
             }
+
+            // P7.2 Candidate B: when HostRoot bind probes fail st_dev verification (e.g. Snap Docker),
+            // query the host mount namespace through the short-lived --host-stat helper container.
+            if (!_isDirectHost && _mountHelper is not null)
+            {
+                var unresolvedIndices = new List<int>();
+                var unresolvedPaths = new List<string>();
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].Usage is null)
+                    {
+                        unresolvedIndices.Add(i);
+                        unresolvedPaths.Add(parsed[i].MountPoint);
+                    }
+                }
+
+                if (unresolvedPaths.Count > 0)
+                {
+                    var (helperResults, helperError) = _mountHelper(unresolvedPaths);
+                    foreach (var idx in unresolvedIndices)
+                    {
+                        var entry = parsed[idx];
+                        var current = list[idx];
+                        if (helperResults is not null && helperResults.TryGetValue(entry.MountPoint, out var probe))
+                        {
+                            if (!probe.DevOk)
+                            {
+                                list[idx] = current with
+                                {
+                                    UsageReason = $"{current.UsageReason}; host-namespace helper statx failed (errno {probe.DevErrno})"
+                                };
+                                continue;
+                            }
+
+                            var actualDev = $"{probe.Major}:{probe.Minor}";
+                            if (!string.IsNullOrEmpty(entry.MajorMinor)
+                                && !string.Equals(actualDev, entry.MajorMinor, StringComparison.Ordinal))
+                            {
+                                list[idx] = current with
+                                {
+                                    UsageReason = $"{current.UsageReason}; host-namespace helper st_dev mismatch (expected {entry.MajorMinor}, saw {actualDev})"
+                                };
+                                continue;
+                            }
+
+                            if (!probe.VfsOk)
+                            {
+                                list[idx] = current with
+                                {
+                                    UsageReason = $"{current.UsageReason}; host-namespace helper statvfs failed (errno {probe.VfsErrno})"
+                                };
+                                continue;
+                            }
+
+                            var vfs = new StatVfsResult(
+                                true, probe.BlockSize, probe.Blocks, probe.BlocksFree, probe.BlocksAvail,
+                                probe.Files, probe.FilesFree, probe.FsId, probe.Flags, 0);
+                            var resolvedByHelper = BuildResolvedMountSample(
+                                entry, current.ReadOnly, actualDev, vfs, $"nsenter:/proc/1/root{entry.MountPoint}");
+                            if (resolvedByHelper is not null)
+                                list[idx] = resolvedByHelper;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(helperError))
+                        {
+                            list[idx] = current with
+                            {
+                                UsageReason = $"{current.UsageReason}; {helperError}"
+                            };
+                        }
+                    }
+                }
+            }
+
             return list;
         }
         catch { return null; }
+    }
+
+    private HostMountSample? BuildResolvedMountSample(
+        ParsedMountEntry entry, bool isReadOnly, string actualDev, StatVfsResult vfs, string resolvedPath)
+    {
+        if (vfs.Blocks == 0)
+            return null;
+
+        var ro = isReadOnly || (vfs.Flags & ST_RDONLY) != 0;
+        var size = (long)(vfs.Blocks * vfs.BlockSize);
+        var avail = (long)(vfs.BlocksAvail * vfs.BlockSize);
+        var free = (long)(vfs.BlocksFree * vfs.BlockSize);
+        var used = Math.Max(0, size - free);
+        var denom = used + avail;
+        var usedPct = denom > 0 ? Math.Round(used * 100.0 / denom, 2) : 0;
+
+        long? inodesTotal = null;
+        long? inodesUsed = null;
+        double? inodePct = null;
+        if (vfs.Files > 0)
+        {
+            inodesTotal = (long)vfs.Files;
+            inodesUsed = (long)(vfs.Files >= vfs.FilesFree ? vfs.Files - vfs.FilesFree : 0);
+            inodePct = Math.Round(inodesUsed.Value * 100.0 / vfs.Files, 2);
+        }
+
+        var fsId = vfs.FsId != 0 ? $"0x{vfs.FsId:x}" : actualDev;
+        var identityVerified = !string.IsNullOrEmpty(entry.MajorMinor) || _isDirectHost;
+
+        _log?.LogDebug(
+            "Mount {MountPoint}: resolved={Candidate} st_dev={Actual} expected={Expected} f_fsid={FsId} ro={ReadOnly}",
+            entry.MountPoint, resolvedPath, actualDev, entry.MajorMinor, fsId, ro);
+
+        var usage = new HostMountUsage(size, used, avail, usedPct, inodesTotal, inodesUsed, inodePct, fsId);
+        var canAlert = identityVerified && !ro && !string.Equals(entry.FsType, "squashfs", StringComparison.OrdinalIgnoreCase);
+
+        return new HostMountSample(
+            entry.MountPoint, entry.Source, entry.FsType,
+            size, used, avail, usedPct, inodePct,
+            canAlert && usedPct >= 85, canAlert && usedPct >= 92,
+            entry.Options, entry.MajorMinor,
+            usage, UsageReason: null,
+            FsId: fsId, IdentityVerified: identityVerified, ReadOnly: ro);
     }
 
     private IReadOnlyList<string> BuildMountProbeCandidates(string mountPoint)
@@ -1248,6 +1378,204 @@ public sealed class AgentHostMetricsSource : IHostMetricsSource
 }
 
 /// <summary>
+/// P7.2 Candidate B: runs DockManager's own image in a short-lived <c>--pid=host --privileged</c> container
+/// (<c>--host-stat &lt;mounts...&gt;</c>) via the local Docker socket when Snap-packaged Docker hides host submounts
+/// from the <c>/host</c> bind. Results are cached for 30 s (errors for 60 s) so 2 s sampling ticks never spam Docker.
+/// Disable with <c>EHDM_HOST_MOUNT_HELPER=false</c>.
+/// </summary>
+public sealed class DockerHostMountHelper
+{
+    private readonly DockerClientFactory _docker;
+    private readonly ILogger _log;
+    private readonly TimeSpan _cacheTtl = TimeSpan.FromSeconds(30);
+    private readonly TimeSpan _errorBackoff = TimeSpan.FromSeconds(60);
+    private readonly object _gate = new();
+    private Dictionary<string, HostMountStatProbe>? _cached;
+    private string? _lastError;
+    private DateTimeOffset _expiresAt = DateTimeOffset.MinValue;
+    private int _refreshRunning;
+    private string? _selfImageId;
+
+    public DockerHostMountHelper(DockerClientFactory docker, ILogger log)
+    {
+        _docker = docker;
+        _log = log;
+    }
+
+    public static bool IsEnabled()
+    {
+        var val = Environment.GetEnvironmentVariable("EHDM_HOST_MOUNT_HELPER");
+        if (string.IsNullOrWhiteSpace(val)) return true;
+        return !val.Trim().Equals("false", StringComparison.OrdinalIgnoreCase)
+               && !val.Trim().Equals("0", StringComparison.OrdinalIgnoreCase)
+               && !val.Trim().Equals("off", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public (IReadOnlyDictionary<string, HostMountStatProbe>? Results, string? Error) Probe(IReadOnlyList<string> mountPoints)
+    {
+        if (!IsEnabled())
+            return (null, "host-namespace helper disabled (EHDM_HOST_MOUNT_HELPER=false)");
+
+        var now = DateTimeOffset.UtcNow;
+        lock (_gate)
+        {
+            if (now < _expiresAt)
+                return (_cached, _lastError);
+        }
+
+        // Kick off an async refresh if one isn't already running; wait briefly on cold start
+        // so the very first boot/API sample can already carry real numbers without blocking 2 s ticks.
+        if (Interlocked.CompareExchange(ref _refreshRunning, 1, 0) == 0)
+        {
+            var refreshTask = Task.Run(() => RefreshAsync(mountPoints));
+            try { refreshTask.Wait(TimeSpan.FromSeconds(4)); }
+            catch { /* refresh continues in background */ }
+        }
+
+        lock (_gate)
+        {
+            return (_cached, _lastError ?? (_cached is null ? "host-namespace helper warming up" : null));
+        }
+    }
+
+    private async Task RefreshAsync(IReadOnlyList<string> mountPoints)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var ct = cts.Token;
+            var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+            var imageId = await ResolveSelfImageAsync(client, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(imageId))
+            {
+                SetError("host-namespace helper unavailable: DockManager container image not detected");
+                return;
+            }
+
+            var cmd = new JsonArray("--host-stat");
+            foreach (var mp in mountPoints.Distinct(StringComparer.Ordinal))
+                cmd.Add(mp);
+
+            var payload = new JsonObject
+            {
+                ["Image"] = imageId,
+                ["Cmd"] = cmd,
+                ["User"] = "0",
+                ["HostConfig"] = new JsonObject
+                {
+                    ["PidMode"] = "host",
+                    ["Privileged"] = true,
+                    ["ReadonlyRootfs"] = true,
+                    ["NetworkMode"] = "none"
+                }
+            };
+
+            var helperName = "eh-dockmanager-mstat-" + Guid.NewGuid().ToString("n")[..8];
+            string? containerId = null;
+            try
+            {
+                containerId = await client.CreateContainerAsync(helperName, payload.ToJsonString(), ct).ConfigureAwait(false);
+                await client.StartContainerAsync(containerId, ct).ConfigureAwait(false);
+                await client.PostRawAsync($"/containers/{Uri.EscapeDataString(containerId)}/wait", "", ct).ConfigureAwait(false);
+
+                await using var logStream = await client.GetLogsStreamAsync(containerId, follow: false, tail: 50, timestamps: false, ct: ct).ConfigureAwait(false);
+                var sb = new StringBuilder();
+                await foreach (var (streamType, data) in DockerStreamDemuxer.DemuxAsync(logStream, ct).ConfigureAwait(false))
+                {
+                    if (streamType == DockerStreamType.Stdout)
+                        sb.Append(Encoding.UTF8.GetString(data));
+                }
+
+                var rawJson = sb.ToString().Trim();
+                var parsed = ParseHelperOutput(rawJson);
+                lock (_gate)
+                {
+                    _cached = parsed;
+                    _lastError = parsed.Count == 0 ? "host-namespace helper returned no mount stats" : null;
+                    _expiresAt = DateTimeOffset.UtcNow + _cacheTtl;
+                }
+            }
+            finally
+            {
+                if (!string.IsNullOrWhiteSpace(containerId))
+                {
+                    try { await client.RemoveContainerAsync(containerId, force: true, volumes: false, CancellationToken.None).ConfigureAwait(false); }
+                    catch { /* best effort cleanup */ }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "Host mount helper probe failed.");
+            SetError($"host-namespace helper denied/failed ({ex.Message})");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _refreshRunning, 0);
+        }
+    }
+
+    public static Dictionary<string, HostMountStatProbe> ParseHelperOutput(string rawJson)
+    {
+        var map = new Dictionary<string, HostMountStatProbe>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(rawJson)) return map;
+        var start = rawJson.IndexOf('[');
+        var end = rawJson.LastIndexOf(']');
+        if (start < 0 || end <= start) return map;
+        var probes = JsonSerializer.Deserialize<List<HostMountStatProbe>>(
+            rawJson[start..(end + 1)], new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        if (probes is null) return map;
+        foreach (var p in probes)
+        {
+            if (!string.IsNullOrWhiteSpace(p.MountPoint))
+                map[p.MountPoint] = p;
+        }
+        return map;
+    }
+
+    private async Task<string?> ResolveSelfImageAsync(DockerSocketClient client, CancellationToken ct)
+    {
+        if (!string.IsNullOrWhiteSpace(_selfImageId))
+            return _selfImageId;
+
+        var candidates = new List<string>();
+        var overrideName = Environment.GetEnvironmentVariable("EHDM_SELF_CONTAINER");
+        if (!string.IsNullOrWhiteSpace(overrideName)) candidates.Add(overrideName.Trim());
+        if (!string.IsNullOrWhiteSpace(Environment.MachineName)) candidates.Add(Environment.MachineName.Trim());
+        candidates.Add("eh-dockmanager");
+
+        foreach (var candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                using var doc = await client.InspectContainerAsync(candidate, ct).ConfigureAwait(false);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("Image", out var imgProp))
+                {
+                    var img = imgProp.GetString();
+                    if (!string.IsNullOrWhiteSpace(img))
+                    {
+                        _selfImageId = img;
+                        return img;
+                    }
+                }
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private void SetError(string err)
+    {
+        lock (_gate)
+        {
+            _lastError = err;
+            _expiresAt = DateTimeOffset.UtcNow + _errorBackoff;
+        }
+    }
+}
+
+/// <summary>
 /// Periodically samples every enabled Docker host (2 s cadence), maintains a 300-sample in-memory ring,
 /// persists 10 s (24 h) and 1 m (7 d) downsampled buckets to SQLite, and evaluates per-host alert rules.
 /// </summary>
@@ -1281,7 +1609,11 @@ public sealed class HostMetricsCollector : BackgroundService
         else if (Directory.Exists("/host/proc"))
             _hostRoot = "/host";
 
-        _localSource = new LinuxProcHostSource(_hostRoot, log: _log);
+        var mountHelper = _hostRoot is not null ? new DockerHostMountHelper(_docker, _log) : null;
+        _localSource = new LinuxProcHostSource(
+            _hostRoot,
+            log: _log,
+            mountHelper: mountHelper is not null ? mountHelper.Probe : null);
         var bootSample = _localSource.SampleAsync(0, CancellationToken.None).GetAwaiter().GetResult();
         RecordSample(0, bootSample);
         var rootLabel = _localSource.SourceKind == "DirectProc" ? "/" : (_hostRoot ?? "none");

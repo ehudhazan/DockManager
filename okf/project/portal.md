@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-30T18:44:00Z }
+generated: { by: opencode/gemini-4-neon, at: 2026-12-02T10:16:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -111,6 +111,7 @@ Order is data-driven by `PortalApp.SortOrder`; `GetPortalAppsAsync` returns
   inside a category is the stored `SortOrder`.
 * `PortalProxyLogService` ([`YarpPortalProxy.cs`](../../src/eh.DockManager.Server/Portal/YarpPortalProxy.cs)) records up to 250 recent reverse-proxy requests per app in memory inside `ServerlessWakeMiddleware`, exposed to admins via `GET`/`DELETE /api/portal/apps/{subdomain}/logs` and a **Proxy logs** modal on each Portal card.
 * `PortalAppIconService` ([`YarpPortalProxy.cs`](../../src/eh.DockManager.Server/Portal/YarpPortalProxy.cs)) serves `GET /api/portal/apps/{subdomain}/icon` (enforcing per-app `PortalAuthMode` and caching hits for 10 minutes), fetching `/favicon.ico` or `<link rel="icon">` from the app's resolved YARP proxy upstream (`TargetScheme`, `TargetPort`, `ExternalUrl`, `ExpectedHost`, `IgnoreSslErrors`), so `PortalCard` defaults to the app's proxy target icon when `Icon` is blank and falls back to the initial letter on 404/error.
+* On `PortalCard`, the 36×36 px app icon (`PortalAppIcon` in [`ui.tsx`](../../src/eh.DockManager.Client/src/ui.tsx)) reuses the single `getPortalOpenMeta` computation (`utils.ts`): when openable it renders as an accessible `<a href={openHref} target="_blank" rel="noopener noreferrer" aria-label="Open …">` with a focus ring, `stopPropagation()` (never toggling card expansion), and pointer-movement/drag click suppression (≥ 4 px threshold); when `self`, `disableOpen`, missing URL, or non-http(s), it stays a non-interactive `<div>` with the same explanatory `title` as the disabled Open button.
 * Because every app is created with `SortOrder = 0`, the pre-existing behaviour was alphabetical
   by name until an admin reorders. To move an app to another group, edit its `Category`.
 

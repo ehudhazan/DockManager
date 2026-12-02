@@ -187,7 +187,9 @@ public sealed class SelfUpdateService
         {
             var root = inspectDoc.RootElement;
             var selfId = root.GetProperty("Id").GetString()!;
-            var cloneConfigJson = BuildCloneCreateConfig(root, imageName);
+            using var newImgDoc = await client.InspectImageAsync(status.LatestImageId, ct).ConfigureAwait(false);
+            JsonElement? newImgRoot = newImgDoc.RootElement.ValueKind == JsonValueKind.Object ? newImgDoc.RootElement : null;
+            var cloneConfigJson = BuildCloneCreateConfig(root, imageName, newImgRoot, status.LatestImageId);
             var cfg = await GetConfigAsync(ct).ConfigureAwait(false);
 
             var updaterName = "eh-dockmanager-updater-" + Guid.NewGuid().ToString("n")[..8];
@@ -258,24 +260,48 @@ public sealed class SelfUpdateService
         }
     }
 
-    /// <summary>Builds a Docker <c>/containers/create</c> payload cloning the inspected container on <paramref name="newImageRef"/>.</summary>
-    public static string BuildCloneCreateConfig(JsonElement inspectRoot, string newImageRef)
+    /// <summary>
+    /// Builds a Docker <c>/containers/create</c> payload cloning the inspected container on <paramref name="newImageRef"/>.
+    /// When <paramref name="newImageInspect"/> is provided (P12.6), image-owned config (<c>Labels</c>, <c>Healthcheck</c>,
+    /// <c>User</c>, <c>WorkingDir</c>, <c>ExposedPorts</c>, <c>Cmd</c>, <c>Entrypoint</c>, and base <c>Env</c>) is taken
+    /// from the newly pulled image rather than carrying stale labels/config from the old container.
+    /// </summary>
+    public static string BuildCloneCreateConfig(
+        JsonElement inspectRoot,
+        string newImageRef,
+        JsonElement? newImageInspect = null,
+        string? newImageId = null)
     {
         var cfg = inspectRoot.GetProperty("Config");
         var hostCfg = inspectRoot.GetProperty("HostConfig");
+        JsonElement? imgCfg = newImageInspect is { ValueKind: JsonValueKind.Object } imgRoot
+                              && imgRoot.TryGetProperty("Config", out var ic)
+                              && ic.ValueKind == JsonValueKind.Object
+            ? ic
+            : null;
 
         var create = new JsonObject
         {
             ["Image"] = newImageRef
         };
 
-        CopyIfPresent(cfg, create, "Env");
-        CopyIfPresent(cfg, create, "Labels");
-        CopyIfPresent(cfg, create, "ExposedPorts");
-        CopyIfPresent(cfg, create, "User");
-        CopyIfPresent(cfg, create, "WorkingDir");
-        CopyIfPresent(cfg, create, "Cmd");
-        CopyIfPresent(cfg, create, "Entrypoint");
+        // Env: start from newly pulled image defaults, then overlay container's runtime env overrides.
+        var mergedEnv = MergeEnvArrays(imgCfg, cfg);
+        if (mergedEnv is not null)
+            create["Env"] = mergedEnv;
+
+        // Labels: keep user/compose labels from the running container, drop stale OCI image labels,
+        // update com.docker.compose.image to the new image ID, and overlay the newly pulled image's labels.
+        var mergedLabels = MergeLabels(imgCfg, cfg, newImageId);
+        if (mergedLabels is not null)
+            create["Labels"] = mergedLabels;
+
+        CopyPreferringImage(imgCfg, cfg, create, "ExposedPorts");
+        CopyPreferringImage(imgCfg, cfg, create, "User");
+        CopyPreferringImage(imgCfg, cfg, create, "WorkingDir");
+        CopyPreferringImage(imgCfg, cfg, create, "Cmd");
+        CopyPreferringImage(imgCfg, cfg, create, "Entrypoint");
+        CopyPreferringImage(imgCfg, cfg, create, "Healthcheck");
 
         var newHost = new JsonObject();
         CopyIfPresent(hostCfg, newHost, "Binds");
@@ -311,6 +337,81 @@ public sealed class SelfUpdateService
         }
 
         return create.ToJsonString();
+    }
+
+    private static void CopyPreferringImage(JsonElement? imgCfg, JsonElement oldCfg, JsonObject target, string key)
+    {
+        if (imgCfg is { ValueKind: JsonValueKind.Object } ic
+            && ic.TryGetProperty(key, out var imgVal)
+            && imgVal.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
+        {
+            target[key] = JsonNode.Parse(imgVal.GetRawText());
+            return;
+        }
+        CopyIfPresent(oldCfg, target, key);
+    }
+
+    private static JsonArray? MergeEnvArrays(JsonElement? imgCfg, JsonElement oldCfg)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var order = new List<string>();
+        void AddEntries(JsonElement source)
+        {
+            if (!source.TryGetProperty("Env", out var envEl) || envEl.ValueKind != JsonValueKind.Array)
+                return;
+            foreach (var item in envEl.EnumerateArray())
+            {
+                var line = item.GetString();
+                if (string.IsNullOrEmpty(line)) continue;
+                var eq = line.IndexOf('=');
+                var key = eq > 0 ? line[..eq] : line;
+                if (!map.ContainsKey(key)) order.Add(key);
+                map[key] = line;
+            }
+        }
+
+        if (imgCfg is { ValueKind: JsonValueKind.Object } ic)
+            AddEntries(ic);
+        AddEntries(oldCfg);
+        if (order.Count == 0) return null;
+
+        var arr = new JsonArray();
+        foreach (var k in order) arr.Add(map[k]);
+        return arr;
+    }
+
+    private static JsonObject? MergeLabels(JsonElement? imgCfg, JsonElement oldCfg, string? newImageId)
+    {
+        var labels = new JsonObject();
+        var hasNewImage = imgCfg is { ValueKind: JsonValueKind.Object };
+
+        if (oldCfg.TryGetProperty("Labels", out var oldLabels) && oldLabels.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in oldLabels.EnumerateObject())
+            {
+                if (hasNewImage && prop.Name.StartsWith("org.opencontainers.image.", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (string.Equals(prop.Name, "com.docker.compose.image", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(newImageId))
+                        labels[prop.Name] = newImageId;
+                    else if (!hasNewImage)
+                        labels[prop.Name] = prop.Value.GetString();
+                    continue;
+                }
+                labels[prop.Name] = prop.Value.GetString();
+            }
+        }
+
+        if (imgCfg is { ValueKind: JsonValueKind.Object } ic
+            && ic.TryGetProperty("Labels", out var newLabels)
+            && newLabels.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in newLabels.EnumerateObject())
+                labels[prop.Name] = prop.Value.GetString();
+        }
+
+        return labels.Count > 0 ? labels : null;
     }
 
     private static string BuildUpdaterConfig(JsonElement inspectRoot, string updaterImage, string targetId,

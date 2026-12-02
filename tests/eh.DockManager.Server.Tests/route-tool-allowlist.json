@@ -3,8 +3,10 @@
   "routeToTool": {
     "GET /api/security/oidc/{provider}": "get_oidc_provider",
     "PUT /api/security/oidc/{provider}": "save_oidc_provider",
+    "POST /api/security/oidc/{provider}/test": "test_oidc_provider",
     "GET /api/security/saml/sp": "get_saml_sp",
     "PUT /api/security/saml/sp": "save_saml_sp",
+    "POST /api/security/saml/sp/test": "test_saml_sp",
     "GET /api/security/saml/idp": "get_saml_idp",
     "PUT /api/security/saml/idp": "save_saml_idp",
     "GET /api/users": "list_users",
@@ -128,7 +130,6 @@
     "PUT /api/portal/apps": "save_portal_app",
     "DELETE /api/portal/apps/{subdomain}": "delete_portal_app",
     "GET /api/portal/apps/{subdomain}/logs": "get_portal_app_logs",
-    "DELETE /api/portal/apps/{subdomain}/logs": "clear_portal_app_logs",
     "POST /api/portal/apps/reorder": "reorder_portal_apps",
     "POST /api/portal/refresh": "refresh_portal",
     "GET /api/portal/available": "list_portal_candidates",
@@ -161,8 +162,6 @@
     "GET /api/auth/saml2/login": "Browser SAML 2.0 SP login redirect (SSO login flow).",
     "POST /api/auth/saml2/acs": "SAML 2.0 SP assertion consumer callback (SSO login flow).",
     "GET /api/saml/idp/metadata": "Public SAML 2.0 IdP XML metadata endpoint (SSO protocol).",
-    "POST /api/security/oidc/{provider}/test": "UI-only OIDC discovery probe button; config managed via save_oidc_provider.",
-    "POST /api/security/saml/sp/test": "UI-only SAML SP metadata probe button; config managed via save_saml_sp.",
     "DELETE /api/users/{id:long}": "User deletion is intentionally excluded from MCP by security policy (MCP may only disable non-admin users).",
     "POST /api/users/{id:long}/approve": "User activation/approval is intentionally excluded from MCP by security policy (MCP may only disable non-admin users).",
     "GET /api/mcp/keys": "MCP API key management is intentionally excluded from MCP by security policy.",
@@ -170,6 +169,7 @@
     "PUT /api/mcp/keys/{id:long}": "MCP API key update is intentionally excluded from MCP by security policy.",
     "POST /api/mcp/keys/{id:long}/rotate": "MCP API key rotation is intentionally excluded from MCP by security policy.",
     "DELETE /api/mcp/keys/{id:long}": "MCP API key revocation is intentionally excluded from MCP by security policy.",
+    "DELETE /api/portal/apps/{subdomain}/logs": "Log deletion/clearing is intentionally excluded from MCP by security policy (MCP logs are read-only).",
     "GET /api/portal/apps/{subdomain}/icon": "Binary favicon proxy for Portal card <img> tags in browser UI.",
     "GET /api/events/stream": "Long-lived browser SSE stream; MCP agents poll get_events instead."
   }

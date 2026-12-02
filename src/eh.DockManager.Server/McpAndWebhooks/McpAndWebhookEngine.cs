@@ -398,11 +398,24 @@ public sealed class McpServer
             case "get_stack":
             {
                 var name = Arg("name");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
                 var path = _compose.ComposePath(name);
                 var yaml = File.Exists(path) ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false) : "";
                 var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false);
                 var revision = ComputeContentRevision(yaml);
-                return TextResult(idNode, new JsonObject { ["name"] = name, ["yaml"] = yaml, ["revision"] = revision, ["meta"] = meta?.ToString() }.ToJsonString());
+                var obj = new JsonObject
+                {
+                    ["name"] = name,
+                    ["yaml"] = yaml,
+                    ["revision"] = revision,
+                    ["meta"] = meta?.ToString()
+                };
+                if (requestedHostId.HasValue) obj["hostId"] = requestedHostId.Value;
+                return TextResult(idNode, obj.ToJsonString());
             }
 
             case "validate_stack":
@@ -483,8 +496,24 @@ public sealed class McpServer
             case "delete_stack":
             {
                 var name = Arg("name");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "delete_stack",
+                        name,
+                        hostId = requestedHostId,
+                        message = $"Dry run: pass confirm: true to delete stack '{name}' and its files."
+                    }));
+                }
                 await _compose.DeleteAsync(name, ct).ConfigureAwait(false);
-                await Audit("stack.delete", name, null);
+                await Audit("stack.delete", name, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, $"Stack '{name}' deleted.");
             }
 
@@ -591,7 +620,19 @@ public sealed class McpServer
                 var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
                 if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
-                switch (Arg("action"))
+                var containerAction = Arg("action");
+                if (containerAction == "remove" && !ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "container_action.remove",
+                        id,
+                        hostId = requestedHostId,
+                        message = $"Dry run: pass confirm: true to remove container '{id}'."
+                    }));
+                }
+                switch (containerAction)
                 {
                     case "start": await client.StartContainerAsync(id, ct).ConfigureAwait(false); break;
                     case "stop": await client.StopContainerAsync(id, 10, ct).ConfigureAwait(false); break;
@@ -601,8 +642,8 @@ public sealed class McpServer
                     case "unpause": await client.UnpauseContainerAsync(id, ct).ConfigureAwait(false); break;
                     default: return Error(idNode, -32602, "Unknown container action.");
                 }
-                await Audit("container." + Arg("action"), id, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
-                return TextResult(idNode, $"Container '{id}' {Arg("action")} completed.");
+                await Audit("container." + containerAction, id, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
+                return TextResult(idNode, $"Container '{id}' {containerAction} completed.");
             }
 
             case "get_container_logs":
@@ -710,6 +751,17 @@ public sealed class McpServer
                 var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
                 if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "remove_image",
+                        id,
+                        hostId = requestedHostId,
+                        message = $"Dry run: pass confirm: true to remove image '{id}'."
+                    }));
+                }
                 await client.RemoveImageAsync(id, true, ct).ConfigureAwait(false);
                 await Audit("image.remove", id, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, $"Image '{id}' removed.");
@@ -719,6 +771,19 @@ public sealed class McpServer
             {
                 var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
                 if (client is null) return Error(idNode, -32602, hostErr!);
+                if (!ArgBool("confirm"))
+                {
+                    using var imgsDoc = await client.ListImagesAsync(ct).ConfigureAwait(false);
+                    var count = imgsDoc.RootElement.ValueKind == JsonValueKind.Array ? imgsDoc.RootElement.GetArrayLength() : 0;
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "prune_unused_images",
+                        hostId = requestedHostId,
+                        totalImages = count,
+                        message = "Dry run: pass confirm: true to prune all unused images."
+                    }));
+                }
                 using var doc = await client.PruneImagesAsync(danglingOnly: false, ct).ConfigureAwait(false);
                 await Audit("image.prune", null, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, doc.RootElement.GetRawText());
@@ -767,6 +832,16 @@ public sealed class McpServer
             case "delete_registry":
             {
                 var id = ArgInt("id");
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "delete_registry",
+                        id,
+                        message = $"Dry run: pass confirm: true to delete registry {id}."
+                    }));
+                }
                 await _store.DeleteRegistryAsync(id, ct).ConfigureAwait(false);
                 await Audit("registry.delete", id.ToString(), null);
                 return TextResult(idNode, $"Registry {id} deleted.");
@@ -938,6 +1013,16 @@ public sealed class McpServer
             case "delete_webhook":
             {
                 var id = ArgInt("id");
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "delete_webhook",
+                        id,
+                        message = $"Dry run: pass confirm: true to delete webhook {id}."
+                    }));
+                }
                 await _store.DeleteWebhookAsync(id, ct).ConfigureAwait(false);
                 await Audit("webhook.delete", id.ToString(), null);
                 return TextResult(idNode, $"Webhook {id} deleted.");
@@ -1137,11 +1222,20 @@ public sealed class McpServer
                     ["subdomain"] = a.Subdomain,
                     ["name"] = a.Name,
                     ["category"] = a.Category,
+                    ["icon"] = a.Icon,
                     ["auth"] = a.Auth.ToString(),
                     ["autoscale"] = a.Autoscale.ToString(),
+                    ["targetPort"] = a.TargetPort,
+                    ["targetScheme"] = a.TargetScheme,
+                    ["expectedHost"] = a.ExpectedHost,
+                    ["ignoreSslErrors"] = a.IgnoreSslErrors,
+                    ["containerName"] = a.ContainerName,
+                    ["externalUrl"] = a.ExternalUrl,
                     ["hidden"] = a.Hidden,
+                    ["disableOpen"] = a.DisableOpen,
+                    ["sortOrder"] = a.SortOrder,
                     ["manual"] = a.Manual,
-                    ["externalUrl"] = a.ExternalUrl
+                    ["autoDiscovered"] = a.AutoDiscovered
                 }).ToArray());
                 var filtered = FilterTargets(scopes, "portal", array, "subdomain", "name");
                 return TextResult(idNode, PaginateList(filtered, args, 500, ["subdomain", "name", "category"], ["auth"]).ToJsonString());
@@ -1186,6 +1280,12 @@ public sealed class McpServer
                 }
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("hidden", out _)) app.Hidden = ArgBool("hidden");
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("disableOpen", out _)) app.DisableOpen = ArgBool("disableOpen");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("sortOrder", out _)) app.SortOrder = ArgInt("sortOrder");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("containerName", out _))
+                {
+                    var cn = Arg("containerName").Trim();
+                    app.ContainerName = cn.Length == 0 ? null : cn;
+                }
                 app.Manual = true;
                 await _store.UpsertPortalAppAsync(app, ct).ConfigureAwait(false);
                 await _portal.RebuildAsync(ct).ConfigureAwait(false);
@@ -1199,6 +1299,17 @@ public sealed class McpServer
                 var existing = await _store.GetPortalAppBySubdomainAsync(subdomain, ct).ConfigureAwait(false);
                 if (existing is not null && PortalSelf.IsSelf(existing))
                     return Error(idNode, -32003, "DockManager's own portal app cannot be deleted via MCP.");
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "delete_portal_app",
+                        subdomain,
+                        exists = existing is not null,
+                        message = $"Dry run: pass confirm: true to delete portal app '{subdomain}'."
+                    }));
+                }
                 await _store.DeletePortalAppAsync(subdomain, ct).ConfigureAwait(false);
                 await _portal.RebuildAsync(ct).ConfigureAwait(false);
                 await Audit("portal.delete", subdomain, null);
@@ -1213,110 +1324,54 @@ public sealed class McpServer
             }
 
             // ── System settings & audit ──────────────────────────────────────
+            // Deprecated flat alias delegating to the shared system-settings implementation (P12.7).
             case "get_settings":
             {
-                var domain = _portal.PortalDomain ?? "";
-                var lanIp = await _store.GetConfigAsync("portal.lanIp", ct).ConfigureAwait(false) ?? "";
-                var cert = _certs.GetServerCertificateInfo();
+                var s = await ReadSystemSettingsSnapshotAsync(ct).ConfigureAwait(false);
                 return TextResult(idNode, new JsonObject
                 {
-                    ["portalDomain"] = domain,
-                    ["lanIp"] = lanIp,
-                    ["dataDirectory"] = EhConstants.DataDir,
-                    ["certificateSubject"] = cert.Subject,
-                    ["certificateThumbprint"] = cert.Thumbprint,
-                    ["certificateDnsNames"] = new JsonArray(cert.DnsNames.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()),
-                    ["certificateIpAddresses"] = new JsonArray(cert.IpAddresses.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray())
+                    ["portalDomain"] = s.PortalDomain,
+                    ["lanIp"] = s.LanIp,
+                    ["dataDirectory"] = s.DataDirectory,
+                    ["certificateSubject"] = s.Certificate.Subject,
+                    ["certificateThumbprint"] = s.Certificate.Thumbprint,
+                    ["certificateDnsNames"] = new JsonArray(s.Certificate.DnsNames.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()),
+                    ["certificateIpAddresses"] = new JsonArray(s.Certificate.IpAddresses.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray())
                 }.ToJsonString());
             }
 
             case "update_settings":
             {
-                var domain = Arg("portalDomain").Trim().Trim('.').ToLowerInvariant();
-                if (domain.Length > 0)
-                {
-                    if (!System.Text.RegularExpressions.Regex.IsMatch(domain,
-                            "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"))
-                        return Error(idNode, -32602, "Enter a valid DNS name such as dock.lan or home.example.com.");
-                    await _portal.SetPortalDomainAsync(domain, ct).ConfigureAwait(false);
-                    _certs.SetPortalDomain(domain);
-                }
-                var lanIp = Arg("lanIp").Trim();
-                if (lanIp.Length > 0) await _store.SetConfigAsync("portal.lanIp", lanIp, ct).ConfigureAwait(false);
-                if (ArgBool("regenerateCertificate") && domain.Length > 0)
-                {
-                    var dns = new List<string> { domain, "*." + domain, "localhost" };
-                    var ips = new List<string> { "127.0.0.1", "::1" };
-                    if (lanIp.Length > 0) ips.Add(lanIp);
-                    _certs.RegenerateServerCertificate(dns, ips);
-                }
-                await Audit("settings.update", domain.Length > 0 ? domain : null,
-                    ArgBool("regenerateCertificate") ? "domain+certificate" : "domain");
+                var (err, _, _, _) = await ApplySystemSettingsAsync(args, Audit, ct).ConfigureAwait(false);
+                if (err is not null) return Error(idNode, -32602, err);
                 return TextResult(idNode, "Settings updated.");
             }
 
             case "get_system_settings":
             {
-                var lanIp = await _store.GetConfigAsync("portal.lanIp", ct).ConfigureAwait(false);
-                var persistedDomain = await _store.GetConfigAsync("portal.domain", ct).ConfigureAwait(false);
-                var envDomain = Environment.GetEnvironmentVariable("EHDM_PORTAL_DOMAIN");
-                var source = !string.IsNullOrWhiteSpace(persistedDomain)
-                    ? "database"
-                    : !string.IsNullOrWhiteSpace(envDomain) ? "EHDM_PORTAL_DOMAIN" : "default";
-                var cert = _certs.GetServerCertificateInfo();
-                var appVer = typeof(McpServer).Assembly.GetName().Version?.ToString() ?? "1.0.0";
+                var s = await ReadSystemSettingsSnapshotAsync(ct).ConfigureAwait(false);
                 return TextResult(idNode, JsonSerializer.Serialize(new
                 {
-                    portalDomain = _portal.PortalDomain ?? "",
-                    portalDomainSource = source,
-                    portalDomainFromEnv = envDomain ?? string.Empty,
-                    lanIp = string.IsNullOrWhiteSpace(lanIp)
-                        ? Environment.GetEnvironmentVariable("EHDM_LAN_IP") ?? string.Empty
-                        : lanIp,
-                    dataDirectory = EhConstants.DataDir,
-                    version = appVer,
-                    certificate = new { cert.Subject, cert.Thumbprint, cert.NotAfter, cert.DnsNames, cert.IpAddresses }
+                    portalDomain = s.PortalDomain,
+                    portalDomainSource = s.PortalDomainSource,
+                    portalDomainFromEnv = s.PortalDomainFromEnv,
+                    lanIp = s.LanIp,
+                    dataDirectory = s.DataDirectory,
+                    version = s.Version,
+                    certificate = new { s.Certificate.Subject, s.Certificate.Thumbprint, s.Certificate.NotAfter, s.Certificate.DnsNames, s.Certificate.IpAddresses }
                 }));
             }
 
             case "update_system_settings":
             {
-                var settingsObj = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("settings", out var so) && so.ValueKind == JsonValueKind.Object
-                    ? so
-                    : args;
-                string GetSettingStr(string prop) => settingsObj.ValueKind == JsonValueKind.Object && settingsObj.TryGetProperty(prop, out var v)
-                    ? (v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.ToString())
-                    : "";
-                bool GetSettingBool(string prop) => settingsObj.ValueKind == JsonValueKind.Object && settingsObj.TryGetProperty(prop, out var v)
-                    && (v.ValueKind == JsonValueKind.True || (v.ValueKind == JsonValueKind.String && bool.TryParse(v.GetString(), out var b) && b));
-
-                var domain = GetSettingStr("portalDomain").Trim().Trim('.').ToLowerInvariant();
-                if (domain.Length > 0)
-                {
-                    if (!System.Text.RegularExpressions.Regex.IsMatch(domain,
-                            "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"))
-                        return Error(idNode, -32602, "Enter a valid DNS name such as dock.lan or home.example.com.");
-                    await _portal.SetPortalDomainAsync(domain, ct).ConfigureAwait(false);
-                    _certs.SetPortalDomain(domain);
-                }
-                var lanIp = GetSettingStr("lanIp").Trim();
-                if (lanIp.Length > 0) await _store.SetConfigAsync("portal.lanIp", lanIp, ct).ConfigureAwait(false);
-                var regen = GetSettingBool("regenerateCertificate");
-                if (regen && domain.Length > 0)
-                {
-                    var dns = PortalHostHelper.DefaultDnsSans(domain);
-                    var ips = new List<string> { "127.0.0.1", "::1" };
-                    if (lanIp.Length > 0) ips.Add(lanIp);
-                    _certs.RegenerateServerCertificate(dns, ips);
-                }
-                await Audit("settings.update", _portal.PortalDomain, regen ? "domain+certificate" : "domain");
-                var cert = _certs.GetServerCertificateInfo();
+                var (err, domain, lanIp, cert) = await ApplySystemSettingsAsync(args, Audit, ct).ConfigureAwait(false);
+                if (err is not null) return Error(idNode, -32602, err);
                 return TextResult(idNode, JsonSerializer.Serialize(new
                 {
                     ok = true,
-                    portalDomain = _portal.PortalDomain ?? "",
-                    lanIp = string.IsNullOrWhiteSpace(lanIp) ? (await _store.GetConfigAsync("portal.lanIp", ct).ConfigureAwait(false) ?? "") : lanIp,
-                    certificate = new { cert.Subject, cert.Thumbprint, cert.NotAfter, cert.DnsNames, cert.IpAddresses }
+                    portalDomain = domain,
+                    lanIp,
+                    certificate = new { cert!.Subject, cert.Thumbprint, cert.NotAfter, cert.DnsNames, cert.IpAddresses }
                 }));
             }
 
@@ -1513,8 +1568,8 @@ public sealed class McpServer
                 var name = Arg("name");
                 if (string.IsNullOrWhiteSpace(name)) name = "app-" + Guid.NewGuid().ToString("n")[..8];
 
-                var exposed = new Dictionary<string, object>();
-                var bindings = new Dictionary<string, object>();
+                var exposed = new JsonObject();
+                var bindings = new JsonObject();
                 foreach (var spec in ArgArray("ports"))
                 {
                     var raw = spec.Trim();
@@ -1531,8 +1586,8 @@ public sealed class McpServer
                     if (hostPort.Length > 0 && !int.TryParse(hostPort, out _))
                         return Error(idNode, -32602, $"Invalid host port: {spec}");
                     var portKey = $"{parsedContainer}/{protocol}";
-                    exposed[portKey] = new { };
-                    bindings[portKey] = new[] { new { HostIp = string.Empty, HostPort = hostPort } };
+                    exposed[portKey] = new JsonObject();
+                    bindings[portKey] = new JsonArray(new JsonObject { ["HostIp"] = string.Empty, ["HostPort"] = hostPort });
                 }
 
                 var environment = ArgArray("env").Select(e => e.Trim()).Where(e => e.Length > 0).ToArray();
@@ -1543,28 +1598,151 @@ public sealed class McpServer
                 var start = !(args.ValueKind == JsonValueKind.Object && args.TryGetProperty("start", out var startElem)
                     && startElem.ValueKind == JsonValueKind.False);
 
-                var config = JsonSerializer.Serialize(new
+                // P12.3: accept command / entrypoint as either string (shell-split) or string[] (argv preserved 1:1).
+                string[]? ParseArgvField(string fieldName)
                 {
-                    Image = image,
-                    Cmd = string.IsNullOrWhiteSpace(Arg("command"))
-                        ? null : ComposeStackService.ShellSplit(Arg("command")).ToArray(),
-                    Env = environment.Length > 0 ? environment : null,
-                    ExposedPorts = exposed.Count > 0 ? exposed : null,
-                    HostConfig = new
+                    if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(fieldName, out var el))
+                        return null;
+                    if (el.ValueKind == JsonValueKind.Array)
                     {
-                        PortBindings = bindings.Count > 0 ? bindings : null,
-                        RestartPolicy = new { Name = restart }
-                    },
-                    Tty = false,
-                    OpenStdin = false,
-                    AttachStdout = false,
-                    AttachStderr = false
-                });
+                        var list = el.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.String ? x.GetString() ?? "" : x.ToString()).ToArray();
+                        return list.Length > 0 ? list : null;
+                    }
+                    if (el.ValueKind == JsonValueKind.String)
+                    {
+                        var s = el.GetString();
+                        return string.IsNullOrWhiteSpace(s) ? null : ComposeStackService.ShellSplit(s).ToArray();
+                    }
+                    return null;
+                }
+
+                var cmdArr = ParseArgvField("command");
+                var entryArr = ParseArgvField("entrypoint");
+
+                var createObj = new JsonObject
+                {
+                    ["Image"] = image,
+                    ["Tty"] = false,
+                    ["OpenStdin"] = false,
+                    ["AttachStdout"] = false,
+                    ["AttachStderr"] = false
+                };
+                if (cmdArr is not null)
+                    createObj["Cmd"] = new JsonArray(cmdArr.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray());
+                if (entryArr is not null)
+                    createObj["Entrypoint"] = new JsonArray(entryArr.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray());
+                if (environment.Length > 0)
+                    createObj["Env"] = new JsonArray(environment.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray());
+                if (exposed.Count > 0)
+                    createObj["ExposedPorts"] = exposed;
+
+                var workdir = Arg("workingDir");
+                if (!string.IsNullOrWhiteSpace(workdir)) createObj["WorkingDir"] = workdir;
+                var user = Arg("user");
+                if (!string.IsNullOrWhiteSpace(user)) createObj["User"] = user;
+
+                // Labels: object {k: v} or array ["k=v"].
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("labels", out var labelsEl))
+                {
+                    var labelsObj = new JsonObject();
+                    if (labelsEl.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in labelsEl.EnumerateObject())
+                            labelsObj[prop.Name] = prop.Value.ValueKind == JsonValueKind.String ? prop.Value.GetString() ?? "" : prop.Value.ToString();
+                    }
+                    else if (labelsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in labelsEl.EnumerateArray())
+                        {
+                            var s = item.GetString() ?? "";
+                            var eq = s.IndexOf('=');
+                            if (eq > 0) labelsObj[s[..eq]] = s[(eq + 1)..];
+                            else if (s.Length > 0) labelsObj[s] = "";
+                        }
+                    }
+                    if (labelsObj.Count > 0) createObj["Labels"] = labelsObj;
+                }
+
+                // Healthcheck: { test: string[], intervalSeconds?, timeoutSeconds?, retries?, startPeriodSeconds? }
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("healthcheck", out var hcEl) && hcEl.ValueKind == JsonValueKind.Object)
+                {
+                    var hcObj = new JsonObject();
+                    if (hcEl.TryGetProperty("test", out var testEl) && testEl.ValueKind == JsonValueKind.Array)
+                        hcObj["Test"] = new JsonArray(testEl.EnumerateArray().Select(x => (JsonNode)JsonValue.Create(x.GetString() ?? "")!).ToArray());
+                    if (hcEl.TryGetProperty("intervalSeconds", out var ivEl) && ivEl.TryGetDouble(out var iv) && iv > 0)
+                        hcObj["Interval"] = (long)(iv * 1_000_000_000L);
+                    if (hcEl.TryGetProperty("timeoutSeconds", out var toEl) && toEl.TryGetDouble(out var to) && to > 0)
+                        hcObj["Timeout"] = (long)(to * 1_000_000_000L);
+                    if (hcEl.TryGetProperty("startPeriodSeconds", out var spEl) && spEl.TryGetDouble(out var sp) && sp > 0)
+                        hcObj["StartPeriod"] = (long)(sp * 1_000_000_000L);
+                    if (hcEl.TryGetProperty("retries", out var rtEl) && rtEl.TryGetInt32(out var rt) && rt > 0)
+                        hcObj["Retries"] = rt;
+                    if (hcObj.Count > 0) createObj["Healthcheck"] = hcObj;
+                }
+
+                var hostCfg = new JsonObject
+                {
+                    ["RestartPolicy"] = new JsonObject { ["Name"] = restart }
+                };
+                if (bindings.Count > 0) hostCfg["PortBindings"] = bindings;
+
+                var volumes = ArgArray("volumes").Select(v => v.Trim()).Where(v => v.Length > 0).ToArray();
+                if (volumes.Length > 0)
+                    hostCfg["Binds"] = new JsonArray(volumes.Select(v => (JsonNode)JsonValue.Create(v)!).ToArray());
+
+                var devices = ArgArray("devices").Select(d => d.Trim()).Where(d => d.Length > 0).ToArray();
+                if (devices.Length > 0)
+                {
+                    var devArr = new JsonArray();
+                    foreach (var d in devices)
+                    {
+                        var parts = d.Split(':', StringSplitOptions.None);
+                        var pathOnHost = parts[0].Trim();
+                        var pathInContainer = parts.Length >= 2 && !string.IsNullOrWhiteSpace(parts[1]) ? parts[1].Trim() : pathOnHost;
+                        var perms = parts.Length >= 3 && !string.IsNullOrWhiteSpace(parts[2]) ? parts[2].Trim() : "rwm";
+                        if (pathOnHost.Length > 0)
+                        {
+                            devArr.Add(new JsonObject
+                            {
+                                ["PathOnHost"] = pathOnHost,
+                                ["PathInContainer"] = pathInContainer,
+                                ["CgroupPermissions"] = perms
+                            });
+                        }
+                    }
+                    if (devArr.Count > 0) hostCfg["Devices"] = devArr;
+                }
+
+                if (ArgBool("privileged")) hostCfg["Privileged"] = true;
+                var capAdd = ArgArray("capAdd").Where(c => !string.IsNullOrWhiteSpace(c)).ToArray();
+                if (capAdd.Length > 0) hostCfg["CapAdd"] = new JsonArray(capAdd.Select(c => (JsonNode)JsonValue.Create(c.Trim())!).ToArray());
+                var capDrop = ArgArray("capDrop").Where(c => !string.IsNullOrWhiteSpace(c)).ToArray();
+                if (capDrop.Length > 0) hostCfg["CapDrop"] = new JsonArray(capDrop.Select(c => (JsonNode)JsonValue.Create(c.Trim())!).ToArray());
+
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("memoryLimitMb", out var memEl) && memEl.TryGetDouble(out var memMb) && memMb > 0)
+                    hostCfg["Memory"] = (long)(memMb * 1024 * 1024);
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("cpuLimit", out var cpuEl) && cpuEl.TryGetDouble(out var cpus) && cpus > 0)
+                    hostCfg["NanoCpus"] = (long)(cpus * 1_000_000_000L);
+
+                var networkMode = Arg("networkMode");
+                if (!string.IsNullOrWhiteSpace(networkMode)) hostCfg["NetworkMode"] = networkMode.Trim();
+
+                createObj["HostConfig"] = hostCfg;
+
+                var networks = ArgArray("networks").Select(n => n.Trim()).Where(n => n.Length > 0).ToArray();
+                if (networks.Length > 0)
+                {
+                    var endpoints = new JsonObject();
+                    foreach (var net in networks) endpoints[net] = new JsonObject();
+                    createObj["NetworkingConfig"] = new JsonObject { ["EndpointsConfig"] = endpoints };
+                }
+
+                var config = createObj.ToJsonString();
                 try
                 {
                     var createdId = await client.CreateContainerAsync(name, config, ct).ConfigureAwait(false);
                     if (start) await client.StartContainerAsync(createdId, ct).ConfigureAwait(false);
-                    await Audit("container.create", name, image);
+                    await Audit("container.create", name, requestedHostId.HasValue ? $"{image} host={requestedHostId.Value}" : image);
                     return TextResult(idNode, new JsonObject { ["id"] = createdId, ["name"] = name }.ToJsonString());
                 }
                 catch (DockerApiException ex)
@@ -1706,12 +1884,24 @@ public sealed class McpServer
                     var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
                     if (hostErr is not null) return Error(idNode, -32602, hostErr);
                 }
-                var findings = await scanner.ScanAsync(id, ct, requestedHostId).ConfigureAwait(false);
-                if (findings.Count > 0 && _notifier is not null)
+                var result = await scanner.ScanDetailedAsync(id, ct, requestedHostId).ConfigureAwait(false);
+                if (result.Findings.Count > 0 && _notifier is not null)
                     await _notifier.NotifyAsync("cve.alert", "Vulnerabilities detected",
-                        $"{findings.Count} findings for container {id}.", new { container = id, count = findings.Count }, ct).ConfigureAwait(false);
-                await Audit("container.cve_scan", id, $"findings={findings.Count}");
-                return TextResult(idNode, JsonSerializer.Serialize(new { container = id, count = findings.Count, findings }));
+                        $"{result.Findings.Count} findings for container {id}.", new { container = id, count = result.Findings.Count }, ct).ConfigureAwait(false);
+                await Audit("container.cve_scan", id,
+                    result.InventoryFound
+                        ? $"packages={result.PackagesScanned} findings={result.Findings.Count}"
+                        : $"not_scannable reason={result.Reason}");
+                return TextResult(idNode, JsonSerializer.Serialize(new
+                {
+                    container = id,
+                    inventoryFound = result.InventoryFound,
+                    packagesScanned = result.PackagesScanned,
+                    ecosystem = result.Ecosystem,
+                    reason = result.Reason,
+                    count = result.Findings.Count,
+                    findings = result.Findings
+                }));
             }
 
             case "export_container_compose":
@@ -1949,9 +2139,26 @@ public sealed class McpServer
                 var name = Arg("name");
                 var stack = Arg("stack");
                 if (string.IsNullOrWhiteSpace(name)) return Error(idNode, -32602, "name is required.");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
+                if (!ArgBool("confirm"))
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "delete_stack_secret",
+                        name,
+                        stack = string.IsNullOrWhiteSpace(stack) ? null : stack,
+                        hostId = requestedHostId,
+                        message = $"Dry run: pass confirm: true to delete stack secret '{name}'."
+                    }));
+                }
                 var deleted = await _compose.DeleteSecretAsync(name, string.IsNullOrWhiteSpace(stack) ? null : stack, ct).ConfigureAwait(false);
                 var targetLabel = string.IsNullOrWhiteSpace(stack) ? name : $"{stack}:{name}";
-                await Audit("stack.secret.delete", targetLabel, null, deleted);
+                await Audit("stack.secret.delete", targetLabel, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null, deleted);
                 return TextResult(idNode, JsonSerializer.Serialize(new { deleted, name, stack = string.IsNullOrWhiteSpace(stack) ? null : stack }));
             }
 
@@ -2026,29 +2233,6 @@ public sealed class McpServer
                 var limit = ArgInt("limit");
                 limit = limit <= 0 ? 100 : Math.Clamp(limit, 1, 250);
                 return TextResult(idNode, JsonSerializer.Serialize(proxyLogs.GetLogs(subdomain, limit)));
-            }
-
-            case "clear_portal_app_logs":
-            {
-                var proxyLogs = OptionalService<Portal.PortalProxyLogService>();
-                if (proxyLogs is null) return Error(idNode, -32603, "PortalProxyLogService is unavailable.");
-                var subdomain = Arg("subdomain").Trim();
-                if (string.IsNullOrWhiteSpace(subdomain)) return Error(idNode, -32602, "subdomain is required.");
-                if (!ArgBool("confirm"))
-                {
-                    var existingCount = proxyLogs.GetLogs(subdomain, 250).Count;
-                    return TextResult(idNode, JsonSerializer.Serialize(new
-                    {
-                        dryRun = true,
-                        action = "clear_portal_app_logs",
-                        subdomain,
-                        existingEntries = existingCount,
-                        message = "Pass confirm: true to clear proxy logs for this portal app."
-                    }));
-                }
-                proxyLogs.Clear(subdomain);
-                await Audit("portal.logs.clear", subdomain, null);
-                return TextResult(idNode, JsonSerializer.Serialize(new { cleared = true, subdomain }));
             }
 
             case "get_portal_landing":
@@ -3330,9 +3514,69 @@ public sealed class McpServer
                 var secretName = Arg("secretName");
                 if (name.Length == 0 || secretName.Length == 0)
                     return Error(idNode, -32602, "name and secretName are required.");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
                 await _compose.SetStackSecretAsync(name, secretName, Arg("value"), ct).ConfigureAwait(false);
-                await Audit("stack.secret", name, secretName);
+                await Audit("stack.secret", name, requestedHostId.HasValue ? $"{secretName} host={requestedHostId.Value}" : secretName);
                 return TextResult(idNode, $"Secret '{secretName}' stored for stack '{name}'.");
+            }
+
+            // ── SSO connection probes (P8.13) ───────────────────────────────
+            case "test_oidc_provider":
+            {
+                var provider = Arg("provider");
+                if (string.IsNullOrWhiteSpace(provider)) provider = Arg("id");
+                if (string.IsNullOrWhiteSpace(provider)) return Error(idNode, -32602, "provider (or id) is required.");
+                var cfg = await _store.GetConfigObjectAsync("oidc." + provider, new OidcProviderConfig { Provider = provider }, ct).ConfigureAwait(false);
+                var authority = !string.IsNullOrWhiteSpace(cfg.Authority)
+                    ? cfg.Authority.TrimEnd('/')
+                    : provider.ToLowerInvariant() switch
+                    {
+                        "google" => "https://accounts.google.com",
+                        "microsoft" => $"https://login.microsoftonline.com/{(string.IsNullOrWhiteSpace(cfg.TenantId) ? "common" : cfg.TenantId.Trim())}/v2.0",
+                        _ => ""
+                    };
+                if (string.IsNullOrWhiteSpace(authority))
+                    return Error(idNode, -32602, "Authority URL or provider is not configured.");
+                var discoveryUrl = authority + "/.well-known/openid-configuration";
+                var (allowed, urlErr) = await UrlSecurity.ValidateOutboundUrlAsync(discoveryUrl, allowPrivateNetworks: false, ct).ConfigureAwait(false);
+                if (!allowed) return Error(idNode, -32602, urlErr ?? "Invalid OIDC discovery URL.");
+                var httpFactory = OptionalService<IHttpClientFactory>();
+                if (httpFactory is null) return Error(idNode, -32603, "IHttpClientFactory is unavailable.");
+                try
+                {
+                    var http = httpFactory.CreateClient("import");
+                    using var resp = await http.GetAsync(discoveryUrl, ct).ConfigureAwait(false);
+                    return TextResult(idNode, JsonSerializer.Serialize(new { ok = resp.IsSuccessStatusCode, statusCode = (int)resp.StatusCode, url = discoveryUrl }));
+                }
+                catch (Exception ex)
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new { ok = false, statusCode = 0, url = discoveryUrl, error = ex.Message }));
+                }
+            }
+
+            case "test_saml_sp":
+            {
+                var cfg = await _store.GetConfigObjectAsync("saml.sp", new SamlSpConfig(), ct).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(cfg.IdpMetadataUrl))
+                    return Error(idNode, -32602, "IdP metadata URL is not configured.");
+                var (allowed, urlErr) = await UrlSecurity.ValidateOutboundUrlAsync(cfg.IdpMetadataUrl, allowPrivateNetworks: false, ct).ConfigureAwait(false);
+                if (!allowed) return Error(idNode, -32602, urlErr ?? "Invalid IdP metadata URL.");
+                var httpFactory = OptionalService<IHttpClientFactory>();
+                if (httpFactory is null) return Error(idNode, -32603, "IHttpClientFactory is unavailable.");
+                try
+                {
+                    var http = httpFactory.CreateClient("saml");
+                    using var resp = await http.GetAsync(cfg.IdpMetadataUrl, ct).ConfigureAwait(false);
+                    return TextResult(idNode, JsonSerializer.Serialize(new { ok = resp.IsSuccessStatusCode, statusCode = (int)resp.StatusCode, url = cfg.IdpMetadataUrl }));
+                }
+                catch (Exception ex)
+                {
+                    return TextResult(idNode, JsonSerializer.Serialize(new { ok = false, statusCode = 0, url = cfg.IdpMetadataUrl, error = ex.Message }));
+                }
             }
 
             default:
@@ -3651,8 +3895,10 @@ public sealed class McpServer
         ["apply_self_update"] = new("system", "write", null),
         ["get_oidc_provider"] = new("system", "read", null),
         ["save_oidc_provider"] = new("system", "write", null),
+        ["test_oidc_provider"] = new("system", "read", null),
         ["get_saml_sp"] = new("system", "read", null),
         ["save_saml_sp"] = new("system", "write", null),
+        ["test_saml_sp"] = new("system", "read", null),
         ["get_saml_idp"] = new("system", "read", null),
         ["save_saml_idp"] = new("system", "write", null),
         ["get_image"] = new("image", "read", "id"),
@@ -3665,8 +3911,7 @@ public sealed class McpServer
         ["save_stack_secret"] = new("stack", "write", "name"),
         ["get_host_alerts"] = new("host", "read", null),
         ["list_pending_users"] = new("user", "list", null),
-        ["set_stack_settings"] = new("stack", "write", "name"),
-        ["clear_portal_app_logs"] = new("portal", "delete", "subdomain")
+        ["set_stack_settings"] = new("stack", "write", "name")
     };
 
     private static JsonArray ToolDefinitions(McpScopes scopes)
@@ -3693,27 +3938,27 @@ public sealed class McpServer
         var tools = new List<(string Name, JsonNode Definition)>
         {
             ("list_stacks", Tool("list_stacks", "List compose stacks with their state and auto-update counters (capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["filter"] = Str("Name substring filter (optional)"), ["status"] = Str("State filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
-            ("get_stack", Tool("get_stack", "Return a stack's compose YAML, revision hash, and metadata.", new JsonObject { ["name"] = Str("Stack name") }, Req("name"))),
+            ("get_stack", Tool("get_stack", "Return a stack's compose YAML, revision hash, and metadata. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)") }, Req("name"))),
             ("validate_stack", Tool("validate_stack", "Validate compose YAML against the schema: parse errors with line/column, unknown keys, invalid enum values and bad port mappings. Pass 'yaml', or a saved stack 'name'.", new JsonObject { ["yaml"] = Str("Compose YAML to validate"), ["name"] = Str("Existing stack name (alternative to yaml)") }, Req())),
             ("deploy_stack", Tool("deploy_stack", "Deploy (or reconcile) a compose stack by name.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional; defaults to local host)") }, Req("name"))),
             ("save_stack", Tool("save_stack", "Save a compose stack's YAML. Last-write-wins unless expectedRevision is provided (from get_stack); optional hostId targets a remote Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["yaml"] = Str("Compose YAML"), ["hostId"] = Num("Docker host id (optional)"), ["expectedRevision"] = Str("Optional revision hash from get_stack for optimistic concurrency") }, Req("name", "yaml"))),
-            ("delete_stack", Tool("delete_stack", "Delete a compose stack and its files.", new JsonObject { ["name"] = Str("Stack name") }, Req("name"))),
+            ("delete_stack", Tool("delete_stack", "Delete a compose stack and its files. Returns a dry-run preview unless confirm: true. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)"), ["confirm"] = Bool("Set true to execute deletion; omit or false for dry-run preview") }, Req("name"))),
             ("stack_action", Tool("stack_action", "Run a lifecycle action on a stack.", new JsonObject { ["name"] = Str("Stack name"), ["action"] = Str("start | stop | restart | down | update"), ["hostId"] = Num("Docker host id (optional; defaults to local host)") }, Req("name", "action"))),
             ("set_stack_autoupdate", Tool("set_stack_autoupdate", "Configure per-stack auto-update.", new JsonObject { ["name"] = Str("Stack name"), ["enabled"] = Bool("Enabled"), ["intervalMinutes"] = Num("Check interval"), ["pruneOldImages"] = Bool("Prune old images"), ["rollbackOnFailure"] = Bool("Roll back on failure") }, Req("name"))),
             ("convert_docker_run", Tool("convert_docker_run", "Convert a 'docker run' command line into a compose document.", new JsonObject { ["command"] = Str("The docker run command") }, Req("command"))),
             ("convert_compose_to_k8s", Tool("convert_compose_to_k8s", "Convert compose YAML (or a saved stack) into Kubernetes manifests.", new JsonObject { ["yaml"] = Str("Compose YAML"), ["stack"] = Str("Existing stack name (alternative to yaml)") }, Req())),
             ("list_containers", Tool("list_containers", "List containers on a Docker host (defaults to the local host; capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["hostId"] = Num("Docker host id (optional)"), ["filter"] = Str("Name/ID/image substring filter (optional)"), ["status"] = Str("Container state filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
             ("get_container", Tool("get_container", "Inspect one container.", new JsonObject { ["id"] = Str("Container id or name"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
-            ("container_action", Tool("container_action", "Start, stop, restart, pause, unpause, or remove a container.", new JsonObject { ["id"] = Str("Container id or name"), ["action"] = Str("start | stop | restart | remove | pause | unpause"), ["hostId"] = Num("Docker host id (optional)") }, Req("id", "action"))),
+            ("container_action", Tool("container_action", "Start, stop, restart, pause, unpause, or remove a container. When action is 'remove', returns a dry-run preview unless confirm: true.", new JsonObject { ["id"] = Str("Container id or name"), ["action"] = Str("start | stop | restart | remove | pause | unpause"), ["confirm"] = Bool("Required true when action is 'remove'; omit or false for dry-run preview"), ["hostId"] = Num("Docker host id (optional)") }, Req("id", "action"))),
             ("get_container_logs", Tool("get_container_logs", "Fetch recent logs from a container (64 KB cap; optional since, until, timestamps, and server-side grep).", new JsonObject { ["id"] = Str("Container id or name"), ["tail"] = Num("Number of lines (default 200)"), ["since"] = Str("Start time (ISO-8601 or Unix seconds)"), ["until"] = Str("End time (ISO-8601 or Unix seconds)"), ["timestamps"] = Bool("Include timestamps (default true)"), ["grep"] = Str("Server-side case-insensitive substring filter"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
             ("exec_command", Tool("exec_command", "Execute a command inside a container with optional env, workdir, user, stdin, and timeoutSeconds (default 30s, 64 KB output cap). Non-zero exits return exitCode + stderr without raising a tool error.", new JsonObject { ["id"] = Str("Container id or name"), ["command"] = new JsonObject { ["type"] = "array", ["items"] = Str("Argument") }, ["env"] = Arr("Optional KEY=VALUE environment variables"), ["workdir"] = Str("Optional working directory"), ["user"] = Str("Optional user (name or uid[:gid])"), ["timeoutSeconds"] = Num("Optional timeout in seconds (1-300, default 30)"), ["stdin"] = Str("Optional stdin text fed then closed"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
             ("list_images", Tool("list_images", "List images on a Docker host (defaults to the local host; capped at 500; supports filter, limit, cursor).", new JsonObject { ["hostId"] = Num("Docker host id (optional)"), ["filter"] = Str("RepoTag/ID substring filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
             ("pull_image", Tool("pull_image", "Pull an image from a registry.", new JsonObject { ["image"] = Str("Repository"), ["tag"] = Str("Tag"), ["registryId"] = Num("Registry id"), ["hostId"] = Num("Docker host id (optional)") }, Req("image"))),
-            ("remove_image", Tool("remove_image", "Remove an image from a Docker host.", new JsonObject { ["id"] = Str("Image id"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
-            ("prune_unused_images", Tool("prune_unused_images", "Remove all unused images from a Docker host (defaults to the local host).", new JsonObject { ["hostId"] = Num("Docker host id (optional)") }, Req())),
+            ("remove_image", Tool("remove_image", "Remove an image from a Docker host. Returns a dry-run preview unless confirm: true.", new JsonObject { ["id"] = Str("Image id"), ["confirm"] = Bool("Set true to execute removal; omit or false for dry-run preview"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
+            ("prune_unused_images", Tool("prune_unused_images", "Remove all unused images from a Docker host (defaults to the local host). Returns a dry-run preview unless confirm: true.", new JsonObject { ["confirm"] = Bool("Set true to execute prune; omit or false for dry-run preview"), ["hostId"] = Num("Docker host id (optional)") }, Req())),
             ("list_registries", Tool("list_registries", "List configured image registries.", new JsonObject(), Req())),
             ("save_registry", Tool("save_registry", "Create or update a private registry.", new JsonObject { ["id"] = Num("Existing id"), ["name"] = Str("Name"), ["url"] = Str("Registry URL"), ["username"] = Str("Username"), ["password"] = Str("Password / token"), ["ignoreSslErrors"] = Bool("Ignore SSL"), ["isDefault"] = Bool("Default registry") }, Req("name"))),
-            ("delete_registry", Tool("delete_registry", "Delete a registry.", new JsonObject { ["id"] = Num("Registry id") }, Req("id"))),
+            ("delete_registry", Tool("delete_registry", "Delete a registry. Returns a dry-run preview unless confirm: true.", new JsonObject { ["id"] = Num("Registry id"), ["confirm"] = Bool("Set true to execute deletion; omit or false for dry-run preview") }, Req("id"))),
             ("list_hosts", Tool("list_hosts", "List Docker hosts.", new JsonObject(), Req())),
             ("test_host", Tool("test_host", "Check that a Docker host is reachable.", new JsonObject { ["id"] = Num("Host id") }, Req("id"))),
             ("wake_host", Tool("wake_host", "Send a Wake-on-LAN packet to a host.", new JsonObject { ["id"] = Num("Host id") }, Req("id"))),
@@ -3727,26 +3972,26 @@ public sealed class McpServer
             ("apply_k8s_manifest", Tool("apply_k8s_manifest", "Apply a multi-document Kubernetes manifest.", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["yaml"] = Str("Manifest YAML"), ["namespace"] = Str("Default namespace") }, Req("yaml"))),
             ("list_webhooks", Tool("list_webhooks", "List webhook notifications.", new JsonObject(), Req())),
             ("save_webhook", Tool("save_webhook", "Create or update a webhook.", new JsonObject { ["id"] = Num("Existing id"), ["name"] = Str("Name"), ["kind"] = Str("Discord | Telegram | Slack | Ntfy | Gotify | GenericHmac"), ["url"] = Str("Webhook URL"), ["chatId"] = Str("Telegram chat id"), ["secret"] = Str("Secret / token"), ["events"] = Str("Comma-separated events"), ["enabled"] = Bool("Enabled") }, Req("name", "url"))),
-            ("delete_webhook", Tool("delete_webhook", "Delete a webhook.", new JsonObject { ["id"] = Num("Webhook id") }, Req("id"))),
+            ("delete_webhook", Tool("delete_webhook", "Delete a webhook. Returns a dry-run preview unless confirm: true.", new JsonObject { ["id"] = Num("Webhook id"), ["confirm"] = Bool("Set true to execute deletion; omit or false for dry-run preview") }, Req("id"))),
             ("test_webhook", Tool("test_webhook", "Send a test notification through a webhook.", new JsonObject { ["id"] = Num("Webhook id") }, Req("id"))),
             ("list_users", Tool("list_users", "List user accounts (Admin accounts are marked protected and cannot be modified via MCP).", new JsonObject(), Req())),
             ("list_pending_users", Tool("list_pending_users", "List pending/unapproved user accounts awaiting admin approval (never returns password hashes).", new JsonObject(), Req())),
             ("get_user", Tool("get_user", "Inspect a non-admin user account by username or id.", new JsonObject { ["username"] = Str("Username"), ["id"] = Num("User id (optional)") }, Req())),
             ("create_user", Tool("create_user", "Create a non-admin user account (Viewer or Pending only; Admin is forbidden).", new JsonObject { ["username"] = Str("Username"), ["password"] = Str("Password (>= 8 chars)"), ["email"] = Str("Email (optional)"), ["role"] = Str("Viewer | Pending") }, Req("username", "password"))),
             ("update_user", Tool("update_user", "Update or disable a non-admin user (Admin accounts, promotion to Admin, activating/enabling disabled users, approving pending users, and user deletion are forbidden via MCP).", new JsonObject { ["username"] = Str("Target username"), ["id"] = Num("Target user id (alternative)"), ["role"] = Str("Viewer | Pending"), ["disabled"] = Bool("Set true to disable account (activating/enabling is refused)"), ["email"] = Str("Email"), ["password"] = Str("New password (>= 8 chars)") }, Req())),
-            ("list_portal_apps", Tool("list_portal_apps", "List portal applications (capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["filter"] = Str("Subdomain/name/category substring filter (optional)"), ["status"] = Str("Auth mode filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
-            ("save_portal_app", Tool("save_portal_app", "Create or update a portal app.", new JsonObject { ["subdomain"] = Str("Subdomain"), ["name"] = Str("Display name"), ["category"] = Str("Category"), ["icon"] = Str("Icon URL"), ["auth"] = Str("Public | Sso | Admin"), ["autoscale"] = Str("None | Idle15m | Idle1h"), ["targetPort"] = Num("Container port"), ["targetScheme"] = Str("http | https"), ["ignoreSslErrors"] = Bool("Ignore upstream SSL certificate errors"), ["expectedHost"] = Str("Optional Host header sent to upstream"), ["externalUrl"] = Str("External URL"), ["hidden"] = Bool("Hide from the portal"), ["disableOpen"] = Bool("Disable the Open button on the portal card") }, Req("subdomain"))),
-            ("delete_portal_app", Tool("delete_portal_app", "Delete a portal app (DockManager's own entry is protected).", new JsonObject { ["subdomain"] = Str("Subdomain") }, Req("subdomain"))),
+            ("list_portal_apps", Tool("list_portal_apps", "List portal applications with full read-modify-write fields (capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["filter"] = Str("Subdomain/name/category substring filter (optional)"), ["status"] = Str("Auth mode filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
+            ("save_portal_app", Tool("save_portal_app", "Create or update a portal app.", new JsonObject { ["subdomain"] = Str("Subdomain"), ["name"] = Str("Display name"), ["category"] = Str("Category"), ["icon"] = Str("Icon URL"), ["auth"] = Str("Public | Sso | Admin"), ["autoscale"] = Str("None | Idle15m | Idle1h"), ["targetPort"] = Num("Container port"), ["targetScheme"] = Str("http | https"), ["ignoreSslErrors"] = Bool("Ignore upstream SSL certificate errors"), ["expectedHost"] = Str("Optional Host header sent to upstream"), ["containerName"] = Str("Target container name (optional)"), ["externalUrl"] = Str("External URL"), ["hidden"] = Bool("Hide from the portal"), ["disableOpen"] = Bool("Disable the Open button on the portal card"), ["sortOrder"] = Num("Sort order within category (optional)") }, Req("subdomain"))),
+            ("delete_portal_app", Tool("delete_portal_app", "Delete a portal app (DockManager's own entry is protected). Returns a dry-run preview unless confirm: true.", new JsonObject { ["subdomain"] = Str("Subdomain"), ["confirm"] = Bool("Set true to execute deletion; omit or false for dry-run preview") }, Req("subdomain"))),
             ("refresh_portal", Tool("refresh_portal", "Re-run portal auto-discovery.", new JsonObject(), Req())),
-            ("get_settings", Tool("get_settings", "Read the portal-domain subset of settings (portalDomain, lanIp, dataDirectory, and flat certificate fields). Use get_system_settings for the full /api/system/settings object including portalDomainSource, version, and nested certificate details.", new JsonObject(), Req())),
-            ("update_settings", Tool("update_settings", "Update portal domain / LAN IP (optionally regenerate the certificate) via the legacy flat settings shape. Use update_system_settings for the full /api/system/settings response shape.", new JsonObject { ["portalDomain"] = Str("Portal domain"), ["lanIp"] = Str("LAN IP"), ["regenerateCertificate"] = Bool("Regenerate certificate") }, Req())),
+            ("get_settings", Tool("get_settings", "[Deprecated alias — prefer get_system_settings] Read the flat portal-domain subset of settings (delegates to get_system_settings).", new JsonObject(), Req())),
+            ("update_settings", Tool("update_settings", "[Deprecated alias — prefer update_system_settings] Update portal domain / LAN IP (optionally regenerate the certificate) by delegating to update_system_settings.", new JsonObject { ["portalDomain"] = Str("Portal domain"), ["lanIp"] = Str("LAN IP"), ["regenerateCertificate"] = Bool("Regenerate certificate") }, Req())),
             ("get_system_settings", Tool("get_system_settings", "Read the full /api/system/settings object (portalDomain, portalDomainSource, portalDomainFromEnv, lanIp, dataDirectory, version, and nested certificate details), unlike get_settings which returns the portal-domain subset.", new JsonObject(), Req())),
             ("update_system_settings", Tool("update_system_settings", "Update system settings (portalDomain, lanIp, regenerateCertificate) and return the full /api/system/settings response object. Accepts either top-level fields or a nested settings object.", new JsonObject { ["settings"] = new JsonObject { ["type"] = "object", ["description"] = "Optional nested settings object { portalDomain?, lanIp?, regenerateCertificate? }" }, ["portalDomain"] = Str("Portal domain (optional)"), ["lanIp"] = Str("LAN IP (optional)"), ["regenerateCertificate"] = Bool("Regenerate certificate (optional)") }, Req())),
             ("create_backup", Tool("create_backup", "Create a consistent zip backup (dockmanager.db, config/system.json, stacks/*) written to EHDM_BACKUP_DIR (default /data/backups) and return {path, bytes, sha256}. Never returns inline base64; unpinned backups are auto-deleted after 1 hour.", new JsonObject { ["pin"] = Bool("Pin backup to prevent automatic deletion after 1 hour (default false)") }, Req())),
             ("restore_backup", Tool("restore_backup", "Validate and restore a DockManager backup zip from path (inside EHDM_BACKUP_DIR) or contentBase64 (64 MB cap). Returns a dry-run validation summary unless confirm is true; with confirm: true, takes a pre-restore DB copy and triggers restart.", new JsonObject { ["path"] = Str("Backup file path inside EHDM_BACKUP_DIR (optional if contentBase64 is set)"), ["contentBase64"] = Str("Base64-encoded backup zip (optional if path is set; 64 MB cap)"), ["confirm"] = Bool("Set true to execute restore and restart DockManager") }, Req())),
             ("list_audit", Tool("list_audit", "Read the recent audit log with optional actor, action, from/to, filter, offset/cursor, and limit (<=200).", new JsonObject { ["actor"] = Str("Actor kind or detail filter (optional)"), ["action"] = Str("Action substring filter (optional)"), ["from"] = Str("Start timestamp ISO-8601 (optional)"), ["to"] = Str("End timestamp ISO-8601 (optional)"), ["filter"] = Str("Target/detail substring filter (optional)"), ["offset"] = Num("Pagination offset (optional)"), ["cursor"] = Str("Pagination cursor (optional)"), ["limit"] = Num("Max entries (1-200, default 50)") }, Req())),
             ("get_events", Tool("get_events", "Read recent control-plane and container events from the 500-event SQLite-backed ring buffer (7-day retention) without SSE polling.", new JsonObject { ["sinceId"] = Num("Only return events with id > sinceId (optional)"), ["limit"] = Num("Max events (1-500, default 100)"), ["kind"] = Str("Filter by event kind, action substring, or actor (optional)"), ["level"] = Str("Filter by level: info | warn | error (optional)") }, Req())),
-            ("create_container", Tool("create_container", "Create and start a container from an image.", new JsonObject { ["image"] = Str("Image reference"), ["name"] = Str("Container name (optional)"), ["command"] = Str("Command line (optional)"), ["env"] = Arr("KEY=VALUE entries"), ["ports"] = Arr("host:container[/proto] mappings"), ["restartPolicy"] = Str("no | always | unless-stopped | on-failure"), ["start"] = Bool("Start immediately (default true)"), ["hostId"] = Num("Docker host id (optional)") }, Req("image"))),
+            ("create_container", Tool("create_container", "Create and optionally start a container from an image with full compose-service options (volumes, networks, networkMode, labels, devices, privileged, limits, capabilities, healthcheck, user, workingDir, entrypoint, command). Optional hostId targets a remote Docker host.", new JsonObject { ["image"] = Str("Image reference"), ["name"] = Str("Container name (optional)"), ["command"] = new JsonObject { ["description"] = "Command string or argv array (optional)" }, ["entrypoint"] = new JsonObject { ["description"] = "Entrypoint string or argv array (optional)" }, ["env"] = Arr("KEY=VALUE entries"), ["ports"] = Arr("host:container[/proto] mappings"), ["volumes"] = Arr("Bind/volume specs (host:container[:ro|rw])"), ["networks"] = Arr("Docker network names to attach"), ["networkMode"] = Str("Network mode (bridge | host | none | container:...)"), ["labels"] = new JsonObject { ["description"] = "Labels object {k: v} or array ['k=v']" }, ["devices"] = Arr("Device mappings (host:container[:rwm])"), ["privileged"] = Bool("Run container in privileged mode"), ["capAdd"] = Arr("Linux capabilities to add"), ["capDrop"] = Arr("Linux capabilities to drop"), ["memoryLimitMb"] = Num("Memory limit in MiB"), ["cpuLimit"] = Num("CPU core limit (e.g. 1.5)"), ["workingDir"] = Str("Working directory inside container"), ["user"] = Str("User (name or uid[:gid])"), ["healthcheck"] = new JsonObject { ["type"] = "object", ["description"] = "{ test: string[], intervalSeconds?, timeoutSeconds?, retries?, startPeriodSeconds? }" }, ["restartPolicy"] = Str("no | always | unless-stopped | on-failure"), ["start"] = Bool("Start immediately (default true)"), ["hostId"] = Num("Docker host id (optional)") }, Req("image"))),
             ("list_container_files", Tool("list_container_files", "List a directory inside a container.", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("Directory path"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
             ("read_container_file", Tool("read_container_file", "Read a file from a container (text or base64, capped at 128 KB).", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("File path"), ["hostId"] = Num("Docker host id (optional)") }, Req("id", "path"))),
             ("get_container_stats", Tool("get_container_stats", "Read a one-shot live CPU, memory, block I/O and network stats snapshot for a container. Optional hostId targets a remote Docker host.", new JsonObject { ["id"] = Str("Container id or name"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
@@ -3759,7 +4004,7 @@ public sealed class McpServer
             ("import_stack", Tool("import_stack", "Import a compose stack YAML from an HTTPS URL (1 MB cap, SSRF-guarded). Optional hostId is accepted for parity.", new JsonObject { ["name"] = Str("Stack name"), ["url"] = Str("Compose YAML URL"), ["hostId"] = Num("Docker host id (optional)") }, Req("name", "url"))),
             ("get_stack_stats", Tool("get_stack_stats", "Read per-service container state and resource stats for a compose stack. Optional hostId targets a remote Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)") }, Req("name"))),
             ("list_stack_secrets", Tool("list_stack_secrets", "List stored vault secret names and metadata (values are never returned). Optional stack filters to one stack.", new JsonObject { ["stack"] = Str("Stack name (optional)") }, Req())),
-            ("delete_stack_secret", Tool("delete_stack_secret", "Delete a stored vault secret by name (optionally scoped to a stack).", new JsonObject { ["name"] = Str("Secret name"), ["stack"] = Str("Stack name (optional)") }, Req("name"))),
+            ("delete_stack_secret", Tool("delete_stack_secret", "Delete a stored vault secret by name (optionally scoped to a stack). Returns a dry-run preview unless confirm: true. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Secret name"), ["stack"] = Str("Stack name (optional)"), ["hostId"] = Num("Docker host id (optional)"), ["confirm"] = Bool("Set true to execute deletion; omit or false for dry-run preview") }, Req("name"))),
             ("list_portal_candidates", Tool("list_portal_candidates", "List available not-yet-catalogued portal app candidates for a Docker host or Kubernetes cluster. Pass either hostId or clusterId.", new JsonObject { ["hostId"] = Num("Docker host id (optional)"), ["clusterId"] = Num("Kubernetes cluster id (optional)") }, Req())),
             ("bulk_add_portal_apps", Tool("bulk_add_portal_apps", "Bulk-add portal applications (fails atomically if any subdomain conflicts).", new JsonObject { ["apps"] = new JsonObject { ["type"] = "array", ["description"] = "Array of portal app candidate objects (subdomain, name, targetPort, etc.)" } }, Req("apps"))),
             ("reorder_portal_apps", Tool("reorder_portal_apps", "Persist manual display order of portal applications by subdomain list.", new JsonObject { ["order"] = Arr("Ordered list of portal app subdomains") }, Req("order"))),
@@ -3782,8 +4027,10 @@ public sealed class McpServer
             ("apply_self_update", Tool("apply_self_update", "Start a self-update of DockManager to the latest pulled image.", new JsonObject(), Req())),
             ("get_oidc_provider", Tool("get_oidc_provider", "Read OIDC provider configuration (never returns the client secret).", new JsonObject { ["provider"] = Str("Provider id (e.g. google, microsoft)") }, Req("provider"))),
             ("save_oidc_provider", Tool("save_oidc_provider", "Create or update an OIDC provider configuration.", new JsonObject { ["provider"] = Str("Provider id"), ["enabled"] = Bool("Enabled"), ["clientId"] = Str("Client ID"), ["clientSecret"] = Str("Client secret (optional; leave empty to keep existing)"), ["authority"] = Str("Authority URL"), ["tenantId"] = Str("Tenant ID"), ["displayName"] = Str("Display name") }, Req("provider"))),
+            ("test_oidc_provider", Tool("test_oidc_provider", "Probe an OIDC provider's /.well-known/openid-configuration discovery endpoint.", new JsonObject { ["provider"] = Str("Provider id (e.g. google, microsoft)"), ["id"] = Str("Alias for provider") }, Req())),
             ("get_saml_sp", Tool("get_saml_sp", "Read SAML 2.0 Service Provider configuration (never returns signing certificate or password).", new JsonObject(), Req())),
             ("save_saml_sp", Tool("save_saml_sp", "Update SAML 2.0 Service Provider configuration.", new JsonObject { ["enabled"] = Bool("Enabled"), ["entityId"] = Str("SP Entity ID"), ["idpMetadataUrl"] = Str("IdP metadata URL"), ["idpMetadataXml"] = Str("IdP metadata XML"), ["idpEntityId"] = Str("IdP Entity ID"), ["idpSsoUrl"] = Str("IdP SSO URL"), ["wantAssertionsSigned"] = Bool("Require signed assertions"), ["spSigningCertPfxBase64"] = Str("SP signing PFX base64 (optional)"), ["spSigningCertPassword"] = Str("SP signing PFX password (optional)"), ["attributeEmail"] = Str("Email claim"), ["attributeName"] = Str("Name claim"), ["attributeGroups"] = Str("Groups claim"), ["adminGroup"] = Str("Admin group"), ["viewerGroup"] = Str("Viewer group") }, Req())),
+            ("test_saml_sp", Tool("test_saml_sp", "Probe the configured SAML 2.0 Service Provider IdP metadata URL.", new JsonObject(), Req())),
             ("get_saml_idp", Tool("get_saml_idp", "Read SAML 2.0 Identity Provider configuration.", new JsonObject(), Req())),
             ("save_saml_idp", Tool("save_saml_idp", "Update SAML 2.0 Identity Provider configuration and allowed SPs.", new JsonObject { ["enabled"] = Bool("Enabled"), ["entityId"] = Str("IdP Entity ID"), ["allowedSps"] = new JsonObject { ["type"] = "array", ["description"] = "Allowed SP entries [{entityId, acsUrl, name}]" } }, Req())),
             ("list_volumes", Tool("list_volumes", "List Docker volumes with driver, mountpoint, size, refCount and labels (capped at 500). Optional hostId targets a remote Docker host.", new JsonObject { ["hostId"] = Num("Docker host id (optional)"), ["filter"] = Str("Name/driver substring filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
@@ -3834,9 +4081,8 @@ public sealed class McpServer
             ("delete_cluster", Tool("delete_cluster", "Delete a Kubernetes cluster (returns dry-run unless confirm is true).", new JsonObject { ["id"] = Num("Cluster id"), ["confirm"] = Bool("Set true to execute deletion") }, Req("id"))),
             ("list_k8s_httproutes", Tool("list_k8s_httproutes", "List Gateway API HTTPRoutes in a namespace (capped at 500; supports filter, limit, cursor).", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace"), ["filter"] = Str("Name/namespace substring filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
             ("get_k8s_pod_logs", Tool("get_k8s_pod_logs", "Fetch recent logs from a pod.", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace"), ["pod"] = Str("Pod name"), ["container"] = Str("Container (optional)"), ["tail"] = Num("Lines") }, Req("pod"))),
-            ("save_stack_secret", Tool("save_stack_secret", "Store an encrypted secret for stacks.", new JsonObject { ["name"] = Str("Stack name"), ["secretName"] = Str("Secret name"), ["value"] = Str("Secret value") }, Req("name", "secretName", "value"))),
-            ("set_stack_settings", Tool("set_stack_settings", "Update per-stack settings such as startDelayAfterRebootSeconds (0-86400s). Accepts either top-level fields or a nested settings object.", new JsonObject { ["name"] = Str("Stack name"), ["startDelayAfterRebootSeconds"] = Num("Delay in seconds after host reboot before starting the stack (0-86400)"), ["settings"] = new JsonObject { ["type"] = "object", ["description"] = "Optional nested settings object { startDelayAfterRebootSeconds? }" } }, Req("name"))),
-            ("clear_portal_app_logs", Tool("clear_portal_app_logs", "Clear the in-memory reverse-proxy request log ring for a portal app (returns dry-run unless confirm is true).", new JsonObject { ["subdomain"] = Str("Portal app subdomain"), ["confirm"] = Bool("Set true to clear proxy logs") }, Req("subdomain")))
+            ("save_stack_secret", Tool("save_stack_secret", "Store an encrypted secret for stacks. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["secretName"] = Str("Secret name"), ["value"] = Str("Secret value"), ["hostId"] = Num("Docker host id (optional)") }, Req("name", "secretName", "value"))),
+            ("set_stack_settings", Tool("set_stack_settings", "Update per-stack settings such as startDelayAfterRebootSeconds (0-86400s). Accepts either top-level fields or a nested settings object.", new JsonObject { ["name"] = Str("Stack name"), ["startDelayAfterRebootSeconds"] = Num("Delay in seconds after host reboot before starting the stack (0-86400)"), ["settings"] = new JsonObject { ["type"] = "object", ["description"] = "Optional nested settings object { startDelayAfterRebootSeconds? }" } }, Req("name")))
         };
 
         var permitted = new JsonArray();
@@ -3846,6 +4092,76 @@ public sealed class McpServer
                 permitted.Add(definition);
         }
         return permitted;
+    }
+
+    private sealed record SystemSettingsSnapshot(
+        string PortalDomain,
+        string PortalDomainSource,
+        string PortalDomainFromEnv,
+        string LanIp,
+        string DataDirectory,
+        string Version,
+        ServerCertificateInfo Certificate);
+
+    private async Task<SystemSettingsSnapshot> ReadSystemSettingsSnapshotAsync(CancellationToken ct)
+    {
+        var lanIp = await _store.GetConfigAsync("portal.lanIp", ct).ConfigureAwait(false);
+        var persistedDomain = await _store.GetConfigAsync("portal.domain", ct).ConfigureAwait(false);
+        var envDomain = Environment.GetEnvironmentVariable("EHDM_PORTAL_DOMAIN");
+        var source = !string.IsNullOrWhiteSpace(persistedDomain)
+            ? "database"
+            : !string.IsNullOrWhiteSpace(envDomain) ? "EHDM_PORTAL_DOMAIN" : "default";
+        var cert = _certs.GetServerCertificateInfo();
+        var appVer = typeof(McpServer).Assembly.GetName().Version?.ToString() ?? "1.0.0";
+        return new SystemSettingsSnapshot(
+            _portal.PortalDomain ?? "",
+            source,
+            envDomain ?? string.Empty,
+            string.IsNullOrWhiteSpace(lanIp) ? Environment.GetEnvironmentVariable("EHDM_LAN_IP") ?? string.Empty : lanIp,
+            EhConstants.DataDir,
+            appVer,
+            cert);
+    }
+
+    private async Task<(string? Error, string PortalDomain, string LanIp, ServerCertificateInfo? Cert)> ApplySystemSettingsAsync(
+        JsonElement args,
+        Func<string, string?, string?, bool, Task> audit,
+        CancellationToken ct)
+    {
+        var settingsObj = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("settings", out var so) && so.ValueKind == JsonValueKind.Object
+            ? so
+            : args;
+        string GetSettingStr(string prop) => settingsObj.ValueKind == JsonValueKind.Object && settingsObj.TryGetProperty(prop, out var v)
+            ? (v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.ToString())
+            : "";
+        bool GetSettingBool(string prop) => settingsObj.ValueKind == JsonValueKind.Object && settingsObj.TryGetProperty(prop, out var v)
+            && (v.ValueKind == JsonValueKind.True || (v.ValueKind == JsonValueKind.String && bool.TryParse(v.GetString(), out var b) && b));
+
+        var domain = GetSettingStr("portalDomain").Trim().Trim('.').ToLowerInvariant();
+        if (domain.Length > 0)
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(domain,
+                    "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"))
+                return ("Enter a valid DNS name such as dock.lan or home.example.com.", "", "", null);
+            await _portal.SetPortalDomainAsync(domain, ct).ConfigureAwait(false);
+            _certs.SetPortalDomain(domain);
+        }
+        var lanIp = GetSettingStr("lanIp").Trim();
+        if (lanIp.Length > 0) await _store.SetConfigAsync("portal.lanIp", lanIp, ct).ConfigureAwait(false);
+        var regen = GetSettingBool("regenerateCertificate");
+        if (regen && domain.Length > 0)
+        {
+            var dns = PortalHostHelper.DefaultDnsSans(domain);
+            var ips = new List<string> { "127.0.0.1", "::1" };
+            if (lanIp.Length > 0) ips.Add(lanIp);
+            _certs.RegenerateServerCertificate(dns, ips);
+        }
+        await audit("settings.update", _portal.PortalDomain, regen ? "domain+certificate" : "domain", true).ConfigureAwait(false);
+        var cert = _certs.GetServerCertificateInfo();
+        var effectiveLanIp = string.IsNullOrWhiteSpace(lanIp)
+            ? (await _store.GetConfigAsync("portal.lanIp", ct).ConfigureAwait(false) ?? "")
+            : lanIp;
+        return (null, _portal.PortalDomain ?? "", effectiveLanIp, cert);
     }
 }
 

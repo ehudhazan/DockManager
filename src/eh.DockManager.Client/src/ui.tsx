@@ -1450,3 +1450,57 @@ export function NetworkPair({ rx, tx, separator = ' · ' }: { rx: string; tx: st
     </>
   );
 }
+
+/** Portal card app icon: renders as an accessible link when openHref is present, or a non-interactive box otherwise. */
+export function PortalAppIcon({
+  name,
+  iconSrc,
+  iconFailed,
+  onIconError,
+  openHref,
+  disabledTitle,
+  shouldSuppressClick
+}: {
+  name: string;
+  iconSrc: string;
+  iconFailed: boolean;
+  onIconError: () => void;
+  openHref?: string;
+  disabledTitle: string;
+  shouldSuppressClick?: () => boolean;
+}) {
+  const content = !iconFailed
+    ? <img src={iconSrc} alt="" className="h-5 w-5 object-contain" onError={onIconError} />
+    : name.slice(0, 1).toUpperCase();
+
+  if (openHref) {
+    return (
+      <a
+        href={openHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        draggable={false}
+        title={`Open ${name}`}
+        aria-label={`Open ${name}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (shouldSuppressClick?.()) {
+            e.preventDefault();
+          }
+        }}
+        className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base transition-colors hover:border-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-ink-900"
+      >
+        {content}
+      </a>
+    );
+  }
+
+  return (
+    <div
+      title={disabledTitle}
+      className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base"
+    >
+      {content}
+    </div>
+  );
+}

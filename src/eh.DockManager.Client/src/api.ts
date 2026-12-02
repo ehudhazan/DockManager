@@ -8,6 +8,7 @@ import type {
   ContainerNetworkHistory,
   ConvertResult,
   CveFinding,
+  CveScanResult,
   DashboardResponse,
   DockerContainerSummary,
   DockerHostInfo,
@@ -337,8 +338,15 @@ export const api = {
   },
   exportCompose: (id: string, hostId?: number) =>
     post<ConvertResult>(`/api/containers/${encodeURIComponent(id)}/export-compose${hostId ? `?hostId=${hostId}` : ''}`),
-  cveScan: (id: string, hostId?: number) =>
-    post<CveFinding[]>(`/api/containers/${encodeURIComponent(id)}/cve-scan${hostId ? `?hostId=${hostId}` : ''}`),
+  cveScan: async (id: string, hostId?: number): Promise<CveScanResult> => {
+    const res = await post<CveScanResult | CveFinding[]>(
+      `/api/containers/${encodeURIComponent(id)}/cve-scan${hostId ? `?hostId=${hostId}` : ''}`
+    );
+    if (Array.isArray(res)) {
+      return { inventoryFound: true, packagesScanned: 0, count: res.length, findings: res };
+    }
+    return res;
+  },
   recreateContainer: (id: string, payload: { image?: string; env?: string[]; ports?: string[]; restartPolicy?: string }, hostId?: number) =>
     post<{ recreated: boolean; id: string; backupName: string; wasRunning: boolean }>(
       `/api/containers/${encodeURIComponent(id)}/recreate${hostId ? `?hostId=${hostId}` : ''}`,

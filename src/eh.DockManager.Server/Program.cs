@@ -72,6 +72,12 @@ if (args.Contains("--self-update"))
     return;
 }
 
+if (args.Length > 0 && args[0] == "--host-stat")
+{
+    Console.WriteLine(LinuxProcHostSource.ProbeHostMountsJson(args.Skip(1).ToArray()));
+    return;
+}
+
 Directory.CreateDirectory(EhConstants.DataDir);
 Directory.CreateDirectory(EhConstants.StacksDir);
 Directory.CreateDirectory(EhConstants.CertsDir);
@@ -2416,11 +2422,20 @@ containers.MapPost("/{id}/export-compose", async (string id, HttpContext ctx, Ca
 containers.MapPost("/{id}/cve-scan", async (string id, HttpContext ctx, CancellationToken ct) =>
 {
     var hostId = long.TryParse(ctx.Request.Query["hostId"], out var h) ? h : (long?)null;
-    var findings = await cveScanner.ScanAsync(id, ct, hostId);
-    if (findings.Count > 0)
+    var result = await cveScanner.ScanDetailedAsync(id, ct, hostId);
+    if (result.Findings.Count > 0)
         await notifier.NotifyAsync("cve.alert", "Vulnerabilities detected",
-            $"{findings.Count} findings for container {id}.", new { container = id, count = findings.Count }, ct);
-    return Results.Json(findings);
+            $"{result.Findings.Count} findings for container {id}.", new { container = id, count = result.Findings.Count }, ct);
+    return Results.Json(new
+    {
+        container = id,
+        inventoryFound = result.InventoryFound,
+        packagesScanned = result.PackagesScanned,
+        ecosystem = result.Ecosystem,
+        reason = result.Reason,
+        count = result.Findings.Count,
+        findings = result.Findings
+    });
 });
 
 containers.MapPost("/{id}/recreate", async (string id, HttpContext ctx, CancellationToken ct) =>

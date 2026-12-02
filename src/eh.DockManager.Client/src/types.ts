@@ -295,6 +295,16 @@ export interface CveFinding {
   severity?: string | null;
 }
 
+export interface CveScanResult {
+  container?: string;
+  inventoryFound: boolean;
+  packagesScanned: number;
+  ecosystem?: string | null;
+  reason?: string | null;
+  count: number;
+  findings: CveFinding[];
+}
+
 export interface ConvertResult {
   yaml: string;
   name?: string;

@@ -219,3 +219,40 @@ export function formatAxisTimestamp(input: string | undefined, spanMs: number): 
   }
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
+
+/** Single-source computation for whether a portal app can be opened and why it is disabled. */
+export interface PortalOpenMeta {
+  openHref?: string;
+  disabledTitle: string;
+}
+
+export function getPortalOpenMeta(app: {
+  name: string;
+  self?: boolean;
+  disableOpen?: boolean;
+  url?: string | null;
+}): PortalOpenMeta {
+  const openHref = !app.self && !app.disableOpen && app.url && /^https?:\/\//i.test(app.url)
+    ? app.url
+    : undefined;
+  const disabledTitle = app.self
+    ? 'Current app'
+    : app.disableOpen
+      ? 'Open is disabled for this app'
+      : !app.url
+        ? 'No URL configured for this app'
+        : !/^https?:\/\//i.test(app.url)
+          ? 'Unsupported URL scheme'
+          : `Open ${app.name}`;
+  return { openHref, disabledTitle };
+}
+
+/** Returns true when pointer movement exceeds the drag threshold (~4 px). */
+export function exceededDragThreshold(
+  start: { x: number; y: number } | null,
+  current: { x: number; y: number },
+  thresholdPx = 4
+): boolean {
+  if (!start) return false;
+  return Math.hypot(current.x - start.x, current.y - start.y) >= thresholdPx;
+}

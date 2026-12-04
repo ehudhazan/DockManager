@@ -430,6 +430,32 @@ public sealed class SqliteWalStore
             CreatedAt             TEXT NOT NULL,
             UpdatedAt             TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS AiUsageLogs (
+            Id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            UserId            INTEGER NOT NULL DEFAULT 0,
+            Username          TEXT NOT NULL DEFAULT '',
+            ProviderId        INTEGER,
+            ProviderName      TEXT NOT NULL DEFAULT '',
+            ProviderKind      INTEGER NOT NULL DEFAULT 0,
+            Model             TEXT NOT NULL DEFAULT '',
+            Operation         TEXT NOT NULL DEFAULT 'chat',
+            View              TEXT NOT NULL DEFAULT 'dashboard',
+            PromptTokens      INTEGER NOT NULL DEFAULT 0,
+            CompletionTokens  INTEGER NOT NULL DEFAULT 0,
+            CachedTokens      INTEGER NOT NULL DEFAULT 0,
+            TotalTokens       INTEGER NOT NULL DEFAULT 0,
+            IsEstimated       INTEGER NOT NULL DEFAULT 0,
+            LlmCalls          INTEGER NOT NULL DEFAULT 1,
+            ToolCalls         INTEGER NOT NULL DEFAULT 0,
+            LatencyMs         INTEGER NOT NULL DEFAULT 0,
+            Success           INTEGER NOT NULL DEFAULT 1,
+            Error             TEXT,
+            Timestamp         TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS IX_AiUsage_Timestamp ON AiUsageLogs(Timestamp DESC);
+        CREATE INDEX IF NOT EXISTS IX_AiUsage_User_Timestamp ON AiUsageLogs(UserId, Timestamp DESC);
+        CREATE INDEX IF NOT EXISTS IX_AiUsage_Provider_Model ON AiUsageLogs(ProviderName, Model, Timestamp DESC);
         """;
 
     private static string Iso(DateTimeOffset v) => v.ToUniversalTime().ToString("O");
@@ -1700,6 +1726,347 @@ public sealed class SqliteWalStore
 
     public Task DeleteLlmProviderAsync(long id, CancellationToken ct = default)
         => ExecAsync("DELETE FROM LlmProviders WHERE Id=$id", ct, ("$id", id));
+
+    // ──────────────────────────────────────────────────────────────────────
+    // AiUsageLogs
+    // ──────────────────────────────────────────────────────────────────────
+
+    private static AiTokenUsageRecord MapAiUsage(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        UserId = I64(r, "UserId"),
+        Username = S(r, "Username") ?? "",
+        ProviderId = I64Null(r, "ProviderId"),
+        ProviderName = S(r, "ProviderName") ?? "",
+        ProviderKind = (LlmProviderKind)I32(r, "ProviderKind"),
+        Model = S(r, "Model") ?? "",
+        Operation = S(r, "Operation") ?? "chat",
+        View = S(r, "View") ?? "dashboard",
+        PromptTokens = I32(r, "PromptTokens"),
+        CompletionTokens = I32(r, "CompletionTokens"),
+        CachedTokens = I32(r, "CachedTokens"),
+        TotalTokens = I32(r, "TotalTokens"),
+        IsEstimated = B(r, "IsEstimated"),
+        LlmCalls = I32Or(r, "LlmCalls", 1),
+        ToolCalls = I32(r, "ToolCalls"),
+        LatencyMs = I64(r, "LatencyMs"),
+        Success = B(r, "Success"),
+        Error = S(r, "Error"),
+        Timestamp = ParseIso(S(r, "Timestamp"))
+    };
+
+    public async Task<long> AddAiUsageAsync(AiTokenUsageRecord rec, CancellationToken ct = default)
+    {
+        await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = await CmdAsync(conn,
+            "INSERT INTO AiUsageLogs(UserId, Username, ProviderId, ProviderName, ProviderKind, Model, Operation, View, " +
+            "PromptTokens, CompletionTokens, CachedTokens, TotalTokens, IsEstimated, LlmCalls, ToolCalls, LatencyMs, Success, Error, Timestamp) " +
+            "VALUES($uid,$un,$pid,$pn,$pk,$m,$op,$vw,$pt,$cpt,$cat,$tt,$est,$lc,$tc,$lat,$ok,$err,$ts); " +
+            "SELECT last_insert_rowid();", ct,
+            ("$uid", rec.UserId),
+            ("$un", rec.Username ?? string.Empty),
+            ("$pid", rec.ProviderId),
+            ("$pn", rec.ProviderName ?? string.Empty),
+            ("$pk", (int)rec.ProviderKind),
+            ("$m", rec.Model ?? string.Empty),
+            ("$op", rec.Operation ?? "chat"),
+            ("$vw", rec.View ?? "dashboard"),
+            ("$pt", Math.Max(0, rec.PromptTokens)),
+            ("$cpt", Math.Max(0, rec.CompletionTokens)),
+            ("$cat", Math.Max(0, rec.CachedTokens)),
+            ("$tt", Math.Max(0, rec.TotalTokens)),
+            ("$est", rec.IsEstimated ? 1 : 0),
+            ("$lc", Math.Max(0, rec.LlmCalls)),
+            ("$tc", Math.Max(0, rec.ToolCalls)),
+            ("$lat", Math.Max(0, rec.LatencyMs)),
+            ("$ok", rec.Success ? 1 : 0),
+            ("$err", rec.Error),
+            ("$ts", Iso(rec.Timestamp))).ConfigureAwait(false);
+        rec.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        return rec.Id;
+    }
+
+    public async Task<long> GetAiTokenTotalsAsync(DateTimeOffset sinceUtc, long? userId = null, CancellationToken ct = default)
+    {
+        if (userId.HasValue)
+        {
+            return await QuerySingleAsync(
+                "SELECT COALESCE(SUM(TotalTokens), 0) FROM AiUsageLogs WHERE Timestamp >= $since AND UserId = $uid",
+                r => r.GetInt64(0), ct,
+                ("$since", Iso(sinceUtc)), ("$uid", userId.Value)).ConfigureAwait(false);
+        }
+        return await QuerySingleAsync(
+            "SELECT COALESCE(SUM(TotalTokens), 0) FROM AiUsageLogs WHERE Timestamp >= $since",
+            r => r.GetInt64(0), ct,
+            ("$since", Iso(sinceUtc))).ConfigureAwait(false);
+    }
+
+    private static (string WhereSql, List<(string Name, object? Value)> Args) BuildAiUsageWhere(
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        string? username = null,
+        string? providerName = null,
+        string? model = null,
+        string? operation = null,
+        bool? success = null)
+    {
+        var clauses = new List<string> { "Timestamp >= $fromTs", "Timestamp <= $toTs" };
+        var args = new List<(string Name, object? Value)>
+        {
+            ("$fromTs", Iso(fromUtc)),
+            ("$toTs", Iso(toUtc))
+        };
+        if (!string.IsNullOrWhiteSpace(username))
+        {
+            clauses.Add("LOWER(Username) = $un");
+            args.Add(("$un", username.Trim().ToLowerInvariant()));
+        }
+        if (!string.IsNullOrWhiteSpace(providerName))
+        {
+            clauses.Add("LOWER(ProviderName) = $pn");
+            args.Add(("$pn", providerName.Trim().ToLowerInvariant()));
+        }
+        if (!string.IsNullOrWhiteSpace(model))
+        {
+            clauses.Add("LOWER(Model) = $mod");
+            args.Add(("$mod", model.Trim().ToLowerInvariant()));
+        }
+        if (!string.IsNullOrWhiteSpace(operation))
+        {
+            clauses.Add("LOWER(Operation) = $op");
+            args.Add(("$op", operation.Trim().ToLowerInvariant()));
+        }
+        if (success.HasValue)
+        {
+            clauses.Add("Success = $ok");
+            args.Add(("$ok", success.Value ? 1 : 0));
+        }
+        return (" WHERE " + string.Join(" AND ", clauses), args);
+    }
+
+    public async Task<(List<AiTokenUsageRecord> Items, int Total)> QueryAiUsageAsync(
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        string? username = null,
+        string? providerName = null,
+        string? model = null,
+        string? operation = null,
+        bool? success = null,
+        int limit = 200,
+        int offset = 0,
+        CancellationToken ct = default)
+    {
+        var (whereSql, args) = BuildAiUsageWhere(fromUtc, toUtc, username, providerName, model, operation, success);
+        var total = (int)await QuerySingleAsync(
+            $"SELECT COUNT(*) FROM AiUsageLogs{whereSql}", r => r.GetInt64(0), ct, args.ToArray()).ConfigureAwait(false);
+        var clampedLimit = Math.Clamp(limit, 1, 5000);
+        var clampedOffset = Math.Max(0, offset);
+        var queryArgs = args.Concat(new (string, object?)[] { ("$limit", clampedLimit), ("$offset", clampedOffset) }).ToArray();
+        var items = await QueryAsync(
+            $"SELECT * FROM AiUsageLogs{whereSql} ORDER BY Id DESC LIMIT $limit OFFSET $offset",
+            MapAiUsage, ct, queryArgs).ConfigureAwait(false);
+        return (items, total);
+    }
+
+    public async Task<AiUsageReportDto> GetAiUsageReportAsync(
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        int days,
+        AiGuardrailsConfig guardrails,
+        long? currentUserId = null,
+        string? username = null,
+        string? providerName = null,
+        string? model = null,
+        int recentLimit = 100,
+        int recentOffset = 0,
+        CancellationToken ct = default)
+    {
+        var clampedDays = Math.Clamp(days, 1, 365);
+        var hourly = clampedDays <= 2;
+        var granularity = hourly ? "hour" : "day";
+
+        // Unfiltered window rows give stable dropdown facets; filtered rows power summary, charts, breakdowns & table.
+        var (facetWhere, facetArgs) = BuildAiUsageWhere(fromUtc, toUtc);
+        var facetUsers = await QueryAsync(
+            $"SELECT DISTINCT Username FROM AiUsageLogs{facetWhere} AND Username <> '' ORDER BY Username",
+            r => r.GetString(0), ct, facetArgs.ToArray()).ConfigureAwait(false);
+        var facetProviders = await QueryAsync(
+            $"SELECT DISTINCT ProviderName FROM AiUsageLogs{facetWhere} AND ProviderName <> '' ORDER BY ProviderName",
+            r => r.GetString(0), ct, facetArgs.ToArray()).ConfigureAwait(false);
+        var facetModels = await QueryAsync(
+            $"SELECT DISTINCT Model FROM AiUsageLogs{facetWhere} AND Model <> '' ORDER BY Model",
+            r => r.GetString(0), ct, facetArgs.ToArray()).ConfigureAwait(false);
+
+        var (whereSql, args) = BuildAiUsageWhere(fromUtc, toUtc, username, providerName, model);
+        var rows = await QueryAsync(
+            $"SELECT Username, ProviderName, ProviderKind, Model, View, PromptTokens, CompletionTokens, CachedTokens, TotalTokens, IsEstimated, ToolCalls, LatencyMs, Success, Timestamp FROM AiUsageLogs{whereSql}",
+            r => (
+                Username: r.GetString(0),
+                ProviderName: r.GetString(1),
+                ProviderKind: (LlmProviderKind)r.GetInt32(2),
+                Model: r.GetString(3),
+                View: r.GetString(4),
+                PromptTokens: r.GetInt32(5),
+                CompletionTokens: r.GetInt32(6),
+                CachedTokens: r.GetInt32(7),
+                TotalTokens: r.GetInt32(8),
+                IsEstimated: r.GetInt64(9) != 0,
+                ToolCalls: r.GetInt32(10),
+                LatencyMs: r.GetInt64(11),
+                Success: r.GetInt64(12) != 0,
+                Timestamp: ParseIso(r.GetString(13))
+            ),
+            ct, args.ToArray()).ConfigureAwait(false);
+
+        long totalReqs = rows.Count;
+        long okReqs = 0, errReqs = 0, sumTotal = 0, sumPrompt = 0, sumCompletion = 0, sumCached = 0, estReqs = 0, sumTools = 0, sumLatency = 0;
+        foreach (var x in rows)
+        {
+            if (x.Success) okReqs++; else errReqs++;
+            sumTotal += x.TotalTokens;
+            sumPrompt += x.PromptTokens;
+            sumCompletion += x.CompletionTokens;
+            sumCached += x.CachedTokens;
+            if (x.IsEstimated) estReqs++;
+            sumTools += x.ToolCalls;
+            sumLatency += x.LatencyMs;
+        }
+        var summary = new AiUsageSummaryDto(
+            totalReqs, okReqs, errReqs, sumTotal, sumPrompt, sumCompletion, sumCached, estReqs, sumTools,
+            totalReqs > 0 ? sumLatency / totalReqs : 0,
+            totalReqs > 0 ? Math.Round((double)sumTotal / totalReqs, 1) : 0.0);
+
+        // Continuous zero-filled time-series buckets so charts always have >= 2 continuous points.
+        static DateTimeOffset TruncateBucket(DateTimeOffset dt, bool byHour)
+        {
+            var u = dt.UtcDateTime;
+            return byHour
+                ? new DateTimeOffset(u.Year, u.Month, u.Day, u.Hour, 0, 0, TimeSpan.Zero)
+                : new DateTimeOffset(u.Year, u.Month, u.Day, 0, 0, 0, TimeSpan.Zero);
+        }
+
+        var bucketStart = TruncateBucket(fromUtc, hourly);
+        var bucketEnd = TruncateBucket(toUtc, hourly);
+        if (bucketEnd <= bucketStart)
+            bucketStart = hourly ? bucketEnd.AddHours(-1) : bucketEnd.AddDays(-1);
+
+        var step = hourly ? TimeSpan.FromHours(1) : TimeSpan.FromDays(1);
+        var buckets = new SortedDictionary<DateTimeOffset, (long Reqs, long Err, long Prompt, long Comp, long Cached, long Total)>();
+        for (var cur = bucketStart; cur <= bucketEnd; cur = cur.Add(step))
+            buckets[cur] = default;
+
+        foreach (var x in rows)
+        {
+            var key = TruncateBucket(x.Timestamp, hourly);
+            if (!buckets.TryGetValue(key, out var b)) b = default;
+            buckets[key] = (
+                b.Reqs + 1,
+                b.Err + (x.Success ? 0 : 1),
+                b.Prompt + x.PromptTokens,
+                b.Comp + x.CompletionTokens,
+                b.Cached + x.CachedTokens,
+                b.Total + x.TotalTokens);
+        }
+
+        var timeSeries = buckets.Select(kv => new AiUsageBucketDto(
+            kv.Key.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture),
+            kv.Value.Reqs, kv.Value.Err, kv.Value.Prompt, kv.Value.Comp, kv.Value.Cached, kv.Value.Total)).ToList();
+
+        var byProvider = rows
+            .GroupBy(x => (Name: string.IsNullOrEmpty(x.ProviderName) ? "(none)" : x.ProviderName, Kind: x.ProviderKind))
+            .Select(g => new AiUsageProviderBreakdownDto(
+                g.Key.Name,
+                g.Key.Kind,
+                g.LongCount(),
+                g.LongCount(x => !x.Success),
+                g.Sum(x => (long)x.PromptTokens),
+                g.Sum(x => (long)x.CompletionTokens),
+                g.Sum(x => (long)x.CachedTokens),
+                g.Sum(x => (long)x.TotalTokens),
+                g.LongCount() > 0 ? g.Sum(x => x.LatencyMs) / g.LongCount() : 0))
+            .OrderByDescending(p => p.TotalTokens)
+            .ThenByDescending(p => p.Requests)
+            .ToList();
+
+        var byModel = rows
+            .GroupBy(x => (Model: string.IsNullOrEmpty(x.Model) ? "(none)" : x.Model, ProviderName: string.IsNullOrEmpty(x.ProviderName) ? "(none)" : x.ProviderName))
+            .Select(g => new AiUsageModelBreakdownDto(
+                g.Key.Model,
+                g.Key.ProviderName,
+                g.LongCount(),
+                g.Sum(x => (long)x.PromptTokens),
+                g.Sum(x => (long)x.CompletionTokens),
+                g.Sum(x => (long)x.CachedTokens),
+                g.Sum(x => (long)x.TotalTokens),
+                g.LongCount() > 0 ? g.Sum(x => x.LatencyMs) / g.LongCount() : 0))
+            .OrderByDescending(m => m.TotalTokens)
+            .ThenByDescending(m => m.Requests)
+            .ToList();
+
+        var byUser = rows
+            .GroupBy(x => string.IsNullOrEmpty(x.Username) ? "(unknown)" : x.Username, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new AiUsageUserBreakdownDto(
+                g.Key,
+                g.LongCount(),
+                g.LongCount(x => !x.Success),
+                g.Sum(x => (long)x.TotalTokens),
+                g.Sum(x => (long)x.ToolCalls),
+                g.Max(x => x.Timestamp)))
+            .OrderByDescending(u => u.TotalTokens)
+            .ThenByDescending(u => u.Requests)
+            .ToList();
+
+        var byView = rows
+            .GroupBy(x => string.IsNullOrEmpty(x.View) ? "dashboard" : x.View, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new AiUsageViewBreakdownDto(
+                g.Key,
+                g.LongCount(),
+                g.Sum(x => (long)x.TotalTokens)))
+            .OrderByDescending(v => v.TotalTokens)
+            .ThenByDescending(v => v.Requests)
+            .ToList();
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var utcDayStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, nowUtc.Day, 0, 0, 0, TimeSpan.Zero);
+        var utcMonthStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, 1, 0, 0, 0, TimeSpan.Zero);
+        var todayOrg = await GetAiTokenTotalsAsync(utcDayStart, null, ct).ConfigureAwait(false);
+        var monthOrg = await GetAiTokenTotalsAsync(utcMonthStart, null, ct).ConfigureAwait(false);
+        var todayUser = currentUserId.HasValue
+            ? await GetAiTokenTotalsAsync(utcDayStart, currentUserId.Value, ct).ConfigureAwait(false)
+            : 0;
+
+        var budgets = new AiUsageBudgetsDto(
+            todayOrg,
+            guardrails.DailyTokenBudgetOrg,
+            monthOrg,
+            guardrails.MonthlyTokenBudgetOrg,
+            todayUser,
+            guardrails.DailyTokenBudgetPerUser);
+
+        var clampedRecentLimit = Math.Clamp(recentLimit, 1, 500);
+        var clampedRecentOffset = Math.Max(0, recentOffset);
+        var (recentItems, recentTotal) = await QueryAiUsageAsync(
+            fromUtc, toUtc, username, providerName, model, null, null,
+            clampedRecentLimit, clampedRecentOffset, ct).ConfigureAwait(false);
+
+        return new AiUsageReportDto(
+            clampedDays,
+            fromUtc,
+            toUtc,
+            granularity,
+            summary,
+            budgets,
+            timeSeries,
+            byProvider,
+            byModel,
+            byUser,
+            byView,
+            new AiUsageFacetsDto(facetUsers, facetProviders, facetModels),
+            new AiUsageRecentPageDto(recentTotal, clampedRecentLimit, clampedRecentOffset, recentItems));
+    }
+
+    public Task<int> PruneOldAiUsageAsync(DateTimeOffset olderThanUtc, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM AiUsageLogs WHERE Timestamp < $c", ct, ("$c", Iso(olderThanUtc)));
 
     /// <summary>Runs a raw scalar query. Intended for diagnostics and health checks.</summary>
     public async Task<long> ScalarLongAsync(string sql, CancellationToken ct = default)

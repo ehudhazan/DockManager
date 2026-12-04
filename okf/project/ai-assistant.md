@@ -4,7 +4,7 @@ title: Contextual AI assistant and smart recommendations
 description: How the built-in contextual AI assistant connects to 7 BYOK LLM providers securely via CryptoVault and pure-C# AWS SigV4, generates contextual recommendations, and runs read-only or user-confirmed MCP tools.
 tags: [ai, llm, bedrock, sigv4, recommendations, mcp, security, ssrf]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T08:45:30Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T14:23:53Z }
 sources:
   - id: llm-service
     resource: ../../src/eh.DockManager.Server/Ai/LlmAssistantService.cs
@@ -38,9 +38,36 @@ external AI or AWS SDK NuGet packages:[^llm-service]
 * **SSRF protection:** `LlmAssistantService.ValidateProviderUrlAsync` blocks `169.254.169.254`,
   `metadata.google.internal`, non-`http(s)` schemes, and disallowed metadata targets while allowing
   explicit private gateways (such as LAN Ollama or LiteLLM instances).
-* **Route separation from `/mcp`:** `/api/ai/providers*` and `/api/ai/chat*` are excluded from the
-  `/mcp` tool surface (`route-tool-allowlist.json`) so external MCP agents cannot alter configured LLM
-  credentials or drive nested model loops.
+* **Route separation from `/mcp`:** `/api/ai/providers*`, `/api/ai/guardrails`, `/api/ai/usage`, and `/api/ai/chat*`
+  are excluded from the `/mcp` tool surface (`route-tool-allowlist.json`) so external MCP agents cannot
+  alter configured LLM credentials, weaken organization safety guardrails, or drive nested model loops.
+
+# Dedicated AI & Guardrails menu and safety limits (`AiGuardrailsConfig`)
+
+A dedicated admin **AI & Guardrails** view (`#ai`, `Configure` group in `NAV`, rendered by
+`AiSettingsView.tsx`) exposes four tabs (**Guardrails & Limitations**, **Usage & Tokens**,
+**LLM Providers (BYOK)**, and **External MCP & Audit**), persisted in SQLite (`ai.guardrails` via
+`GET`/`PUT /api/ai/guardrails`) and enforced server-side inside `LlmAssistantService`:[^llm-service]
+
+* **Master switch & RBAC gate:** `Enabled` toggles AI chat completions globally; `AllowNonAdminUsers`
+  keeps non-admin accounts blocked unless explicitly permitted (bounded by `RbacService` scopes).
+* **Execution boundaries:** `ReadOnlyMode` locks all tool calls to `list`/`read`, `BlockDestructiveTools`
+  hides and refuses deletes/`exec_command`/rollbacks/`restore_backup`/`regenerate_certificate`/`signal_host_process`,
+  `RequireApprovalForWrites` pauses mutating tools for explicit confirmation, and
+  `RequireTotpForDestructive` triggers TOTP step-up verification when 2FA is active.
+* **Egress scrubbing, output cap & token budgets:** `RedactSecretsInPrompts` scrubs `ehdm_…`, API keys (`sk-…`), `AKIA…`,
+  `Bearer` headers, and PEM private-key blocks before sending prompts or tool outputs to any model;
+  `MaxToolStepsCap` (`1–10`), `MaxPromptChars` (`500–32,000`), `MaxMessagesPerConversation` (`4–40`),
+  `MaxOutputTokensPerCall` (`256–16,384`, default `2048`), `DailyTokenBudgetOrg`, `DailyTokenBudgetPerUser`,
+  `MonthlyTokenBudgetOrg`, `BlockedTools`, and `CustomSystemInstructions` enforce organization limits on every chat and confirmation request. Exceeded token budgets block before LLM calls, log an `ai.budget_exceeded` audit event, and record a failed entry in `AiUsageLogs`.
+* **Drawer & per-reply token metrics:** `AiAssistantDrawer` displays active policy badges under its header, links
+  directly to `#ai` via a **Guardrails** header button, and renders `AiTurnUsageDto` (`total`, `in` / `out` tokens, optional `est.` flag, and latency) below assistant replies.
+
+# Token usage accounting & reporting (`AiUsageLogs` / `#ai` → Usage & Tokens)
+
+* **Server-side extraction across all 7 providers:** `LlmAssistantService.ExtractTokenUsage` parses native token counters across OpenAI/OpenRouter/LiteLLM (`usage.prompt_tokens`/`completion_tokens`/`prompt_tokens_details.cached_tokens`/`total_tokens`), Ollama (`prompt_eval_count`/`eval_count` plus OpenAI-compatible usage), Anthropic (`input_tokens` + `cache_read_input_tokens` + `cache_creation_input_tokens` / `output_tokens`), Gemini (`usageMetadata.promptTokenCount`/`candidatesTokenCount`/`thoughtsTokenCount`/`cachedContentTokenCount`/`totalTokenCount`), and Bedrock (`usage.inputTokens`/`outputTokens`/`cacheReadInputTokens`/`totalTokens`). When a provider or gateway omits usage metadata, it falls back to character-based estimation (~4 chars/token) with `IsEstimated = true`.
+* **SQLite persistence & retention pruning:** Every `chat`, `confirm`, and provider `test` invocation persists an `AiTokenUsageRecord` into `AiUsageLogs` (`SqliteWalStore`) with user, provider, model, operation, active view, input/output/cached/total tokens, call counts, latency, and status/error. Startup and `audit.retentionDays` updates prune aged `AiUsageLogs` rows alongside `AuditLogs` via `PruneOldAiUsageAsync`.
+* **Report API, exports & UI:** Admin-only `GET /api/ai/usage` returns `AiUsageReportDto` (`?days`, `?user`, `?provider`, `?model`, `?limit`, `?offset`, `?format=csv|jsonl`) with continuous hourly (`<= 2d`) or daily (`> 2d`) zero-filled `TimeSeries`, UTC budget counters, `ByProvider`, `ByModel`, `ByUser`, `ByView`, filter `Facets`, paginated `Recent` records, and CSV (`dockmanager-ai-usage.csv`) / JSONL (`dockmanager-ai-usage.jsonl`) downloads rendered responsively across desktop tables and mobile stacked cards in `AiUsagePanel.tsx`.[^llm-service]
 
 # Page-aware tool execution & confirmation safety
 

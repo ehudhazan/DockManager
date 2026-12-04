@@ -262,27 +262,32 @@ export function InfoTip({ label, children, className }: { label: string; childre
 export function PageHeader({
   title,
   subtitle,
+  eyebrow,
   icon,
   info,
   actions
 }: {
   title: string;
   subtitle?: ReactNode;
+  eyebrow?: string;
   icon?: IconName;
   info?: ReactNode;
   actions?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-start gap-3">
+    <div className="flex flex-wrap items-start gap-3 border-b border-ink-800/80 pb-3.5">
       {icon && (
-        <span className="mt-0.5 hidden h-10 w-10 items-center justify-center rounded-xl border border-ink-700 bg-ink-850/70 text-accent sm:inline-flex">
+        <span className="mt-0.5 hidden h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-soft/30 bg-gradient-to-br from-accent/20 via-ink-850 to-ink-900 text-accent shadow-sm sm:inline-flex">
           <Icon name={icon} className="h-5 w-5" />
         </span>
       )}
       {/* `min-w-[12rem]`: keep the title and subtitle from being squeezed into a narrow column by actions on mobile */}
       <div className="min-w-[12rem] flex-1">
+        {eyebrow && (
+          <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wider text-accent/90">{eyebrow}</div>
+        )}
         <div className="flex min-w-0 items-center gap-1.5">
-          <h1 className="min-w-0 break-words text-lg font-semibold sm:text-xl">{title}</h1>
+          <h1 className="min-w-0 break-words text-lg font-semibold tracking-tight sm:text-xl">{title}</h1>
           {info && <InfoTip label={title}>{info}</InfoTip>}
         </div>
         {subtitle && <p className="mt-0.5 text-xs text-slate-400 sm:text-sm">{subtitle}</p>}
@@ -308,7 +313,7 @@ export function Section({
   className?: string;
 }) {
   return (
-    <section className={classNames('card dense-card', className)}>
+    <section className={classNames('card dense-card min-w-0 max-w-full', className)}>
       {(title || actions) && (
         <div className="mb-3 flex flex-wrap items-start gap-2">
           {title && (
@@ -353,11 +358,11 @@ export function StatTile({
   compact?: boolean;
 }) {
   const tones: Record<string, string> = {
-    accent: 'text-accent',
-    ok: 'text-emerald-300',
-    warn: 'text-amber-300',
-    bad: 'text-red-300',
-    violet: 'text-violet-300'
+    accent: 'text-accent border-accent-soft/25 bg-accent/10',
+    ok: 'text-emerald-300 border-emerald-700/35 bg-emerald-500/10',
+    warn: 'text-amber-300 border-amber-700/35 bg-amber-500/10',
+    bad: 'text-red-300 border-red-700/35 bg-red-500/10',
+    violet: 'text-violet-300 border-violet-700/35 bg-violet-500/10'
   };
   const interactive = Boolean(onClick);
   const hintTitle = typeof hint === 'string' ? hint : undefined;
@@ -365,38 +370,37 @@ export function StatTile({
     <>
       <div className="flex min-w-0 items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className={classNames('inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-ink-700 bg-ink-900/70', tones[tone])}>
+          <span className={classNames('inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border', tones[tone])}>
             <Icon name={icon} className="h-3.5 w-3.5" />
           </span>
           <span className="truncate text-xs font-medium text-slate-300" title={label}>{label}</span>
         </div>
         {interactive && (
-          <Icon name="chevronRight" className="h-3.5 w-3.5 shrink-0 text-slate-400 transition-colors group-hover:text-accent" />
+          <Icon name="chevronRight" className="h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform group-hover:translate-x-0.5 group-hover:text-accent" />
         )}
       </div>
-      <div className="mt-2 truncate text-base font-semibold leading-tight tabular-nums sm:text-lg" title={value}>{value}</div>
+      <div className="mt-2 truncate text-base font-semibold leading-tight tracking-tight tabular-nums sm:text-lg" title={value}>{value}</div>
       {hint && <div className="mt-0.5 truncate text-[11px] text-slate-400" title={hintTitle}>{hint}</div>}
     </>
   ) : (
     <>
       <div className="flex items-start justify-between gap-2">
-        <span className={classNames('inline-flex h-9 w-9 items-center justify-center rounded-lg border border-ink-700 bg-ink-900/70', tones[tone])}>
+        <span className={classNames('inline-flex h-9 w-9 items-center justify-center rounded-xl border shadow-sm', tones[tone])}>
           <Icon name={icon} className="h-4 w-4" />
         </span>
         {interactive && (
           <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-slate-400 transition-colors group-hover:text-accent">
             Open
-            <Icon name="chevronRight" className="h-3 w-3" />
+            <Icon name="chevronRight" className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
           </span>
         )}
       </div>
-      <div className="mt-3 text-2xl font-semibold tabular-nums">{value}</div>
+      <div className="mt-3 text-2xl font-semibold tracking-tight tabular-nums">{value}</div>
       <div className="text-xs font-medium text-slate-300">{label}</div>
       {hint && <div className="mt-0.5 text-[11px] text-slate-400">{hint}</div>}
     </>
   );
 
-  const pad = compact ? 'p-3' : 'p-4';
   return (
     <div className="relative h-full min-w-0">
       {interactive ? (
@@ -405,15 +409,14 @@ export function StatTile({
           onClick={onClick}
           aria-pressed={active}
           className={classNames(
-            'card group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-all hover:bg-ink-850 hover:outline-accent-soft/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
-            active && 'border-accent-soft/80 bg-accent-muted/25 ring-1 ring-accent/60',
-            pad
+            'card dense-stat group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-all hover:-translate-y-0.5 hover:border-ink-600 hover:bg-ink-850 hover:outline-accent-soft/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
+            active && 'border-accent-soft/80 bg-accent-muted/25 ring-1 ring-accent/60'
           )}
         >
           {body}
         </button>
       ) : (
-        <div className={classNames('card flex h-full w-full min-w-0 flex-col justify-between', pad)}>{body}</div>
+        <div className="card dense-stat flex h-full w-full min-w-0 flex-col justify-between">{body}</div>
       )}
       {info && (
         <span className={classNames('absolute z-10', compact ? 'bottom-2 right-2' : 'bottom-3 right-3')}>
@@ -839,18 +842,20 @@ export function counterRate(previous: number | undefined, current: number, secon
 
 export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; onChange: (value: T) => void; tabs: { key: T; label: string; icon?: IconName; badge?: ReactNode }[] }) {
   return (
-    <div className="flex gap-1 overflow-x-auto rounded-xl border border-ink-700 bg-ink-900/60 p-1">
+    <div className="flex max-w-full flex-wrap gap-1 rounded-xl border border-ink-700/80 bg-ink-900/75 p-1 shadow-inner sm:inline-flex">
       {tabs.map((tab) => (
         <button
           key={tab.key}
           type="button"
           onClick={() => onChange(tab.key)}
           className={classNames(
-            'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
-            value === tab.key ? 'bg-accent-muted/60 text-white' : 'text-slate-400 hover:bg-ink-800 hover:text-slate-200'
+            'inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all duration-150 sm:px-3',
+            value === tab.key
+              ? 'bg-ink-800 text-white shadow-sm ring-1 ring-accent-soft/45'
+              : 'text-slate-400 hover:bg-ink-800/60 hover:text-slate-200'
           )}
         >
-          {tab.icon && <Icon name={tab.icon} className="h-3.5 w-3.5" />}
+          {tab.icon && <Icon name={tab.icon} className="h-3.5 w-3.5 shrink-0" />}
           {tab.label}
           {tab.badge}
         </button>

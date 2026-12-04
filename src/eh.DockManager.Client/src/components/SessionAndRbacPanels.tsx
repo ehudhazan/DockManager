@@ -56,26 +56,28 @@ export function MySessionsPanel({ notify }: { notify: Notify }) {
       ) : (
         <div className="space-y-2">
           {sessions.map((s) => (
-            <div key={s.sessionId} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700 bg-ink-900/50 p-2.5 text-xs">
-              <div className="min-w-0 space-y-0.5">
+            <div key={s.sessionId} className="flex flex-col gap-2 rounded-lg border border-ink-700 bg-ink-900/50 p-2.5 text-xs sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-[11px] font-semibold text-slate-200">{s.sessionId.slice(0, 12)}</span>
                   <StatusPill status={s.authMethod} dot={false} />
                   {s.current && <StatusPill status="Current session" />}
                 </div>
-                <div className="truncate text-[11px] text-slate-400">
+                <div className="break-words text-[11px] text-slate-400">
                   IP: {s.ipAddress ?? 'unknown'} · Last active {formatRelative(s.lastSeenAt)} ({formatExactTimestamp(s.lastSeenAt)})
                 </div>
-                {s.userAgent && <div className="max-w-xl truncate text-[10px] text-slate-500">{s.userAgent}</div>}
+                {s.userAgent && <div className="break-all text-[10px] text-slate-500 line-clamp-2">{s.userAgent}</div>}
               </div>
-              <ConfirmButton
-                label="Revoke"
-                onConfirm={async () => {
-                  await api.revokeMySession(s.sessionId);
-                  notify('Session revoked.', 'info');
-                  await load();
-                }}
-              />
+              <div className="self-end sm:self-center">
+                <ConfirmButton
+                  label="Revoke"
+                  onConfirm={async () => {
+                    await api.revokeMySession(s.sessionId);
+                    notify('Session revoked.', 'info');
+                    await load();
+                  }}
+                />
+              </div>
             </div>
           ))}
         </div>
@@ -133,28 +135,39 @@ export function RbacManagementPanel({ users, notify }: { users: UserInfo[]; noti
       <div className="grid gap-4 lg:grid-cols-2">
         <Section title="Enterprise Custom RBAC Roles" description="Define reusable granular scope sets assigned to users or teams.">
           <div className="space-y-2 mb-3">
-            {roles.map((r) => (
-              <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700 bg-ink-900/50 p-2.5 text-xs">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-slate-100">{r.name}</span>
-                    {r.isBuiltIn && <StatusPill status="Built-in" dot={false} />}
+            {roles.map((r) => {
+              const scopeTokens = (r.scopes ?? '').split(/[;,]/).map((s) => s.trim()).filter(Boolean);
+              return (
+                <div key={r.id} className="flex flex-col gap-2 rounded-lg border border-ink-700 bg-ink-900/50 p-2.5 text-xs sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-100">{r.name}</span>
+                      {r.isBuiltIn && <StatusPill status="Built-in" dot={false} />}
+                    </div>
+                    {r.description && <div className="break-words text-[11px] text-slate-400">{r.description}</div>}
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {scopeTokens.map((tok) => (
+                        <span key={tok} className="max-w-full break-all rounded bg-ink-950/70 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                          {tok}
+                        </span>
+                      ))}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-400">{r.description}</div>
-                  <div className="mt-1 font-mono text-[10px] text-accent">{r.scopes}</div>
+                  {!r.isBuiltIn && (
+                    <div className="self-end sm:self-center">
+                      <ConfirmButton
+                        label="Delete"
+                        onConfirm={async () => {
+                          await api.deleteRbacRole(r.id);
+                          notify(`Deleted role ${r.name}.`, 'info');
+                          await load();
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
-                {!r.isBuiltIn && (
-                  <ConfirmButton
-                    label="Delete"
-                    onConfirm={async () => {
-                      await api.deleteRbacRole(r.id);
-                      notify(`Deleted role ${r.name}.`, 'info');
-                      await load();
-                    }}
-                  />
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
           <form
             onSubmit={async (e) => {
@@ -197,7 +210,7 @@ export function RbacManagementPanel({ users, notify }: { users: UserInfo[]; noti
                 );
               })}
             </div>
-            <button type="submit" className="btn-primary text-xs">
+            <button type="submit" className="btn-primary w-full text-xs sm:w-auto">
               Save Role
             </button>
           </form>
@@ -209,22 +222,26 @@ export function RbacManagementPanel({ users, notify }: { users: UserInfo[]; noti
               <EmptyState icon="users" title="No teams yet" hint="Create a team below to assign group scopes." />
             ) : (
               teams.map((t) => (
-                <div key={t.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700 bg-ink-900/50 p-2.5 text-xs">
-                  <div>
-                    <div className="font-semibold text-slate-100">{t.name}</div>
-                    <div className="text-[11px] text-slate-400">
+                <div key={t.id} className="flex flex-col gap-2 rounded-lg border border-ink-700 bg-ink-900/50 p-2.5 text-xs sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="truncate font-semibold text-slate-100">{t.name}</div>
+                    <div className="break-words text-[11px] text-slate-400">
                       Members: {t.memberIds.length} {t.externalGroup ? `· SSO Group: ${t.externalGroup}` : ''}
                     </div>
-                    {t.scopes && <div className="mt-0.5 font-mono text-[10px] text-accent">{t.scopes}</div>}
+                    {t.scopes && (
+                      <div className="break-all font-mono text-[10px] text-accent">{t.scopes}</div>
+                    )}
                   </div>
-                  <ConfirmButton
-                    label="Delete"
-                    onConfirm={async () => {
-                      await api.deleteRbacTeam(t.id);
-                      notify(`Deleted team ${t.name}.`, 'info');
-                      await load();
-                    }}
-                  />
+                  <div className="self-end sm:self-center">
+                    <ConfirmButton
+                      label="Delete"
+                      onConfirm={async () => {
+                        await api.deleteRbacTeam(t.id);
+                        notify(`Deleted team ${t.name}.`, 'info');
+                        await load();
+                      }}
+                    />
+                  </div>
                 </div>
               ))
             )}
@@ -284,20 +301,21 @@ export function RbacManagementPanel({ users, notify }: { users: UserInfo[]; noti
               {users.map((u) => {
                 const checked = teamMembers.includes(u.id);
                 return (
-                  <label key={u.id} className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-ink-700 px-2 py-1 text-[11px]">
+                  <label key={u.id} className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded border border-ink-700 px-2 py-1 text-[11px]">
                     <input
                       type="checkbox"
+                      className="shrink-0"
                       checked={checked}
                       onChange={() =>
                         setTeamMembers((prev) => (checked ? prev.filter((x) => x !== u.id) : [...prev, u.id]))
                       }
                     />
-                    {u.username}
+                    <span className="min-w-0 break-all">{u.username}</span>
                   </label>
                 );
               })}
             </div>
-            <button type="submit" className="btn-primary text-xs">
+            <button type="submit" className="btn-primary w-full text-xs sm:w-auto">
               Create Team
             </button>
           </form>
@@ -314,7 +332,7 @@ export function RbacManagementPanel({ users, notify }: { users: UserInfo[]; noti
               if (id !== '') void loadSessions(id);
               else setUserSessions([]);
             }}
-            className="input max-w-xs text-xs"
+            className="input w-full text-xs sm:max-w-xs"
           >
             <option value="">Select user account…</option>
             {users.map((u) => (
@@ -337,8 +355,8 @@ export function RbacManagementPanel({ users, notify }: { users: UserInfo[]; noti
         {userSessions.length > 0 && (
           <div className="mt-3 space-y-1.5">
             {userSessions.map((s) => (
-              <div key={s.sessionId} className="flex flex-wrap items-center justify-between gap-2 rounded border border-ink-700 bg-ink-900/50 p-2 text-xs">
-                <div>
+              <div key={s.sessionId} className="flex flex-col gap-2 rounded border border-ink-700 bg-ink-900/50 p-2 text-xs sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1 break-words">
                   <span className="font-mono font-semibold">{s.sessionId.slice(0, 12)}</span> · {s.authMethod} · IP {s.ipAddress ?? '—'} · Last seen{' '}
                   {formatExactTimestamp(s.lastSeenAt)}
                 </div>
@@ -348,7 +366,7 @@ export function RbacManagementPanel({ users, notify }: { users: UserInfo[]; noti
                     await api.revokeUserSession(Number(selectedUserId), s.sessionId);
                     await loadSessions(Number(selectedUserId));
                   }}
-                  className="btn-danger px-2 py-0.5 text-[11px]"
+                  className="btn-danger self-end px-2 py-0.5 text-[11px] sm:self-center"
                 >
                   Revoke
                 </button>

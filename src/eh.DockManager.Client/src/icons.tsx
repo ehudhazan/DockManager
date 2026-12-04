@@ -6,6 +6,8 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
+  Ban,
+  BarChart3,
   Bell,
   BookOpen,
   Bot,
@@ -70,6 +72,7 @@ import {
   RotateCcw,
   RotateCw,
   Rows3,
+  ScrollText,
   Search,
   Send,
   Server,
@@ -177,7 +180,10 @@ export type IconName =
   | 'keyRound'
   | 'xCircle'
   | 'fileSpreadsheet'
-  | 'downloadCloud';
+  | 'downloadCloud'
+  | 'scrollText'
+  | 'ban'
+  | 'barChart';
 
 const ICONS: Record<IconName, LucideIcon> = {
   layoutGrid: LayoutGrid,
@@ -266,7 +272,10 @@ const ICONS: Record<IconName, LucideIcon> = {
   keyRound: KeyRound,
   xCircle: XCircle,
   fileSpreadsheet: FileSpreadsheet,
-  downloadCloud: CloudDownload
+  downloadCloud: CloudDownload,
+  scrollText: ScrollText,
+  ban: Ban,
+  barChart: BarChart3
 };
 
 export function Icon({

@@ -2047,6 +2047,198 @@ try
         }
     });
 
+    // 42. AI guardrails, limitations, secret redaction & human-readable target formatting
+    await TestAsync("42. AI guardrails policy, secret redaction & readable event target formatting", async () =>
+    {
+        var httpFactory42 = new ServiceCollection().AddHttpClient().BuildServiceProvider().GetRequiredService<IHttpClientFactory>();
+        var proxyProvider42 = new DynamicProxyConfigProvider();
+        var portalCfg42 = new PortalProxyConfigurator(store, proxyProvider42, new ConfigurationBuilder().Build(),
+            loggerFactory.CreateLogger<PortalProxyConfigurator>(), dockerFactory);
+        var kube42 = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var notifier42 = new WebhookNotifier(store, httpFactory42, vault, loggerFactory.CreateLogger<WebhookNotifier>());
+        var wol42 = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp42 = new McpServer(compose, parser, new ComposeSchemaValidator(), dockerFactory,
+            kube42, store, portalCfg42, null!, certs, vault, notifier42, wol42, loggerFactory.CreateLogger<McpServer>());
+        var rbac42 = new RbacService(store);
+        var hostMetrics42 = new HostMetricsCollector(dockerFactory, store, notifier42, loggerFactory.CreateLogger<HostMetricsCollector>());
+        var selfUpdate42 = new SelfUpdateService(dockerFactory, store, loggerFactory.CreateLogger<SelfUpdateService>());
+        var rec42 = new RecommendationsEngine(store, compose, dockerFactory, hostMetrics42, selfUpdate42, certs);
+        var aiSvc = new LlmAssistantService(store, vault, httpFactory42, mcp42, rbac42, rec42, compose, hostMetrics42, selfUpdate42,
+            loggerFactory.CreateLogger<LlmAssistantService>());
+
+        var saved = await aiSvc.SaveGuardrailsAsync(new AiGuardrailsConfig
+        {
+            Enabled = false,
+            AllowNonAdminUsers = false,
+            ReadOnlyMode = true,
+            BlockDestructiveTools = true,
+            MaxToolStepsCap = 99,
+            MaxPromptChars = 10,
+            MaxMessagesPerConversation = 1,
+            BlockedTools = new List<string> { "pull_image", "PULL_IMAGE", "  " }
+        });
+        Assert(!saved.Enabled && saved.MaxToolStepsCap == 10 && saved.MaxPromptChars == 500 && saved.MaxMessagesPerConversation == 4,
+            "AiGuardrailsConfig.Normalize must clamp bounds cleanly");
+        Assert(saved.BlockedTools.Count == 1 && saved.BlockedTools[0] == "pull_image",
+            "AiGuardrailsConfig.Normalize must deduplicate BlockedTools");
+
+        var adminUser = new User { Id = 1, Username = "admin", Role = UserRole.Admin, Approved = true };
+        var viewerUser = new User { Id = 99, Username = "viewer", Role = UserRole.Viewer, Approved = true };
+
+        var disabledResp = await aiSvc.ChatAsync(adminUser, null, new List<AiInputMessage> { new("user", "hi") }, new AiPageContext("dashboard"), CancellationToken.None);
+        Assert(!disabledResp.Ok && (disabledResp.Error?.Contains("disabled", StringComparison.OrdinalIgnoreCase) ?? false),
+            "ChatAsync must reject requests when guardrails.Enabled is false");
+
+        await aiSvc.SaveGuardrailsAsync(new AiGuardrailsConfig
+        {
+            Enabled = true,
+            AllowNonAdminUsers = false,
+            MaxPromptChars = 500
+        });
+        var viewerBlocked = await aiSvc.ChatAsync(viewerUser, null, new List<AiInputMessage> { new("user", "hi") }, new AiPageContext("dashboard"), CancellationToken.None);
+        Assert(!viewerBlocked.Ok && (viewerBlocked.Error?.Contains("Administrators", StringComparison.OrdinalIgnoreCase) ?? false),
+            "ChatAsync must block non-admin users when AllowNonAdminUsers is false");
+
+        var oversizedPrompt = new string('x', 600);
+        var promptTooLong = await aiSvc.ChatAsync(adminUser, null, new List<AiInputMessage> { new("user", oversizedPrompt) }, new AiPageContext("dashboard"), CancellationToken.None);
+        Assert(!promptTooLong.Ok && (promptTooLong.Error?.Contains("limit", StringComparison.OrdinalIgnoreCase) ?? false),
+            "ChatAsync must enforce MaxPromptChars guardrail");
+
+        var scrubbed = LlmAssistantService.RedactSecrets(
+            "token=ehdm_SecretToken123456 key=sk-proj-abcdef123456789012 aws=AKIAIOSFODNN7EXAMPLE hdr='Bearer SuperSecretBearer1234' -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----");
+        Assert(!scrubbed.Contains("ehdm_SecretToken") && !scrubbed.Contains("sk-proj-") && !scrubbed.Contains("AKIAIOSFODNN7EXAMPLE")
+               && !scrubbed.Contains("SuperSecretBearer") && !scrubbed.Contains("BEGIN PRIVATE KEY"),
+            $"RedactSecrets must scrub all secret classes, got: {scrubbed}");
+
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"] = "postgres:16"
+        };
+        var resolvedTarget = AuditLogEnricher.FormatReadableTarget(
+            "image.remove", "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", map);
+        Assert(resolvedTarget == "postgres:16 (0123456789ab)",
+            $"Expected resolved human target 'postgres:16 (0123456789ab)', got '{resolvedTarget}'");
+
+        var shortenedUnknown = AuditLogEnricher.FormatReadableTarget(
+            "image.remove", "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+        Assert(shortenedUnknown == "image fedcba987654",
+            $"Expected unknown hash fallback 'image fedcba987654', got '{shortenedUnknown}'");
+
+        await aiSvc.SaveGuardrailsAsync(new AiGuardrailsConfig());
+    });
+
+    // 43. AI token usage extraction (all providers), SQLite usage report aggregation & token budget enforcement
+    await TestAsync("43. AI token usage extraction (all providers), SQLite usage report aggregation & token budget enforcement", async () =>
+    {
+        using var openAiDoc = JsonDocument.Parse("""{"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165,"prompt_tokens_details":{"cached_tokens":30}}}""");
+        var oa = LlmAssistantService.ExtractTokenUsage(LlmProviderKind.OpenAI, openAiDoc.RootElement, "hi", "ok");
+        Assert(!oa.IsEstimated && oa.PromptTokens == 120 && oa.CompletionTokens == 45 && oa.CachedTokens == 30 && oa.TotalTokens == 165,
+            $"OpenAI usage mismatch: {oa}");
+
+        using var antDoc = JsonDocument.Parse("""{"usage":{"input_tokens":80,"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"output_tokens":50}}""");
+        var ant = LlmAssistantService.ExtractTokenUsage(LlmProviderKind.Anthropic, antDoc.RootElement, "hi", "ok");
+        Assert(!ant.IsEstimated && ant.PromptTokens == 110 && ant.CachedTokens == 20 && ant.CompletionTokens == 50 && ant.TotalTokens == 160,
+            $"Anthropic usage mismatch: {ant}");
+
+        using var gemDoc = JsonDocument.Parse("""{"usageMetadata":{"promptTokenCount":70,"candidatesTokenCount":35,"thoughtsTokenCount":5,"cachedContentTokenCount":12,"totalTokenCount":110}}""");
+        var gem = LlmAssistantService.ExtractTokenUsage(LlmProviderKind.Gemini, gemDoc.RootElement, "hi", "ok");
+        Assert(!gem.IsEstimated && gem.PromptTokens == 70 && gem.CompletionTokens == 40 && gem.CachedTokens == 12 && gem.TotalTokens == 110,
+            $"Gemini usage mismatch: {gem}");
+
+        using var bedDoc = JsonDocument.Parse("""{"usage":{"inputTokens":90,"outputTokens":25,"cacheReadInputTokens":15,"totalTokens":115}}""");
+        var bed = LlmAssistantService.ExtractTokenUsage(LlmProviderKind.Bedrock, bedDoc.RootElement, "hi", "ok");
+        Assert(!bed.IsEstimated && bed.PromptTokens == 90 && bed.CompletionTokens == 25 && bed.CachedTokens == 15 && bed.TotalTokens == 115,
+            $"Bedrock usage mismatch: {bed}");
+
+        using var ollDoc = JsonDocument.Parse("""{"prompt_eval_count":60,"eval_count":18}""");
+        var oll = LlmAssistantService.ExtractTokenUsage(LlmProviderKind.Ollama, ollDoc.RootElement, "hi", "ok");
+        Assert(!oll.IsEstimated && oll.PromptTokens == 60 && oll.CompletionTokens == 18 && oll.TotalTokens == 78,
+            $"Ollama usage mismatch: {oll}");
+
+        using var emptyDoc = JsonDocument.Parse("""{"choices":[{"message":{"content":"hello world"}}]}""");
+        var est = LlmAssistantService.ExtractTokenUsage(LlmProviderKind.LiteLLM, emptyDoc.RootElement, "System prompt text", "Assistant reply text");
+        Assert(est.IsEstimated && est.PromptTokens > 0 && est.CompletionTokens > 0 && est.TotalTokens == est.PromptTokens + est.CompletionTokens,
+            $"Fallback estimation mismatch: {est}");
+
+        var now = DateTimeOffset.UtcNow;
+        await store.AddAiUsageAsync(new AiTokenUsageRecord
+        {
+            UserId = 1, Username = "admin", ProviderId = 1, ProviderName = "PrimaryOpenAI",
+            ProviderKind = LlmProviderKind.OpenAI, Model = "gpt-4o-mini", Operation = "chat",
+            View = "stacks", PromptTokens = 300, CompletionTokens = 100, CachedTokens = 50,
+            TotalTokens = 400, IsEstimated = false, LlmCalls = 1, ToolCalls = 2, LatencyMs = 420,
+            Success = true, Timestamp = now.AddMinutes(-10)
+        });
+        await store.AddAiUsageAsync(new AiTokenUsageRecord
+        {
+            UserId = 1, Username = "admin", ProviderId = 1, ProviderName = "PrimaryOpenAI",
+            ProviderKind = LlmProviderKind.OpenAI, Model = "gpt-4o-mini", Operation = "confirm",
+            View = "monitor", PromptTokens = 150, CompletionTokens = 75, CachedTokens = 0,
+            TotalTokens = 225, IsEstimated = false, LlmCalls = 1, ToolCalls = 1, LatencyMs = 310,
+            Success = true, Timestamp = now.AddMinutes(-5)
+        });
+        await store.AddAiUsageAsync(new AiTokenUsageRecord
+        {
+            UserId = 2, Username = "alice", ProviderId = 2, ProviderName = "LocalOllama",
+            ProviderKind = LlmProviderKind.Ollama, Model = "llama3.1", Operation = "chat",
+            View = "dashboard", PromptTokens = 200, CompletionTokens = 50, CachedTokens = 0,
+            TotalTokens = 250, IsEstimated = true, LlmCalls = 1, ToolCalls = 0, LatencyMs = 950,
+            Success = false, Error = "timeout", Timestamp = now.AddDays(-2)
+        });
+
+        var budgetCfg = new AiGuardrailsConfig
+        {
+            Enabled = true,
+            AllowNonAdminUsers = true,
+            MaxOutputTokensPerCall = 1024,
+            DailyTokenBudgetOrg = 5000,
+            DailyTokenBudgetPerUser = 500,
+            MonthlyTokenBudgetOrg = 25000
+        }.Normalize();
+
+        var report = await store.GetAiUsageReportAsync(
+            now.AddDays(-7), now.AddMinutes(1), 7, budgetCfg, currentUserId: 1,
+            recentLimit: 2, recentOffset: 0);
+
+        Assert(report.Summary.TotalRequests == 3 && report.Summary.TotalTokens == 875 && report.Summary.SuccessfulRequests == 2 && report.Summary.FailedRequests == 1,
+            $"Unexpected report summary: {JsonSerializer.Serialize(report.Summary)}");
+        Assert(report.Summary.EstimatedRequests == 1 && report.Summary.TotalToolCalls == 3,
+            "Report must count estimated requests and tool calls");
+        Assert(report.Budgets.TodayUserTokens == 625 && report.Budgets.TodayOrgTokens == 625 && report.Budgets.MonthOrgTokens == 875,
+            $"Unexpected UTC budget counters: {JsonSerializer.Serialize(report.Budgets)}");
+        Assert(report.TimeSeries.Count >= 7, $"Expected >= 7 continuous daily buckets, got {report.TimeSeries.Count}");
+        Assert(report.ByProvider.Count == 2 && report.ByModel.Count == 2 && report.ByUser.Count == 2 && report.ByView.Count == 3,
+            "Breakdowns must reflect all distinct providers, models, users, and views");
+        Assert(report.Facets.Users.Contains("admin") && report.Facets.Users.Contains("alice"),
+            "Facets must contain distinct usernames");
+        Assert(report.Recent.Total == 3 && report.Recent.Items.Count == 2,
+            $"Pagination expected Total=3, Items=2, got Total={report.Recent.Total}, Items={report.Recent.Items.Count}");
+
+        var httpFactory43 = new ServiceCollection().AddHttpClient().BuildServiceProvider().GetRequiredService<IHttpClientFactory>();
+        var proxyProvider43 = new DynamicProxyConfigProvider();
+        var portalCfg43 = new PortalProxyConfigurator(store, proxyProvider43, new ConfigurationBuilder().Build(),
+            loggerFactory.CreateLogger<PortalProxyConfigurator>(), dockerFactory);
+        var kube43 = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var notifier43 = new WebhookNotifier(store, httpFactory43, vault, loggerFactory.CreateLogger<WebhookNotifier>());
+        var wol43 = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp43 = new McpServer(compose, parser, new ComposeSchemaValidator(), dockerFactory,
+            kube43, store, portalCfg43, null!, certs, vault, notifier43, wol43, loggerFactory.CreateLogger<McpServer>());
+        var rbac43 = new RbacService(store);
+        var hostMetrics43 = new HostMetricsCollector(dockerFactory, store, notifier43, loggerFactory.CreateLogger<HostMetricsCollector>());
+        var selfUpdate43 = new SelfUpdateService(dockerFactory, store, loggerFactory.CreateLogger<SelfUpdateService>());
+        var rec43 = new RecommendationsEngine(store, compose, dockerFactory, hostMetrics43, selfUpdate43, certs);
+        var aiSvc43 = new LlmAssistantService(store, vault, httpFactory43, mcp43, rbac43, rec43, compose, hostMetrics43, selfUpdate43,
+            loggerFactory.CreateLogger<LlmAssistantService>());
+
+        await aiSvc43.SaveGuardrailsAsync(budgetCfg);
+        var adminUser = new User { Id = 1, Username = "admin", Role = UserRole.Admin, Approved = true };
+        var budgetResp = await aiSvc43.ChatAsync(adminUser, null, new List<AiInputMessage> { new("user", "hello") }, new AiPageContext("dashboard"), CancellationToken.None);
+        Assert(!budgetResp.Ok && (budgetResp.Error?.Contains("budget exceeded", StringComparison.OrdinalIgnoreCase) ?? false),
+            $"Expected per-user daily budget rejection, got ok={budgetResp.Ok}, err={budgetResp.Error}");
+
+        await aiSvc43.SaveGuardrailsAsync(new AiGuardrailsConfig());
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

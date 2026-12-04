@@ -15,7 +15,13 @@ const PROVIDER_DEFAULTS: Record<LlmProviderKind, { baseUrl: string; model: strin
   Bedrock: { baseUrl: '', model: 'anthropic.claude-3-5-sonnet-20241022-v2:0' }
 };
 
-export function LlmProvidersPanel({ notify }: { notify: Notify }) {
+export function LlmProvidersPanel({
+  notify,
+  showMcpSnippet = true
+}: {
+  notify: Notify;
+  showMcpSnippet?: boolean;
+}) {
   const [providers, setProviders] = useState<LlmProviderInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -193,10 +199,10 @@ export function LlmProvidersPanel({ notify }: { notify: Notify }) {
                       />
                     </div>
                   </div>
-                  <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] text-slate-400">
-                    <span>Model: <span className="font-mono text-slate-200">{p.model}</span></span>
+                  <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                    <span className="min-w-0 break-all">Model: <span className="font-mono text-slate-200">{p.model}</span></span>
                     {p.region && <span>Region: <span className="font-mono">{p.region}</span></span>}
-                    <span>MCP cap: <span className="font-mono">{p.mcpScopeCap}</span></span>
+                    <span className="min-w-0 break-all">MCP cap: <span className="font-mono">{p.mcpScopeCap}</span></span>
                     <span>{p.hasApiKey || p.hasSecretKey ? 'Credentials encrypted ✓' : 'No secret stored'}</span>
                   </div>
                 </div>
@@ -295,10 +301,19 @@ export function LlmProvidersPanel({ notify }: { notify: Notify }) {
               </Field>
             </div>
 
-            <div className="flex flex-wrap gap-4 pt-1">
-              <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
-              <Toggle checked={isDefault} onChange={setIsDefault} label="Default model" />
-              <Toggle checked={allowToolExecution} onChange={setAllowToolExecution} label="Allow MCP tools" />
+            <div className="flex flex-wrap gap-4 pt-1 text-xs text-slate-300">
+              <label className="flex cursor-pointer items-center gap-2">
+                <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
+                <span>Enabled</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2">
+                <Toggle checked={isDefault} onChange={setIsDefault} label="Default model" />
+                <span>Default model</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2">
+                <Toggle checked={allowToolExecution} onChange={setAllowToolExecution} label="Allow MCP tools" />
+                <span>Allow MCP tools</span>
+              </label>
             </div>
 
             <button type="submit" disabled={saving} className="btn-primary text-xs">
@@ -308,27 +323,29 @@ export function LlmProvidersPanel({ notify }: { notify: Notify }) {
         </div>
       </Section>
 
-      <Section
-        title="External MCP Client Setup"
-        description="Connect Claude Desktop, Cursor, VS Code Copilot, or any Streamable HTTP MCP agent using a scoped Bearer token from MCP API Keys above."
-      >
-        <div className="flex items-start justify-between gap-2">
-          <pre className="flex-1 overflow-x-auto rounded-lg border border-ink-700 bg-ink-950/70 p-3 font-mono text-[11px] text-slate-200">
-            {claudeSnippet}
-          </pre>
-          <button
-            type="button"
-            onClick={() => {
-              void navigator.clipboard?.writeText(claudeSnippet);
-              notify('MCP client config copied to clipboard.', 'success');
-            }}
-            className="btn-ghost shrink-0 text-xs"
-          >
-            <Icon name="copy" className="h-3.5 w-3.5" />
-            Copy
-          </button>
-        </div>
-      </Section>
+      {showMcpSnippet && (
+        <Section
+          title="External MCP Client Setup"
+          description="Connect Claude Desktop, Cursor, VS Code Copilot, or any Streamable HTTP MCP agent using a scoped Bearer token from MCP API Keys above."
+        >
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+            <pre className="min-w-0 w-full flex-1 overflow-x-auto rounded-lg border border-ink-700 bg-ink-950/70 p-3 font-mono text-[11px] text-slate-200">
+              {claudeSnippet}
+            </pre>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(claudeSnippet);
+                notify('MCP client config copied to clipboard.', 'success');
+              }}
+              className="btn-ghost shrink-0 text-xs"
+            >
+              <Icon name="copy" className="h-3.5 w-3.5" />
+              Copy
+            </button>
+          </div>
+        </Section>
+      )}
     </div>
   );
 }

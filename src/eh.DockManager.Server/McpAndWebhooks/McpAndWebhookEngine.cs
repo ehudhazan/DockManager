@@ -849,6 +849,19 @@ public sealed class McpServer
                 var (client, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
                 if (client is null) return Error(idNode, -32602, hostErr!);
                 var id = Arg("id");
+                var imageLabel = id;
+                try
+                {
+                    using var insp = await client.InspectImageAsync(id, ct).ConfigureAwait(false);
+                    if (insp.RootElement.ValueKind == JsonValueKind.Object
+                        && insp.RootElement.TryGetProperty("RepoTags", out var rt)
+                        && rt.ValueKind == JsonValueKind.Array)
+                    {
+                        var tag = rt.EnumerateArray().Select(x => x.GetString()).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x) && x != "<none>:<none>");
+                        if (!string.IsNullOrWhiteSpace(tag)) imageLabel = tag!;
+                    }
+                }
+                catch { }
                 if (!ArgBool("confirm"))
                 {
                     return TextResult(idNode, JsonSerializer.Serialize(new
@@ -856,13 +869,14 @@ public sealed class McpServer
                         dryRun = true,
                         action = "remove_image",
                         id,
+                        name = imageLabel,
                         hostId = requestedHostId,
-                        message = $"Dry run: pass confirm: true to remove image '{id}'."
+                        message = $"Dry run: pass confirm: true to remove image '{imageLabel}'."
                     }));
                 }
                 await client.RemoveImageAsync(id, true, ct).ConfigureAwait(false);
-                await Audit("image.remove", id, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
-                return TextResult(idNode, $"Image '{id}' removed.");
+                await Audit("image.remove", imageLabel, requestedHostId.HasValue ? $"host={requestedHostId.Value}; id={id}" : $"id={id}");
+                return TextResult(idNode, $"Image '{imageLabel}' removed.");
             }
 
             case "prune_unused_images":

@@ -545,6 +545,174 @@ public sealed class LlmProviderConfig
     public DateTimeOffset? UpdatedAt { get; set; }
 }
 
+/// <summary>Organization-wide AI safety, guardrail, and limitation policy stored in SQLite settings.</summary>
+public sealed class AiGuardrailsConfig
+{
+    public bool Enabled { get; set; } = true;
+    public bool AllowNonAdminUsers { get; set; }
+    public bool ReadOnlyMode { get; set; }
+    public bool BlockDestructiveTools { get; set; }
+    public bool RequireApprovalForWrites { get; set; } = true;
+    public bool RequireTotpForDestructive { get; set; } = true;
+    public bool RedactSecretsInPrompts { get; set; } = true;
+    public int MaxToolStepsCap { get; set; } = 5;
+    public int MaxMessagesPerConversation { get; set; } = 16;
+    public int MaxPromptChars { get; set; } = 8000;
+    public int MaxOutputTokensPerCall { get; set; } = 2048;
+    public long DailyTokenBudgetOrg { get; set; }
+    public long DailyTokenBudgetPerUser { get; set; }
+    public long MonthlyTokenBudgetOrg { get; set; }
+    public List<string> BlockedTools { get; set; } = new();
+    public string? CustomSystemInstructions { get; set; }
+
+    /// <summary>Cloud metadata / link-local SSRF guard is always enforced on server-side URL validation.</summary>
+    public bool BlockCloudMetadataSsrf => true;
+
+    public AiGuardrailsConfig Normalize() => new()
+    {
+        Enabled = Enabled,
+        AllowNonAdminUsers = AllowNonAdminUsers,
+        ReadOnlyMode = ReadOnlyMode,
+        BlockDestructiveTools = BlockDestructiveTools,
+        RequireApprovalForWrites = RequireApprovalForWrites,
+        RequireTotpForDestructive = RequireTotpForDestructive,
+        RedactSecretsInPrompts = RedactSecretsInPrompts,
+        MaxToolStepsCap = Math.Clamp(MaxToolStepsCap, 1, 10),
+        MaxMessagesPerConversation = Math.Clamp(MaxMessagesPerConversation, 4, 40),
+        MaxPromptChars = Math.Clamp(MaxPromptChars, 500, 32000),
+        MaxOutputTokensPerCall = MaxOutputTokensPerCall <= 0 ? 2048 : Math.Clamp(MaxOutputTokensPerCall, 256, 16384),
+        DailyTokenBudgetOrg = Math.Clamp(DailyTokenBudgetOrg, 0, 500_000_000),
+        DailyTokenBudgetPerUser = Math.Clamp(DailyTokenBudgetPerUser, 0, 100_000_000),
+        MonthlyTokenBudgetOrg = Math.Clamp(MonthlyTokenBudgetOrg, 0, 5_000_000_000),
+        BlockedTools = (BlockedTools ?? new List<string>())
+            .Select(t => (t ?? string.Empty).Trim())
+            .Where(t => !string.IsNullOrEmpty(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
+            .ToList(),
+        CustomSystemInstructions = string.IsNullOrWhiteSpace(CustomSystemInstructions)
+            ? null
+            : (CustomSystemInstructions.Trim().Length > 2000
+                ? CustomSystemInstructions.Trim()[..2000]
+                : CustomSystemInstructions.Trim())
+    };
+}
+
+/// <summary>Persisted per-request AI token accounting record stored in SQLite.</summary>
+public sealed class AiTokenUsageRecord
+{
+    public long Id { get; set; }
+    public long UserId { get; set; }
+    public string Username { get; set; } = string.Empty;
+    public long? ProviderId { get; set; }
+    public string ProviderName { get; set; } = string.Empty;
+    public LlmProviderKind ProviderKind { get; set; }
+    public string Model { get; set; } = string.Empty;
+    public string Operation { get; set; } = "chat";
+    public string View { get; set; } = "dashboard";
+    public int PromptTokens { get; set; }
+    public int CompletionTokens { get; set; }
+    public int CachedTokens { get; set; }
+    public int TotalTokens { get; set; }
+    public bool IsEstimated { get; set; }
+    public int LlmCalls { get; set; } = 1;
+    public int ToolCalls { get; set; }
+    public long LatencyMs { get; set; }
+    public bool Success { get; set; } = true;
+    public string? Error { get; set; }
+    public DateTimeOffset Timestamp { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed record AiUsageSummaryDto(
+    long TotalRequests,
+    long SuccessfulRequests,
+    long FailedRequests,
+    long TotalTokens,
+    long PromptTokens,
+    long CompletionTokens,
+    long CachedTokens,
+    long EstimatedRequests,
+    long TotalToolCalls,
+    long AvgLatencyMs,
+    double AvgTokensPerRequest);
+
+public sealed record AiUsageBudgetsDto(
+    long TodayOrgTokens,
+    long DailyTokenBudgetOrg,
+    long MonthOrgTokens,
+    long MonthlyTokenBudgetOrg,
+    long TodayUserTokens,
+    long DailyTokenBudgetPerUser);
+
+public sealed record AiUsageBucketDto(
+    string BucketStart,
+    long Requests,
+    long FailedRequests,
+    long PromptTokens,
+    long CompletionTokens,
+    long CachedTokens,
+    long TotalTokens);
+
+public sealed record AiUsageProviderBreakdownDto(
+    string ProviderName,
+    LlmProviderKind ProviderKind,
+    long Requests,
+    long FailedRequests,
+    long PromptTokens,
+    long CompletionTokens,
+    long CachedTokens,
+    long TotalTokens,
+    long AvgLatencyMs);
+
+public sealed record AiUsageModelBreakdownDto(
+    string Model,
+    string ProviderName,
+    long Requests,
+    long PromptTokens,
+    long CompletionTokens,
+    long CachedTokens,
+    long TotalTokens,
+    long AvgLatencyMs);
+
+public sealed record AiUsageUserBreakdownDto(
+    string Username,
+    long Requests,
+    long FailedRequests,
+    long TotalTokens,
+    long ToolCalls,
+    DateTimeOffset LastUsedAt);
+
+public sealed record AiUsageViewBreakdownDto(
+    string View,
+    long Requests,
+    long TotalTokens);
+
+public sealed record AiUsageFacetsDto(
+    List<string> Users,
+    List<string> Providers,
+    List<string> Models);
+
+public sealed record AiUsageRecentPageDto(
+    int Total,
+    int Limit,
+    int Offset,
+    List<AiTokenUsageRecord> Items);
+
+public sealed record AiUsageReportDto(
+    int Days,
+    DateTimeOffset FromUtc,
+    DateTimeOffset ToUtc,
+    string Granularity,
+    AiUsageSummaryDto Summary,
+    AiUsageBudgetsDto Budgets,
+    List<AiUsageBucketDto> TimeSeries,
+    List<AiUsageProviderBreakdownDto> ByProvider,
+    List<AiUsageModelBreakdownDto> ByModel,
+    List<AiUsageUserBreakdownDto> ByUser,
+    List<AiUsageViewBreakdownDto> ByView,
+    AiUsageFacetsDto Facets,
+    AiUsageRecentPageDto Recent);
+
 /// <summary>Contextual smart recommendation surfaced per page or resource.</summary>
 public sealed record RecommendationItem(
     string Id,

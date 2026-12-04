@@ -601,13 +601,14 @@ public sealed class SelfUpdateService
 
                 if (deletedImages.Count > 0 && deletedAt.HasValue)
                 {
+                    var imgLabel = !string.IsNullOrWhiteSpace(imageName) ? $"{imageName} " : string.Empty;
                     await _store.AddAuditAsync(new AuditLog
                     {
                         Actor = ActorKind.Updater,
                         ActorDetail = "self-update",
                         Action = "system.self_update.prune",
                         Target = selfName,
-                        Detail = $"Pruned {deletedImages.Count} old DockManager image(s) [{string.Join(", ", deletedImages.Select(ShortId))}] at {deletedAt.Value:u}; kept [{string.Join(", ", keptImages.Select(ShortId))}]",
+                        Detail = $"Pruned {deletedImages.Count} old {imgLabel}image(s) [{string.Join(", ", deletedImages.Select(ShortId))}] at {deletedAt.Value:u}; kept [{string.Join(", ", keptImages.Select(ShortId))}]",
                         Success = true,
                         Timestamp = deletedAt.Value
                     }, ct).ConfigureAwait(false);

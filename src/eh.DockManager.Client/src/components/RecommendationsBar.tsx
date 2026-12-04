@@ -73,7 +73,7 @@ export function RecommendationsBar({
             <div
               key={rec.id}
               className={classNames(
-                'flex flex-col justify-between gap-2 rounded-lg border p-2.5 text-xs',
+                'flex min-w-0 flex-col justify-between gap-2 break-words rounded-lg border p-2.5 text-xs',
                 SEVERITY_STYLE[rec.severity] ?? SEVERITY_STYLE.info
               )}
             >

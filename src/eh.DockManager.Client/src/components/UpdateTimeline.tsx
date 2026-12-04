@@ -101,7 +101,7 @@ export function UpdateTimeline({
                   aria-label="Rollback target image"
                   value={effectiveRollbackId}
                   onChange={(e) => setSelectedRollbackId(e.target.value)}
-                  className="input max-w-[260px] text-xs"
+                  className="input w-full text-xs sm:max-w-[260px]"
                 >
                   {nonCurrentCandidates.map((c) => (
                     <option key={c.imageId} value={c.imageId}>
@@ -207,7 +207,7 @@ export function UpdateTimeline({
                 </div>
 
                 {(entry.previousImageRef || entry.newImageRef || entry.previousImageId || entry.newImageId) && (
-                  <div className="mt-2 flex flex-wrap items-center gap-2 rounded bg-ink-950/60 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
+                  <div className="mt-2 flex flex-wrap items-center gap-2 break-all rounded bg-ink-950/60 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
                     <span>
                       Prev: {entry.previousImageRef ?? '—'} ({shortId(entry.previousImageId)})
                     </span>
@@ -218,10 +218,10 @@ export function UpdateTimeline({
                   </div>
                 )}
 
-                {entry.detail && <p className="mt-1.5 text-[11px] text-slate-300">{entry.detail}</p>}
+                {entry.detail && <p className="mt-1.5 break-words text-[11px] text-slate-300">{entry.detail}</p>}
 
                 {(deletedImgs.length > 0 || keptImgs.length > 0) && (
-                  <div className="mt-1.5 flex flex-wrap gap-3 text-[10px] text-slate-400">
+                  <div className="mt-1.5 flex flex-wrap gap-3 break-all text-[10px] text-slate-400">
                     {deletedImgs.length > 0 && <span>Deleted: {deletedImgs.join(', ')}</span>}
                     {keptImgs.length > 0 && <span>Kept for rollback: {keptImgs.join(', ')}</span>}
                   </div>

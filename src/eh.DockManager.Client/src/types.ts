@@ -329,6 +329,7 @@ export interface AuditLogEntry {
   actorDetail?: string | null;
   action: string;
   target?: string | null;
+  displayTarget?: string | null;
   detail?: string | null;
   success: boolean;
   timestamp: string;
@@ -840,9 +841,12 @@ export type ViewKey =
   | 'containers'
   | 'kubernetes'
   | 'images'
+  | 'volumes'
+  | 'networks'
   | 'hosts'
   | 'users'
   | 'security'
+  | 'ai'
   | 'updates'
   | 'settings';
 
@@ -949,6 +953,16 @@ export interface AiPendingToolCall {
   summary: string;
 }
 
+export interface AiTurnUsage {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  isEstimated: boolean;
+  llmCalls: number;
+  latencyMs: number;
+}
+
 export interface AiChatResponse {
   ok: boolean;
   reply?: string | null;
@@ -957,6 +971,7 @@ export interface AiChatResponse {
   toolTrace: AiToolTraceItem[];
   pendingToolCall?: AiPendingToolCall | null;
   error?: string | null;
+  usage?: AiTurnUsage | null;
 }
 
 export interface AiProviderTestResult {
@@ -964,6 +979,166 @@ export interface AiProviderTestResult {
   latencyMs: number;
   model?: string | null;
   message: string;
+}
+
+export interface AiGuardrailsConfig {
+  enabled: boolean;
+  allowNonAdminUsers: boolean;
+  readOnlyMode: boolean;
+  blockDestructiveTools: boolean;
+  requireApprovalForWrites: boolean;
+  requireTotpForDestructive: boolean;
+  redactSecretsInPrompts: boolean;
+  maxToolStepsCap: number;
+  maxMessagesPerConversation: number;
+  maxPromptChars: number;
+  maxOutputTokensPerCall: number;
+  dailyTokenBudgetOrg: number;
+  dailyTokenBudgetPerUser: number;
+  monthlyTokenBudgetOrg: number;
+  blockedTools: string[];
+  customSystemInstructions?: string | null;
+  blockCloudMetadataSsrf: boolean;
+}
+
+export interface AiTokenUsageRecord {
+  id: number;
+  userId: number;
+  username: string;
+  providerId?: number | null;
+  providerName: string;
+  providerKind: LlmProviderKind | string | number;
+  model: string;
+  operation: string;
+  view: string;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  isEstimated: boolean;
+  llmCalls: number;
+  toolCalls: number;
+  latencyMs: number;
+  success: boolean;
+  error?: string | null;
+  timestamp: string;
+}
+
+export interface AiUsageSummary {
+  totalRequests: number;
+  successfulRequests: number;
+  failedRequests: number;
+  totalTokens: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  estimatedRequests: number;
+  totalToolCalls: number;
+  avgLatencyMs: number;
+  avgTokensPerRequest: number;
+}
+
+export interface AiUsageBudgets {
+  todayOrgTokens: number;
+  dailyTokenBudgetOrg: number;
+  monthOrgTokens: number;
+  monthlyTokenBudgetOrg: number;
+  todayUserTokens: number;
+  dailyTokenBudgetPerUser: number;
+}
+
+export interface AiUsageBucket {
+  bucketStart: string;
+  requests: number;
+  failedRequests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+}
+
+export interface AiUsageProviderBreakdown {
+  providerName: string;
+  providerKind: LlmProviderKind | string | number;
+  requests: number;
+  failedRequests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  avgLatencyMs: number;
+}
+
+export interface AiUsageModelBreakdown {
+  model: string;
+  providerName: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  avgLatencyMs: number;
+}
+
+export interface AiUsageUserBreakdown {
+  username: string;
+  requests: number;
+  failedRequests: number;
+  totalTokens: number;
+  toolCalls: number;
+  lastUsedAt: string;
+}
+
+export interface AiUsageViewBreakdown {
+  view: string;
+  requests: number;
+  totalTokens: number;
+}
+
+export interface AiUsageFacets {
+  users: string[];
+  providers: string[];
+  models: string[];
+}
+
+export interface AiUsageRecentPage {
+  total: number;
+  limit: number;
+  offset: number;
+  items: AiTokenUsageRecord[];
+}
+
+export interface AiUsageReport {
+  days: number;
+  fromUtc: string;
+  toUtc: string;
+  granularity: 'hour' | 'day' | string;
+  summary: AiUsageSummary;
+  budgets: AiUsageBudgets;
+  timeSeries: AiUsageBucket[];
+  byProvider: AiUsageProviderBreakdown[];
+  byModel: AiUsageModelBreakdown[];
+  byUser: AiUsageUserBreakdown[];
+  byView: AiUsageViewBreakdown[];
+  facets: AiUsageFacets;
+  recent: AiUsageRecentPage;
+}
+
+export interface RecentEventItem {
+  id: number;
+  level: string;
+  kind: string;
+  actor: string;
+  actorDetail?: string | null;
+  action: string;
+  target?: string | null;
+  displayTarget?: string | null;
+  title?: string | null;
+  category?: string | null;
+  explanation?: string | null;
+  detail?: string | null;
+  success: boolean;
+  timestamp: string;
 }
 
 export interface TerminalSessionCreateRequest {

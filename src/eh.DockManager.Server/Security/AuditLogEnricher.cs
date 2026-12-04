@@ -32,6 +32,7 @@ public sealed class EnrichedAuditLog
     public string? ActorDetail { get; init; }
     public string Action { get; init; } = string.Empty;
     public string? Target { get; init; }
+    public string DisplayTarget { get; init; } = string.Empty;
     public string? Detail { get; init; }
     public bool Success { get; init; }
     public DateTimeOffset Timestamp { get; init; }
@@ -142,6 +143,8 @@ public static class AuditLogEnricher
         ["ai.provider.delete"] = ("AI provider deleted", "Removed BYOK LLM provider configuration"),
         ["ai.provider.test"] = ("AI provider connection tested", "Tested connectivity to configured LLM endpoint"),
         ["ai.tool_call"] = ("AI assistant MCP tool executed", "Executed MCP control-plane tool requested by AI assistant"),
+        ["ai.guardrails.update"] = ("AI guardrails & limitations updated", "Updated organization AI safety guardrails, tool restrictions, and prompt limits"),
+        ["ai.budget_exceeded"] = ("AI token budget limit reached", "Blocked an AI Copilot request because the configured daily or monthly token budget was exceeded"),
         ["security.oidc.save"] = ("OIDC provider updated", "Updated OAuth2/OIDC enterprise SSO configuration"),
         ["security.saml.sp.save"] = ("SAML SP config updated", "Updated SAML 2.0 Service Provider settings and certificates"),
         ["security.saml.idp.save"] = ("SAML IdP config updated", "Updated built-in SAML 2.0 Identity Provider SP allowlist"),
@@ -200,7 +203,9 @@ public static class AuditLogEnricher
         return "System & Backup";
     }
 
-    public static EnrichedAuditLog Enrich(AuditLog log)
+    public static EnrichedAuditLog Enrich(AuditLog log) => Enrich(log, null);
+
+    public static EnrichedAuditLog Enrich(AuditLog log, IReadOnlyDictionary<string, string>? nameLookup)
     {
         var action = log.Action ?? string.Empty;
         var category = CategorizeAction(action);
@@ -209,7 +214,8 @@ public static class AuditLogEnricher
             : HumanizeAction(action);
 
         var actorLabel = FormatActor(log.Actor, log.ActorDetail);
-        var targetPart = string.IsNullOrWhiteSpace(log.Target) ? string.Empty : $" on '{log.Target}'";
+        var displayTarget = FormatReadableTarget(action, log.Target, nameLookup);
+        var targetPart = string.IsNullOrWhiteSpace(displayTarget) ? string.Empty : $" on '{displayTarget}'";
         var outcomePart = log.Success ? "succeeded" : "FAILED";
         var detailPart = string.IsNullOrWhiteSpace(log.Detail) ? string.Empty : $" Details: {log.Detail}.";
         var explanation = $"{summary}{targetPart} — triggered by {actorLabel} ({outcomePart}).{detailPart}";
@@ -223,6 +229,7 @@ public static class AuditLogEnricher
             ActorDetail = log.ActorDetail,
             Action = action,
             Target = log.Target,
+            DisplayTarget = displayTarget,
             Detail = log.Detail,
             Success = log.Success,
             Timestamp = log.Timestamp,
@@ -231,6 +238,64 @@ public static class AuditLogEnricher
             Explanation = explanation,
             Severity = severity
         };
+    }
+
+    public static bool LooksLikeRawId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var t = value.Trim();
+        if (t.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            t = t["sha256:".Length..];
+        if (t.Length < 12) return false;
+        foreach (var ch in t)
+        {
+            if (!Uri.IsHexDigit(ch)) return false;
+        }
+        return true;
+    }
+
+    public static string ShortHash(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+        var t = value.Trim();
+        if (t.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            t = t["sha256:".Length..];
+        return t.Length <= 12 ? t : t[..12];
+    }
+
+    public static string FormatReadableTarget(string action, string? target, IReadOnlyDictionary<string, string>? nameLookup = null)
+    {
+        if (string.IsNullOrWhiteSpace(target)) return string.Empty;
+        var trimmed = target.Trim();
+        if (nameLookup is not null)
+        {
+            var shortId = ShortHash(trimmed);
+            var cleanHex = trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+                ? trimmed["sha256:".Length..]
+                : trimmed;
+            if (nameLookup.TryGetValue(trimmed, out var exactHit)
+                || nameLookup.TryGetValue(cleanHex, out exactHit)
+                || nameLookup.TryGetValue("sha256:" + cleanHex, out exactHit)
+                || (shortId.Length >= 12 && nameLookup.TryGetValue(shortId, out exactHit)))
+            {
+                return LooksLikeRawId(trimmed) && !string.IsNullOrEmpty(shortId)
+                    ? $"{exactHit} ({shortId})"
+                    : exactHit;
+            }
+        }
+        if (LooksLikeRawId(trimmed))
+        {
+            var shortId = ShortHash(trimmed);
+            var lower = (action ?? string.Empty).ToLowerInvariant();
+            if (lower.StartsWith("image.") || lower.StartsWith("stack.image.") || lower.StartsWith("system.self_update."))
+                return $"image {shortId}";
+            if (lower.StartsWith("container.") || lower.StartsWith("terminal."))
+                return $"container {shortId}";
+            if (lower.StartsWith("network."))
+                return $"network {shortId}";
+            return shortId;
+        }
+        return trimmed;
     }
 
     private static string FormatActor(ActorKind actor, string? detail)

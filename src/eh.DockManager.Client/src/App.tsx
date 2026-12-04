@@ -9,7 +9,8 @@ import { Icon, type IconName } from './icons';
 import { useDensity, useTheme, type DensityMode, type ThemeMode } from './theme';
 import { UpdateTimeline } from './components/UpdateTimeline';
 import { RecommendationsBar } from './components/RecommendationsBar';
-import { LlmProvidersPanel } from './components/LlmProvidersPanel';
+import { AiSettingsView } from './components/AiSettingsView';
+import { VolumesView, NetworksView } from './components/VolumesAndNetworksViews';
 import { MySessionsPanel, RbacManagementPanel } from './components/SessionAndRbacPanels';
 import {
   Callout,
@@ -73,8 +74,6 @@ import type {
   DockerContainerSummary,
   DockerHostInfo,
   DockerImageSummary,
-  DockerNetworkInfo,
-  DockerVolumeInfo,
   HostAlertRules,
   HostHistoryPoint,
   HostHistoryRange,
@@ -88,6 +87,7 @@ import type {
   PortalAppInput,
   PortalCandidate,
   PortalProxyLogEntry,
+  RecentEventItem,
   RegistryInfo,
   SelfUpdateStatus,
   SessionUser,
@@ -135,7 +135,7 @@ const NAV: NavItem[] = [
     blurb: 'A live health and activity summary. Every tile links to the area it describes.' },
   { key: 'monitor', label: 'Monitor', icon: 'activity', group: 'Overview', adminOnly: true,
     blurb: 'True host-level CPU, memory, disk, network, sensors, processes and up to 1-month history per Docker host.' },
-  { key: 'audit', label: 'Activity logs', icon: 'activity', group: 'Overview', adminOnly: true,
+  { key: 'audit', label: 'Activity logs', icon: 'scrollText', group: 'Overview', adminOnly: true,
     blurb: 'Searchable live audit log of user work, MCP tool calls, auto-updater and CLI actions.' },
   { key: 'stacks', label: 'Stacks', icon: 'layers', group: 'Manage', adminOnly: true,
     blurb: 'Compose stacks stored on disk: edit YAML, deploy, convert and auto-update.' },
@@ -144,17 +144,23 @@ const NAV: NavItem[] = [
   { key: 'kubernetes', label: 'Kubernetes', icon: 'hexagon', group: 'Manage', adminOnly: true,
     blurb: 'Multi-cluster pods, deployments, scaling and manifest deploys.' },
   { key: 'images', label: 'Images', icon: 'disc', group: 'Manage', adminOnly: true,
-    blurb: 'Local images, pulls with progress and private registry credentials.' },
+    blurb: 'Local images, builds, pulls with progress and private registry credentials.' },
+  { key: 'volumes', label: 'Volumes', icon: 'hardDrive', group: 'Manage', adminOnly: true,
+    blurb: 'Persistent Docker volumes, usage inspection and dangling volume pruning.' },
+  { key: 'networks', label: 'Networks', icon: 'network', group: 'Manage', adminOnly: true,
+    blurb: 'Docker bridge, overlay and macvlan networks with container attach/detach.' },
   { key: 'hosts', label: 'Hosts', icon: 'server', group: 'Configure', adminOnly: true,
     blurb: 'Docker hosts, mTLS agents, Wake-on-LAN and outbound webhooks.' },
   { key: 'users', label: 'Users', icon: 'users', group: 'Configure', adminOnly: true,
-    blurb: 'Accounts, roles, approvals and per-user access.' },
+    blurb: 'Accounts, enterprise RBAC roles, teams and per-user access.' },
   { key: 'security', label: 'Security', icon: 'shield', group: 'Configure', adminOnly: true,
-    blurb: 'Passkeys, TOTP, SSO providers and MCP API keys.' },
+    blurb: 'Passkeys, TOTP, SSO providers, active sessions and MCP API keys.' },
+  { key: 'ai', label: 'AI & Guardrails', icon: 'sparkles', group: 'Configure', adminOnly: true,
+    blurb: 'LLM providers, rate/step limits, secret redaction and tool guardrails.' },
   { key: 'updates', label: 'Updates', icon: 'download', group: 'Configure', adminOnly: true,
     blurb: 'Check for new DockManager versions, apply self-updates and configure the update schedule.' },
   { key: 'settings', label: 'Settings', icon: 'settings', group: 'Configure', adminOnly: true,
-    blurb: 'Hostname, TLS certificate, storage paths and system information.' }
+    blurb: 'Hostname, TLS certificate, storage paths, UI defaults and system information.' }
 ];
 
 const PRIMARY_MOBILE: ViewKey[] = ['portal', 'dashboard', 'containers', 'stacks'];
@@ -497,7 +503,7 @@ export default function App() {
             (tables and tab strips carry their own scroll containers), so clip horizontally
             here as a backstop — a stray wide or off-screen element must never turn the
             scroll area into a horizontally swipeable one on a phone. */}
-        <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-24 pt-4 sm:px-5 sm:pb-28 md:pb-8">
+        <main className="dm-main min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-24 sm:pb-28 md:pb-8">
           {view === 'portal' && <PortalLandingView notify={notify} openTerminal={openTerminal} isAdmin={isAdmin} />}
           {view === 'dashboard' && (
             <DashboardView
@@ -509,6 +515,7 @@ export default function App() {
               session={session}
               inspect={openInspector}
               openTerminal={openTerminal}
+              onAskAi={openAskAi}
             />
           )}
           {view === 'monitor' && isAdmin && (
@@ -554,11 +561,25 @@ export default function App() {
           )}
           {view === 'kubernetes' && <KubernetesView notify={notify} openTerminal={openTerminal} />}
           {view === 'images' && <ImagesAndRegistriesView activeHost={activeHost} notify={notify} setView={setView} />}
+          {view === 'volumes' && isAdmin && (
+            <VolumesView activeHost={activeHost} notify={notify} setView={setView} onAskAi={openAskAi} />
+          )}
+          {view === 'networks' && isAdmin && (
+            <NetworksView activeHost={activeHost} notify={notify} setView={setView} onAskAi={openAskAi} />
+          )}
           {view === 'hosts' && (
             <HostsView notify={notify} refreshHosts={() => api.hosts().then(setHosts).catch(() => undefined)} />
           )}
           {view === 'users' && <UsersView notify={notify} session={session} />}
-          {view === 'security' && <SecurityAndSsoView notify={notify} />}
+          {view === 'security' && <SecurityAndSsoView notify={notify} onNavigate={setView} />}
+          {view === 'ai' && isAdmin && (
+            <AiSettingsView
+              notify={notify}
+              onNavigate={setView}
+              onOpenAi={openAskAi}
+              onOpenAudit={openAuditWithFilter}
+            />
+          )}
           {view === 'updates' && <UpdatesView notify={notify} onNavigate={setView} onAskAi={openAskAi} onOpenAudit={openAuditWithFilter} />}
           {view === 'settings' && (
             <SettingsView
@@ -670,7 +691,16 @@ export default function App() {
         sidebarCollapsed={sidebarCollapsed}
       />
 
-      {eventsOpen && <EventsDrawerModal onClose={() => setEventsOpen(false)} notify={notify} />}
+      {eventsOpen && (
+        <EventsDrawerModal
+          onClose={() => setEventsOpen(false)}
+          notify={notify}
+          onOpenAudit={() => {
+            setEventsOpen(false);
+            setView('audit');
+          }}
+        />
+      )}
 
       {toast && <Toast key={toast.id} toast={toast} onClose={closeToast} />}
     </div>
@@ -870,18 +900,18 @@ function Sidebar({
   return (
     <aside
       className={classNames(
-        'sticky top-0 hidden h-[100dvh] shrink-0 flex-col border-r border-ink-800 bg-ink-900/50 p-3 transition-[width] duration-150 md:flex',
+        'dm-sidebar sticky top-0 hidden h-[100dvh] shrink-0 flex-col border-r border-ink-800 bg-ink-900/60 p-3 backdrop-blur transition-[width] duration-150 md:flex',
         collapsed ? 'w-16 items-center px-2' : 'w-60'
       )}
     >
-      <div className={classNames('mb-5 flex items-center gap-2', collapsed ? 'flex-col' : 'px-1')}>
-        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-ink-700 bg-ink-850 text-accent">
+      <div className={classNames('mb-4 flex items-center gap-2', collapsed ? 'flex-col' : 'px-1')}>
+        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-accent-soft/35 bg-gradient-to-br from-accent/25 via-ink-850 to-ink-900 text-accent shadow-sm">
           <Icon name="box" className="h-5 w-5" />
         </span>
         {!collapsed && (
           <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-semibold">eh.DockManager</div>
-            <div className="text-[10px] uppercase tracking-wider text-slate-400">Control Plane</div>
+            <div className="truncate text-sm font-semibold tracking-tight">eh.DockManager</div>
+            <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">Enterprise Control</div>
           </div>
         )}
         <button
@@ -912,9 +942,9 @@ function Sidebar({
                   aria-current={view === item.key ? 'page' : undefined}
                   title={collapsed ? item.label : undefined}
                   className={classNames(
-                    'flex items-center rounded-lg py-2 text-sm transition-colors',
+                    'flex items-center rounded-lg py-2 text-sm transition-all duration-150',
                     collapsed ? 'justify-center px-2' : 'gap-3 px-3',
-                    view === item.key ? 'bg-accent-muted/50 font-medium text-white' : 'text-slate-400 hover:bg-ink-800 hover:text-slate-200'
+                    view === item.key ? 'dm-nav-active font-medium text-white' : 'text-slate-400 hover:bg-ink-800/80 hover:text-slate-200'
                   )}
                 >
                   <Icon name={item.icon} className="h-4 w-4 shrink-0" />
@@ -1013,20 +1043,27 @@ function TopBar({
 
   return (
     <header className="sticky top-0 z-30 flex items-center gap-2 border-b border-ink-800 bg-ink-900/80 px-3 py-2 backdrop-blur sm:px-5">
-      <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-ink-700 bg-ink-850 text-accent md:hidden">
+      <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-ink-700 bg-ink-850 text-accent md:hidden">
         <Icon name="box" className="h-4 w-4" />
       </span>
-      <div className="min-w-0 md:hidden">
+      <div className="min-w-0 flex-1 md:hidden">
         <div className="truncate text-sm font-semibold">{current?.label ?? 'eh.DockManager'}</div>
       </div>
 
       {isAdmin && (
         <div className="hidden items-center gap-2 md:flex">
+          {current && (
+            <div className="hidden items-center gap-1.5 rounded-lg border border-ink-800 bg-ink-950/50 px-2.5 py-1 text-xs xl:flex">
+              <span className="text-slate-500">{current.group}</span>
+              <span className="text-slate-600">/</span>
+              <span className="font-medium text-slate-200">{current.label}</span>
+            </div>
+          )}
           <label className="label mb-0" htmlFor="host-switch">Host</label>
           <select
             id="host-switch"
             aria-label="Docker host"
-            className="input w-56 py-1.5"
+            className="input w-48 py-1"
             value={activeHost ?? ''}
             onChange={(event) => setActiveHost(event.target.value ? Number(event.target.value) : undefined)}
           >
@@ -1038,11 +1075,11 @@ function TopBar({
         </div>
       )}
 
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto flex items-center gap-1.5">
         {terminalsCount > 0 && !terminalOpen && (
           <button
             type="button"
-            className="btn-ghost border-accent-soft/40 bg-accent-muted/30 px-2 py-1.5 text-xs text-accent"
+            className="btn-ghost border-accent-soft/40 bg-accent-muted/30 px-2 py-1 text-xs text-accent"
             onClick={onOpenTerminals}
             title={`Show ${terminalsCount} running terminal session${terminalsCount === 1 ? '' : 's'}`}
             aria-label={`Show ${terminalsCount} open terminals`}
@@ -1055,30 +1092,30 @@ function TopBar({
         {canInstall && (
           <button
             type="button"
-            className="btn-ghost px-2 py-1.5 text-xs"
+            className="btn-ghost hidden px-2 py-1 text-xs sm:inline-flex"
             onClick={onInstall}
             title="Install eh.DockManager as an app — the device must trust this site's certificate"
             aria-label="Install the app"
           >
             <Icon name="download" className="h-4 w-4" />
-            <span className="hidden sm:inline">Install</span>
+            <span className="hidden md:inline">Install</span>
           </button>
         )}
         {isAdmin && (
           <button
             type="button"
-            className="btn-ghost px-2 py-1.5 text-xs"
+            className="btn-ghost px-2 py-1 text-xs"
             onClick={onOpenEvents}
             title="Recent events (7-day history)"
             aria-label="Recent events"
           >
-            <Icon name="activity" className="h-4 w-4" />
+            <Icon name="bell" className="h-4 w-4" />
             <span className="hidden sm:inline">Events</span>
           </button>
         )}
         <button
           type="button"
-          className="btn-ghost hidden px-2 py-1.5 text-xs sm:inline-flex"
+          className="btn-ghost hidden px-2 py-1 text-xs sm:inline-flex"
           onClick={onToggleDensity}
           title={`Layout density: ${density === 'compact' ? 'Compact (click for Airy)' : 'Airy (click for Compact)'}`}
           aria-label="Toggle layout density"
@@ -1088,7 +1125,7 @@ function TopBar({
         </button>
         <button
           type="button"
-          className="btn-ghost px-2 py-1.5 text-xs"
+          className="btn-ghost hidden px-2 py-1 text-xs sm:inline-flex"
           onClick={onCycleTheme}
           title={`Theme: ${themeMode} (click to switch Dark / Light / System)`}
           aria-label={`Switch theme (currently ${themeMode})`}
@@ -1098,7 +1135,7 @@ function TopBar({
         </button>
         <button
           type="button"
-          className="btn-ghost border-accent-soft/40 bg-accent-muted/20 px-2 py-1.5 text-xs text-accent"
+          className="btn-ghost border-accent-soft/45 bg-gradient-to-r from-accent-muted/40 to-sky-900/30 px-2.5 py-1 text-xs text-accent"
           onClick={onOpenAi}
           title="Contextual AI Assistant (Ctrl/⌘+J)"
           aria-label="Open AI Assistant"
@@ -1108,13 +1145,14 @@ function TopBar({
         </button>
         <button
           type="button"
-          className="btn-ghost px-2 py-1.5 text-xs"
+          className="btn-ghost px-2.5 py-1 text-xs"
           onClick={onCommand}
           title="Command palette — jump to any view or run an action (Ctrl/⌘+K)"
           aria-label="Commands"
         >
-          <Icon name="command" className="h-4 w-4" />
-          <span className="hidden sm:inline">Commands</span>
+          <Icon name="search" className="h-3.5 w-3.5" />
+          <span className="hidden md:inline text-slate-300">Commands</span>
+          <kbd className="hidden rounded border border-ink-700 bg-ink-950/70 px-1 py-0.5 text-[10px] text-slate-400 xl:inline">⌘K</kbd>
         </button>
 
         <div className="relative" ref={menuRef}>
@@ -1142,11 +1180,24 @@ function TopBar({
                   <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={() => { onNavigate('users'); setMenuOpen(false); }}>
                     <Icon name="users" className="h-4 w-4" /> Users &amp; roles
                   </button>
+                  <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={() => { onNavigate('ai'); setMenuOpen(false); }}>
+                    <Icon name="sparkles" className="h-4 w-4 text-accent" /> AI &amp; Guardrails
+                  </button>
                   <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={() => { onNavigate('settings'); setMenuOpen(false); }}>
                     <Icon name="settings" className="h-4 w-4" /> Settings
                   </button>
                 </div>
               )}
+              <div className="border-t border-ink-800 p-1 sm:hidden">
+                <button type="button" role="menuitem" className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={onCycleTheme}>
+                  <span className="flex items-center gap-2"><Icon name={themeMode === 'light' ? 'sun' : themeMode === 'system' ? 'monitor' : 'moon'} className="h-4 w-4" /> Theme</span>
+                  <span className="text-xs capitalize text-slate-400">{themeMode}</span>
+                </button>
+                <button type="button" role="menuitem" className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={onToggleDensity}>
+                  <span className="flex items-center gap-2"><Icon name={density === 'compact' ? 'rows' : 'layoutGrid'} className="h-4 w-4" /> Density</span>
+                  <span className="text-xs text-slate-400">{density === 'compact' ? 'Compact' : 'Airy'}</span>
+                </button>
+              </div>
               <div className="border-t border-ink-800 p-1">
                 <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-red-200 hover:bg-red-950/40" onClick={() => { setMenuOpen(false); onLogout(); }}>
                   <Icon name="logOut" className="h-4 w-4" /> Sign out
@@ -3082,7 +3133,8 @@ function DashboardView({
   isAdmin,
   session,
   inspect,
-  openTerminal
+  openTerminal,
+  onAskAi
 }: {
   activeHost?: number;
   setActiveHost: (id?: number) => void;
@@ -3092,6 +3144,7 @@ function DashboardView({
   session: SessionUser;
   inspect: (id: string, name?: string) => void;
   openTerminal: OpenTerminal;
+  onAskAi?: (prompt?: string) => void;
 }) {
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [data, setData] = useState<DashboardResponse | null>(null);
@@ -3260,6 +3313,7 @@ function DashboardView({
   return (
     <div className="space-y-5">
       <PageHeader
+        eyebrow="Overview"
         title="Dashboard"
         icon="gauge"
         subtitle={`Health and activity on ${data?.hostName ?? 'the selected host'}.`}
@@ -3273,6 +3327,30 @@ function DashboardView({
           </>
         }
       />
+
+      <RecommendationsBar view="dashboard" hostId={activeHost} onNavigate={setView} onAskAi={onAskAi} />
+
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ink-800/90 bg-ink-900/50 px-3 py-2 text-xs">
+        <span className="font-semibold uppercase tracking-wider text-slate-400">Quick jump</span>
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('monitor')}>
+          <Icon name="activity" className="h-3.5 w-3.5 text-accent" /> Live Monitor
+        </button>
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('audit')}>
+          <Icon name="scrollText" className="h-3.5 w-3.5 text-emerald-300" /> Activity &amp; Update Logs
+        </button>
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('stacks')}>
+          <Icon name="layers" className="h-3.5 w-3.5" /> Stacks
+        </button>
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('volumes')}>
+          <Icon name="hardDrive" className="h-3.5 w-3.5" /> Volumes
+        </button>
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('networks')}>
+          <Icon name="network" className="h-3.5 w-3.5" /> Networks
+        </button>
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('ai')}>
+          <Icon name="sparkles" className="h-3.5 w-3.5 text-accent" /> AI &amp; Guardrails
+        </button>
+      </div>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         <StatTile
@@ -5009,18 +5087,22 @@ function AuditLogsView({
                       </span>
                     </div>
 
-                    <p className="mt-1.5 text-xs leading-relaxed text-slate-200">
+                    <p className="mt-1.5 break-words text-xs leading-relaxed text-slate-200">
                       {ev.explanation || `${ev.action}${ev.target ? ` on ${ev.target}` : ''}${ev.detail ? ` — ${ev.detail}` : ''}`}
                     </p>
 
                     <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                       <span className="font-mono">{ev.action}</span>
-                      {ev.target && <span className="rounded bg-ink-950/70 px-1.5 py-0.5 font-mono text-slate-300">target: {ev.target}</span>}
+                      {(ev.displayTarget || ev.target) && (
+                        <span className="max-w-full break-all rounded bg-ink-950/70 px-1.5 py-0.5 font-mono text-slate-300" title={ev.target ?? undefined}>
+                          target: {ev.displayTarget || ev.target}
+                        </span>
+                      )}
                       <div className="ml-auto flex items-center gap-2">
                         {onAskAi && (
                           <button
                             type="button"
-                            onClick={() => onAskAi(`Explain this audit log event and suggest next steps if needed: [${formatExactTimestamp(ev.timestamp)}] ${ev.action} target=${ev.target ?? '-'} actor=${ev.actor}(${ev.actorDetail ?? '-'}) success=${ev.success} detail=${ev.detail ?? '-'}`)}
+                            onClick={() => onAskAi(`Explain this audit log event and suggest next steps if needed: [${formatExactTimestamp(ev.timestamp)}] ${ev.action} target=${ev.displayTarget || ev.target || '-'} actor=${ev.actor}(${ev.actorDetail ?? '-'}) success=${ev.success} detail=${ev.detail ?? '-'}`)}
                             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-accent hover:bg-ink-800"
                           >
                             <Icon name="bot" className="h-3 w-3" /> Ask AI
@@ -8703,17 +8785,6 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [runTarget, setRunTarget] = useState<DockerImageSummary | null>(null);
-  const [diskTab, setDiskTab] = useState<'images' | 'volumes' | 'networks'>('images');
-  const [volumes, setVolumes] = useState<DockerVolumeInfo[]>([]);
-  const [networks, setNetworks] = useState<DockerNetworkInfo[]>([]);
-  const [newVolName, setNewVolName] = useState('');
-  const [newVolDriver, setNewVolDriver] = useState('local');
-  const [pruneVolPreview, setPruneVolPreview] = useState<{ count: number; reclaimableBytes: number; volumes: { name: string; sizeBytes: number }[] } | null>(null);
-  const [newNetName, setNewNetName] = useState('');
-  const [newNetDriver, setNewNetDriver] = useState('bridge');
-  const [newNetSubnet, setNewNetSubnet] = useState('');
-  const [connectNetTarget, setConnectNetTarget] = useState<DockerNetworkInfo | null>(null);
-  const [connectContainerId, setConnectContainerId] = useState('');
   const [buildOpen, setBuildOpen] = useState(false);
   const [buildTag, setBuildTag] = useState('custom-app:latest');
   const [buildDockerfile, setBuildDockerfile] = useState('FROM alpine:latest\nRUN echo "hello"\n');
@@ -8732,8 +8803,6 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
     api.images(activeHost).then(setImages).catch(() => undefined);
     api.containers(activeHost).then(setContainers).catch(() => undefined);
     api.registries().then(setRegistries).catch(() => undefined);
-    api.volumes(activeHost).then((r) => setVolumes(r.volumes ?? [])).catch(() => undefined);
-    api.networks(activeHost).then(setNetworks).catch(() => undefined);
   }, [activeHost]);
 
   useEffect(load, [load]);
@@ -8850,9 +8919,10 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
   return (
     <div className="space-y-4">
       <PageHeader
+        eyebrow="Manage"
         title="Images & registries"
         icon="disc"
-        subtitle="Local images, their tags, size and what is using them."
+        subtitle="Local container images, builds, pulls and private registry credentials. Volumes & Networks live in their own Manage views."
         info="An image is a read-only template; containers are created from it. 'Untagged' (dangling) images have no repository name — they are usually replaced builds and safe to prune. Pull by name:tag or add private registry credentials below."
         actions={
           <>
@@ -8863,30 +8933,13 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
         }
       />
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <div className="card flex items-center gap-3 p-3">
-          <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-ink-700 bg-ink-900/70 text-accent"><Icon name="disc" className="h-4 w-4" /></span>
-          <div><div className="text-lg font-semibold tabular-nums">{images.length}</div><div className="text-[11px] text-slate-400">images</div></div>
-        </div>
-        <div className="card flex items-center gap-3 p-3">
-          <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-ink-700 bg-ink-900/70 text-emerald-300"><Icon name="hardDrive" className="h-4 w-4" /></span>
-          <div><div className="text-lg font-semibold tabular-nums">{formatBytes(totalBytes)}</div><div className="text-[11px] text-slate-400">on disk</div></div>
-        </div>
-        <div className="card flex items-center gap-3 p-3">
-          <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-ink-700 bg-ink-900/70 text-amber-300"><Icon name="trash" className="h-4 w-4" /></span>
-          <div><div className="text-lg font-semibold tabular-nums">{unused}</div><div className="text-[11px] text-slate-400">unused (prunable)</div></div>
-        </div>
+      <div className="grid sm:grid-cols-3">
+        <StatTile label="Local Images" value={String(images.length)} icon="disc" compact />
+        <StatTile label="Disk Footprint" value={formatBytes(totalBytes)} icon="hardDrive" tone="ok" compact />
+        <StatTile label="Unused (Prunable)" value={String(unused)} icon="trash" tone={unused > 0 ? 'warn' : 'ok'} compact />
       </div>
 
-      <Tabs value={diskTab} onChange={setDiskTab} tabs={[
-        { key: 'images', label: 'Images', icon: 'disc', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{images.length}</span> },
-        { key: 'volumes', label: 'Volumes', icon: 'hardDrive', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{volumes.length}</span> },
-        { key: 'networks', label: 'Networks', icon: 'network', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{networks.length}</span> }
-      ]} />
-
-      {diskTab === 'images' && (
-        <>
-          <Section title="Pull & prune" info="Pull accepts name:tag (including private registry hosts) and streams progress from the active Docker host. Prune removes unused images.">
+      <Section title="Pull & prune" info="Pull accepts name:tag (including private registry hosts) and streams progress from the active Docker host. Prune removes unused images.">
         <div className="flex flex-wrap items-center gap-2">
           <input
             className="input min-w-[12rem] flex-1"
@@ -9091,244 +9144,6 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
       </div>
 
       <RegistryManager registries={registries} reload={load} notify={notify} />
-        </>
-      )}
-
-      {diskTab === 'volumes' && (
-        <div className="space-y-4">
-          <Section title="Create & prune volumes" info="Manage persistent Docker volumes on the active host. Prune previews dangling (unused) volumes before removing them.">
-            <div className="flex flex-wrap items-center gap-2">
-              <input className="input min-w-[12rem] flex-1" placeholder="Volume name" value={newVolName} onChange={(e) => setNewVolName(e.target.value)} />
-              <input className="input w-32" placeholder="Driver" value={newVolDriver} onChange={(e) => setNewVolDriver(e.target.value)} />
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={!newVolName.trim()}
-                onClick={async () => {
-                  try {
-                    await api.createVolume({ name: newVolName.trim(), driver: newVolDriver.trim() || 'local' }, activeHost);
-                    notify(`Created volume ${newVolName.trim()}`, 'success');
-                    setNewVolName('');
-                    load();
-                  } catch (e) { notify((e as Error).message, 'error'); }
-                }}
-              >
-                <Icon name="plus" className="h-4 w-4" /> Create volume
-              </button>
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={async () => {
-                  try {
-                    const preview = await api.pruneVolumes(false, activeHost);
-                    setPruneVolPreview({
-                      count: preview.count ?? 0,
-                      reclaimableBytes: preview.reclaimableBytes ?? 0,
-                      volumes: preview.volumes ?? []
-                    });
-                  } catch (e) { notify((e as Error).message, 'error'); }
-                }}
-              >
-                <Icon name="trash" className="h-4 w-4" /> Prune dangling
-              </button>
-            </div>
-          </Section>
-
-          <div className="card overflow-x-auto p-0">
-            <table className="w-full text-sm">
-              <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
-                <tr className="border-b border-ink-800">
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Driver</th>
-                  <th className="px-3 py-2">Size</th>
-                  <th className="px-3 py-2">Containers</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {volumes.map((v) => (
-                  <tr key={v.name} className="border-b border-ink-900/70">
-                    <td className="px-3 py-2 font-mono text-xs text-slate-200">{v.name}</td>
-                    <td className="px-3 py-2 text-xs text-slate-400">{v.driver}</td>
-                    <td className="px-3 py-2 text-xs tabular-nums text-slate-300">{v.sizeBytes >= 0 ? formatBytes(v.sizeBytes) : '—'}</td>
-                    <td className="px-3 py-2 text-xs tabular-nums text-slate-400">{v.refCount >= 0 ? v.refCount : '—'}</td>
-                    <td className="px-3 py-2 text-right">
-                      <ConfirmButton
-                        label="Remove"
-                        confirmLabel={`Remove ${v.name}`}
-                        onConfirm={async () => {
-                          try {
-                            await api.removeVolume(v.name, true, activeHost);
-                            notify(`Removed volume ${v.name}`, 'success');
-                            load();
-                          } catch (e) { notify((e as Error).message, 'error'); }
-                        }}
-                      />
-                    </td>
-                  </tr>
-                ))}
-                {volumes.length === 0 && <tr><td colSpan={5} className="px-3 py-8 text-center text-slate-400">No volumes on this host.</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {diskTab === 'networks' && (
-        <div className="space-y-4">
-          <Section title="Create network" info="Create a Docker network with optional driver and CIDR subnet.">
-            <div className="flex flex-wrap items-center gap-2">
-              <input className="input min-w-[12rem] flex-1" placeholder="Network name" value={newNetName} onChange={(e) => setNewNetName(e.target.value)} />
-              <select className="input w-32" value={newNetDriver} onChange={(e) => setNewNetDriver(e.target.value)} aria-label="Network driver">
-                <option value="bridge">bridge</option>
-                <option value="overlay">overlay</option>
-                <option value="macvlan">macvlan</option>
-              </select>
-              <input className="input w-44 font-mono text-xs" placeholder="Subnet (e.g. 172.28.0.0/16)" value={newNetSubnet} onChange={(e) => setNewNetSubnet(e.target.value)} />
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={!newNetName.trim()}
-                onClick={async () => {
-                  try {
-                    await api.createNetwork({ name: newNetName.trim(), driver: newNetDriver, subnet: newNetSubnet.trim() || undefined }, activeHost);
-                    notify(`Created network ${newNetName.trim()}`, 'success');
-                    setNewNetName('');
-                    setNewNetSubnet('');
-                    load();
-                  } catch (e) { notify((e as Error).message, 'error'); }
-                }}
-              >
-                <Icon name="plus" className="h-4 w-4" /> Create network
-              </button>
-            </div>
-          </Section>
-
-          <div className="card overflow-x-auto p-0">
-            <table className="w-full text-sm">
-              <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
-                <tr className="border-b border-ink-800">
-                  <th className="px-3 py-2">Name</th>
-                  <th className="px-3 py-2">Driver / Scope</th>
-                  <th className="px-3 py-2">Subnet</th>
-                  <th className="px-3 py-2">Containers</th>
-                  <th className="px-3 py-2 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {networks.map((net) => {
-                  const attached = Object.entries(net.Containers ?? {});
-                  const subnet = net.IPAM?.Config?.[0]?.Subnet ?? '—';
-                  return (
-                    <tr key={net.Id} className="border-b border-ink-900/70">
-                      <td className="px-3 py-2 font-mono text-xs text-slate-200">{net.Name}</td>
-                      <td className="px-3 py-2 text-xs text-slate-400">{net.Driver} · {net.Scope}</td>
-                      <td className="px-3 py-2 font-mono text-xs text-slate-400">{subnet}</td>
-                      <td className="px-3 py-2 text-xs text-slate-300">
-                        {attached.length === 0 ? '0' : `${attached.length} (${attached.map(([, c]) => c.Name).filter(Boolean).slice(0, 3).join(', ')})`}
-                      </td>
-                      <td className="px-3 py-2 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => { setConnectNetTarget(net); setConnectContainerId(containers[0]?.Id ?? ''); }}>
-                            Connect
-                          </button>
-                          {attached.length > 0 ? (
-                            <span className="text-[11px] text-slate-500" title="Disconnect all containers before removing">In use</span>
-                          ) : (
-                            <ConfirmButton
-                              label="Remove"
-                              confirmLabel={`Remove ${net.Name}`}
-                              onConfirm={async () => {
-                                try {
-                                  await api.removeNetwork(net.Id, true, activeHost);
-                                  notify(`Removed network ${net.Name}`, 'success');
-                                  load();
-                                } catch (e) { notify((e as Error).message, 'error'); }
-                              }}
-                            />
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {networks.length === 0 && <tr><td colSpan={5} className="px-3 py-8 text-center text-slate-400">No networks on this host.</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {pruneVolPreview && (
-        <Modal title="Prune dangling volumes" onClose={() => setPruneVolPreview(null)}>
-          <div className="space-y-3">
-            <p className="text-sm text-slate-300">
-              {pruneVolPreview.count} unused volume(s) would be removed, reclaiming{' '}
-              <strong>{formatBytes(pruneVolPreview.reclaimableBytes)}</strong>.
-            </p>
-            {pruneVolPreview.volumes.length > 0 && (
-              <ul className="max-h-48 space-y-1 overflow-auto rounded-lg bg-ink-950 p-2 font-mono text-xs text-slate-300">
-                {pruneVolPreview.volumes.map((v) => (
-                  <li key={v.name} className="flex justify-between">
-                    <span className="truncate">{v.name}</span>
-                    <span className="text-slate-400">{formatBytes(v.sizeBytes)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <div className="flex justify-end gap-2">
-              <button type="button" className="btn-ghost" onClick={() => setPruneVolPreview(null)}>Cancel</button>
-              <button
-                type="button"
-                className="btn-danger"
-                disabled={pruneVolPreview.count === 0}
-                onClick={async () => {
-                  try {
-                    const res = await api.pruneVolumes(true, activeHost);
-                    notify(`Pruned ${res.VolumesDeleted?.length ?? pruneVolPreview.count} volumes; reclaimed ${formatBytes(res.SpaceReclaimed ?? pruneVolPreview.reclaimableBytes)}`, 'success');
-                    setPruneVolPreview(null);
-                    load();
-                  } catch (e) { notify((e as Error).message, 'error'); }
-                }}
-              >
-                Prune volumes
-              </button>
-            </div>
-          </div>
-        </Modal>
-      )}
-
-      {connectNetTarget && (
-        <Modal title={`Connect container to "${connectNetTarget.Name}"`} onClose={() => setConnectNetTarget(null)}>
-          <div className="space-y-3">
-            <Field label="Container">
-              <select className="input" value={connectContainerId} onChange={(e) => setConnectContainerId(e.target.value)}>
-                {containers.map((c) => (
-                  <option key={c.Id} value={c.Id}>{(c.Names?.[0] ?? c.Id).replace(/^\//, '')}</option>
-                ))}
-              </select>
-            </Field>
-            <div className="flex justify-end gap-2">
-              <button type="button" className="btn-ghost" onClick={() => setConnectNetTarget(null)}>Cancel</button>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={!connectContainerId}
-                onClick={async () => {
-                  try {
-                    await api.connectNetwork(connectNetTarget.Id, { containerId: connectContainerId }, activeHost);
-                    notify('Container connected', 'success');
-                    setConnectNetTarget(null);
-                    load();
-                  } catch (e) { notify((e as Error).message, 'error'); }
-                }}
-              >
-                Connect
-              </button>
-            </div>
-          </div>
-        </Modal>
-      )}
 
       {buildOpen && (
         <Modal title="Build image from Dockerfile" onClose={() => { if (!building) setBuildOpen(false); }} wide>
@@ -10082,6 +9897,7 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
   return (
     <div className="space-y-4">
       <PageHeader
+        eyebrow="Configure"
         title="Users & roles"
         icon="users"
         subtitle="Who can sign in and what they can do."
@@ -10091,11 +9907,11 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
 
       <div className="grid gap-3 sm:grid-cols-3">
         {(['Admin', 'Viewer', 'Pending'] as const).map((role) => (
-          <div key={role} className="card flex items-start gap-3 p-3">
-            <RoleBadge role={role} withLabel={false} />
-            <div className="min-w-0">
+          <div key={role} className="card dense-card flex items-start gap-3">
+            <span className="shrink-0"><RoleBadge role={role} withLabel={false} /></span>
+            <div className="min-w-0 flex-1">
               <div className="text-sm font-medium">{role}</div>
-              <div className="text-[11px] text-slate-400">{roleBlurb(role)}</div>
+              <div className="break-words text-[11px] text-slate-400">{roleBlurb(role)}</div>
             </div>
           </div>
         ))}
@@ -10109,15 +9925,17 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
         >
           <div className="space-y-2">
             {pending.map((user) => (
-              <div key={user.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-sm">
-                <Icon name="clock" className="h-4 w-4 text-amber-300" />
-                <div className="min-w-0">
-                  <div className="truncate font-medium">{user.email || user.username}</div>
-                  <div className="text-[11px] text-slate-400">{user.provider} · {new Date(user.createdAt).toLocaleDateString()}</div>
+              <div key={user.id} className="flex flex-col gap-2.5 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <Icon name="clock" className="h-4 w-4 shrink-0 text-amber-300" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium">{user.email || user.username}</div>
+                    <div className="break-words text-[11px] text-slate-400">{user.provider} · {new Date(user.createdAt).toLocaleDateString()}</div>
+                  </div>
                 </div>
-                <div className="ml-auto flex gap-1">
-                  <button className="btn-ghost px-2 py-1 text-xs" onClick={() => api.approveUser(user.id, 'Viewer').then(load)}>Approve as Viewer</button>
-                  <button className="btn-primary px-2 py-1 text-xs" onClick={() => api.approveUser(user.id, 'Admin').then(load)}>Approve as Admin</button>
+                <div className="flex flex-wrap gap-2 sm:shrink-0">
+                  <button className="btn-ghost flex-1 px-2.5 py-1 text-xs sm:flex-none" onClick={() => api.approveUser(user.id, 'Viewer').then(load)}>Approve as Viewer</button>
+                  <button className="btn-primary flex-1 px-2.5 py-1 text-xs sm:flex-none" onClick={() => api.approveUser(user.id, 'Admin').then(load)}>Approve as Admin</button>
                 </div>
               </div>
             ))}
@@ -10126,27 +9944,31 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
       )}
 
       <Section title={`All users (${users.length})`} info="Change a role from the dropdown, disable an account to block sign-in, or delete it entirely.">
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           {users.map((user) => {
             const isSelf = user.id === session.id;
             return (
-              <div key={user.id} className="flex flex-wrap items-center gap-3 rounded-lg border border-ink-800 bg-ink-900/50 p-3">
-                <span className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300"><Icon name="user" className="h-4 w-4" /></span>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-sm font-medium">{user.username}</span>
-                    {isSelf && <span className="badge border border-ink-700 bg-ink-800 text-slate-400">you</span>}
-                    {user.totpEnabled && <span className="badge border border-emerald-800/60 bg-emerald-950/60 text-emerald-300">2FA</span>}
+              <div key={user.id} className="flex flex-col gap-3 rounded-xl border border-ink-800 bg-ink-900/50 p-3 lg:flex-row lg:items-center lg:justify-between">
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300"><Icon name="user" className="h-4 w-4" /></span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-sm font-medium">{user.username}</span>
+                      {isSelf && <span className="badge border border-ink-700 bg-ink-800 text-slate-400">you</span>}
+                      {user.totpEnabled && <span className="badge border border-emerald-800/60 bg-emerald-950/60 text-emerald-300">2FA</span>}
+                    </div>
+                    <div className="mt-0.5 break-words text-[11px] text-slate-400">
+                      {user.email || 'no email'} · {user.provider} · last login {user.lastLoginAt ? new Date(user.lastLoginAt).toLocaleDateString() : 'never'}
+                    </div>
                   </div>
-                  <div className="truncate text-[11px] text-slate-400">{user.email || 'no email'} · {user.provider} · last login {user.lastLoginAt ? new Date(user.lastLoginAt).toLocaleDateString() : 'never'}</div>
                 </div>
-                <div className="ml-auto flex flex-wrap items-center gap-2">
-                  <select className="input w-32 py-1 text-xs" aria-label={`Role for ${user.username}`} value={ROLES.includes(user.role) ? user.role : 'Viewer'} disabled={isSelf} onChange={(e) => setRole(user.id, e.target.value)}>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:flex lg:shrink-0 lg:flex-wrap lg:items-center">
+                  <select className="input w-full py-1 text-xs lg:w-32" aria-label={`Role for ${user.username}`} value={ROLES.includes(user.role) ? user.role : 'Viewer'} disabled={isSelf} onChange={(e) => setRole(user.id, e.target.value)}>
                     {ROLES.map((role) => (<option key={role} value={role}>{role}</option>))}
                   </select>
                   {roles.length > 0 && (
                     <select
-                      className="input w-36 py-1 text-xs"
+                      className="input w-full py-1 text-xs lg:w-40"
                       aria-label={`Custom RBAC role for ${user.username}`}
                       value={user.customRoleId ?? ''}
                       onChange={async (e) => {
@@ -10163,11 +9985,13 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
                       ))}
                     </select>
                   )}
-                  <label className="flex items-center gap-1.5 text-xs text-slate-400">
-                    <Toggle checked={!user.disabled} onChange={(value) => api.updateUser(user.id, { disabled: !value }).then(load)} label="Enabled" />
-                    {user.disabled ? 'Disabled' : 'Enabled'}
-                  </label>
-                  <ConfirmButton label="Delete" confirmLabel="Delete user" onConfirm={async () => { try { await api.deleteUser(user.id); notify('User deleted', 'success'); load(); } catch (error) { notify((error as Error).message, 'error'); } }} />
+                  <div className="flex items-center justify-between gap-2 sm:col-span-2 lg:col-span-1">
+                    <label className="flex items-center gap-1.5 text-xs text-slate-400">
+                      <Toggle checked={!user.disabled} onChange={(value) => api.updateUser(user.id, { disabled: !value }).then(load)} label="Enabled" />
+                      {user.disabled ? 'Disabled' : 'Enabled'}
+                    </label>
+                    <ConfirmButton label="Delete" confirmLabel="Delete user" onConfirm={async () => { try { await api.deleteUser(user.id); notify('User deleted', 'success'); load(); } catch (error) { notify((error as Error).message, 'error'); } }} />
+                  </div>
                 </div>
               </div>
             );
@@ -10704,7 +10528,7 @@ function McpKeyEditModal({
   );
 }
 
-function SecurityAndSsoView({ notify }: { notify: Notify }) {
+function SecurityAndSsoView({ notify, onNavigate }: { notify: Notify; onNavigate: (v: ViewKey) => void }) {
   const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
   const [keys, setKeys] = useState<McpKeyInfo[]>([]);
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qrSvg: string; otpauthUri: string } | null>(null);
@@ -11178,7 +11002,19 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
 
       <MySessionsPanel notify={notify} />
 
-      <LlmProvidersPanel notify={notify} />
+      <Section
+        title="AI Copilot, Limitations & Guardrails"
+        description="LLM provider keys, RBAC/read-only safety locks, tool step caps, secret redaction, and MCP config moved to the dedicated AI & Guardrails view."
+        actions={
+          <button type="button" className="btn-primary text-xs" onClick={() => onNavigate('ai')}>
+            <Icon name="sparkles" className="h-4 w-4" /> Open AI &amp; Guardrails
+          </button>
+        }
+      >
+        <p className="text-xs text-slate-400">
+          Manage OpenAI, Anthropic, Gemini, OpenRouter, LiteLLM, Ollama, and Amazon Bedrock connections alongside prompt length limits, blocked MCP tools, and secret redaction rules.
+        </p>
+      </Section>
     </div>
   );
 }
@@ -12036,11 +11872,16 @@ function SettingsView({
   );
 }
 
-function EventsDrawerModal({ onClose, notify }: { onClose: () => void; notify: Notify }) {
-  const [events, setEvents] = useState<{
-    id: number; level: string; kind: string; actor: string; actorDetail?: string | null;
-    action: string; target?: string | null; detail?: string | null; success: boolean; timestamp: string;
-  }[]>([]);
+function EventsDrawerModal({
+  onClose,
+  notify,
+  onOpenAudit
+}: {
+  onClose: () => void;
+  notify: Notify;
+  onOpenAudit: () => void;
+}) {
+  const [events, setEvents] = useState<RecentEventItem[]>([]);
   const [level, setLevel] = useState('');
   const [kind, setKind] = useState('');
   const [loading, setLoading] = useState(true);
@@ -12074,25 +11915,48 @@ function EventsDrawerModal({ onClose, notify }: { onClose: () => void; notify: N
           <button type="button" className="btn-ghost" onClick={load}>
             <Icon name="refreshCw" className="h-4 w-4" /> Refresh
           </button>
+          <button type="button" className="btn-primary text-xs" onClick={onOpenAudit}>
+            <Icon name="scrollText" className="h-4 w-4" /> Full Activity Logs
+          </button>
         </div>
         {loading && <div className="py-4 text-center text-xs text-slate-400">Loading events…</div>}
         {!loading && (
-          <div className="max-h-96 space-y-1.5 overflow-y-auto pr-1 text-xs">
-            {events.map((ev) => (
-              <div key={ev.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800/70 bg-ink-900/50 px-2.5 py-1.5">
-                <span className={classNames(
-                  'badge text-[10px]',
-                  ev.level === 'error' ? 'border-red-800/60 bg-red-950/60 text-red-300'
-                    : ev.level === 'warn' ? 'border-amber-800/60 bg-amber-950/60 text-amber-300'
-                      : 'border-ink-700 bg-ink-800 text-slate-300'
-                )}>{ev.level}</span>
-                <span className="font-mono text-slate-200">{ev.action}</span>
-                {ev.target && <span className="truncate font-mono text-slate-400">{ev.target}</span>}
-                <span className="ml-auto text-[11px] text-slate-500">
-                  {ev.actor}{ev.actorDetail ? ` (${ev.actorDetail})` : ''} · {formatRelative(ev.timestamp)}
-                </span>
-              </div>
-            ))}
+          <div className="max-h-96 space-y-2 overflow-y-auto pr-1 text-xs">
+            {events.map((ev) => {
+              const readableTarget = ev.displayTarget || ev.target;
+              return (
+                <div key={ev.id} className="rounded-xl border border-ink-800/80 bg-ink-900/55 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={classNames(
+                      'badge text-[10px]',
+                      ev.level === 'error' ? 'border-red-800/60 bg-red-950/60 text-red-300'
+                        : ev.level === 'warn' ? 'border-amber-800/60 bg-amber-950/60 text-amber-300'
+                          : 'border-ink-700 bg-ink-800 text-slate-300'
+                    )}>{ev.level}</span>
+                    <span className="font-semibold text-slate-100">{ev.title || ev.action}</span>
+                    {ev.category && (
+                      <span className="rounded bg-ink-800 px-1.5 py-0.5 text-[10px] text-slate-300">{ev.category}</span>
+                    )}
+                    {readableTarget && (
+                      <span className="truncate font-mono text-[11px] text-accent" title={ev.target ?? undefined}>
+                        {readableTarget}
+                      </span>
+                    )}
+                    <span
+                      className="ml-auto font-mono text-[11px] tabular-nums text-slate-400"
+                      title={formatExactTimestamp(ev.timestamp)}
+                    >
+                      {ev.actor}{ev.actorDetail ? ` (${ev.actorDetail})` : ''} · {formatRelative(ev.timestamp)}
+                    </span>
+                  </div>
+                  {(ev.explanation || ev.detail) && (
+                    <div className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                      {ev.explanation || ev.detail}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             {events.length === 0 && <div className="py-6 text-center text-slate-400">No matching events.</div>}
           </div>
         )}

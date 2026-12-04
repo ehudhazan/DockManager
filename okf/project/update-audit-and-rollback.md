@@ -4,7 +4,7 @@ title: Update lifecycle, rollback retention, and self-explained audit logging
 description: How DockManager tracks exact update check, apply, rollback, and old-image deletion timestamps across Compose stacks and self-updates, retains rollback snapshots, and records self-explained searchable audit logs.
 tags: [updates, rollback, audit, logging, stacks, self-update, compliance]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T08:45:30Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T10:07:18Z }
 sources:
   - id: domain-models
     resource: ../../src/eh.DockManager.Server/Models/DomainModels.cs
@@ -68,7 +68,15 @@ All mutating operations execute and log server-side in SQLite (`AuditLogs`):[^au
   a stable `Category` (`Updates & Rollbacks`, `Stacks`, `Containers`, `Images`, `Volumes & Networks`,
   `Security & Auth`, `Users & RBAC`, `Kubernetes`, `Portal & Proxy`, `Hosts & Registries`,
   `AI & MCP`, `System & Backup`), `Title`, `Severity`, and a self-contained plain-English
-  `Explanation` naming actor, target, action, and detail.
+  `Explanation` naming actor, target, action, and detail, plus a human-readable `DisplayTarget` resolved
+  via `AuditLogEnricher.FormatReadableTarget`.
+* **Human-readable image, container & network names:** Before deleting/mutating images, containers, or
+  networks (`Program.cs`, `McpAndWebhookEngine.remove_image`, `SelfUpdateService`, `ComposeAndConverters`),
+  the server inspects the target to record human `repo:tag`, container name, or network name instead of
+  raw `sha256:` hashes. On read (`GET /api/system/audit`, `GET /api/events/recent`, and
+  `StreamingEndpoints.AuditAndHostEventsAsync`), `BuildAuditNameLookupAsync` cross-references running
+  Docker objects and `UpdateHistory` refs to populate `displayTarget` (or shorten unknown digests to
+  `image <12-char-id>`), surfaced directly in `AuditLogsView` and `EventsDrawerModal`.
 * **Server-side SQLite search, facets & exports:** `GET /api/system/audit` supports `filter`
   (searching `Action`, `Target`, `Detail`, `ActorDetail`), `actor` (fixing the legacy
   `'autoupdater'` mismatch so `'updater'` matches `ActorKind.Updater`), `category`, `success`,

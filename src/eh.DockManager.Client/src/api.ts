@@ -3,6 +3,8 @@ import type {
   AcmeConfig,
   AcmeSettings,
   AiChatResponse,
+  AiGuardrailsConfig,
+  AiUsageReport,
   AiInputMessage,
   AiPageContext,
   AiProviderTestResult,
@@ -37,6 +39,7 @@ import type {
   PortalAppInput,
   PortalCandidatesResponse,
   PortalProxyLogEntry,
+  RecentEventItem,
   RecommendationItem,
   RegistryInfo,
   RetainedImageInfo,
@@ -631,6 +634,30 @@ export const api = {
 
   // ── Contextual AI / LLM Connections ─────────────────────────────────────
   aiProviders: () => get<LlmProviderInfo[]>('/api/ai/providers'),
+  aiGuardrails: () => get<AiGuardrailsConfig>('/api/ai/guardrails'),
+  saveAiGuardrails: (payload: AiGuardrailsConfig) => put<AiGuardrailsConfig>('/api/ai/guardrails', payload),
+  aiUsage: (params?: { days?: number; user?: string; provider?: string; model?: string; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.user) qs.set('user', params.user);
+    if (params?.provider) qs.set('provider', params.provider);
+    if (params?.model) qs.set('model', params.model);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const q = qs.toString();
+    return get<AiUsageReport>(`/api/ai/usage${q ? `?${q}` : ''}`);
+  },
+  aiUsageExportUrl: (
+    format: 'csv' | 'jsonl',
+    params?: { days?: number; user?: string; provider?: string; model?: string }
+  ) => {
+    const qs = new URLSearchParams({ format });
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.user) qs.set('user', params.user);
+    if (params?.provider) qs.set('provider', params.provider);
+    if (params?.model) qs.set('model', params.model);
+    return `/api/ai/usage?${qs.toString()}`;
+  },
   saveAiProvider: (payload: {
     id?: number | null;
     name: string;
@@ -707,18 +734,7 @@ export const api = {
     return get<{
       latestId: number;
       truncated: boolean;
-      events: {
-        id: number;
-        level: string;
-        kind: string;
-        actor: string;
-        actorDetail?: string | null;
-        action: string;
-        target?: string | null;
-        detail?: string | null;
-        success: boolean;
-        timestamp: string;
-      }[];
+      events: RecentEventItem[];
     }>(`/api/events/recent${suffix}`);
   },
   backupUrl: '/api/system/backup',

@@ -1448,13 +1448,14 @@ public sealed class ComposeStackService
 
             if (deletedImages.Count > 0 && deletedAt.HasValue)
             {
+                var refSuffix = !string.IsNullOrWhiteSpace(imgRefs) ? $" ({imgRefs})" : string.Empty;
                 await _store.AddAuditAsync(new AuditLog
                 {
                     Actor = actor,
                     ActorDetail = actorDetail,
                     Action = "stack.image.prune",
                     Target = name,
-                    Detail = $"Deleted {deletedImages.Count} old image(s) [{string.Join(", ", deletedImages.Select(ShortId))}] at {deletedAt.Value:u}; kept [{string.Join(", ", keptImages.Select(ShortId))}]",
+                    Detail = $"Deleted {deletedImages.Count} old image(s){refSuffix} [{string.Join(", ", deletedImages.Select(ShortId))}] at {deletedAt.Value:u}; kept [{string.Join(", ", keptImages.Select(ShortId))}]",
                     Success = true,
                     Timestamp = deletedAt.Value
                 }, ct).ConfigureAwait(false);

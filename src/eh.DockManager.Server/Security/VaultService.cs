@@ -15,7 +15,7 @@ namespace eh.DockManager.Server.Security;
 public sealed record MaterializedSecretFile(
     string TargetName,
     string Content,
-    string FileMode = "0400",
+    string FileMode = "0444",
     string? Uid = null,
     string? Gid = null,
     string? CustomContainerPath = null);
@@ -34,6 +34,12 @@ public sealed record MaterializeServiceResult(
     string HostServiceDir,
     List<string> BindSpecs);
 
+public sealed record ContainerHostMount(
+    string Type,
+    string Source,
+    string Destination,
+    bool ReadWrite);
+
 public sealed class RemoteSecretSyncPayload
 {
     public string StackName { get; set; } = string.Empty;
@@ -47,7 +53,7 @@ public sealed class RemoteSecretFileEntry
 {
     public string TargetName { get; set; } = string.Empty;
     public string ContentBase64 { get; set; } = string.Empty;
-    public string FileMode { get; set; } = "0400";
+    public string FileMode { get; set; } = "0444";
     public string? CustomContainerPath { get; set; }
 }
 
@@ -59,14 +65,32 @@ public sealed class RemoteSecretFileEntry
 public sealed class VaultTmpfsMaterializer
 {
     private static readonly Regex SafeSegmentRegex = new("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", RegexOptions.Compiled);
+    private static readonly Regex MountInfoContainerIdRegex = new(@"/containers/([0-9a-f]{64})/", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex CgroupContainerIdRegex = new(@"(?:docker[/-]|containerd[/-]|cri-containerd-)([0-9a-f]{64})", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private readonly ILogger<VaultTmpfsMaterializer> _log;
     private readonly object _gate = new();
+    private readonly List<ContainerHostMount> _hostMounts = new();
     private long _seq;
     private string? _resolvedRoot;
+    private bool _hasHostMounts;
+    private bool _loggedFallback;
+    private bool? _inContainerOverride;
 
     public VaultTmpfsMaterializer(ILogger<VaultTmpfsMaterializer> log)
     {
         _log = log;
+    }
+
+    public static bool DetectRunningInContainer()
+        => string.Equals(Environment.GetEnvironmentVariable("DOTNET_RUNNING_IN_CONTAINER"), "true", StringComparison.OrdinalIgnoreCase)
+            || File.Exists("/.dockerenv")
+            || File.Exists("/run/.containerenv");
+
+    public bool IsRunningInContainer => _inContainerOverride ?? DetectRunningInContainer();
+
+    public bool HasHostMountInfo
+    {
+        get { lock (_gate) return _hasHostMounts; }
     }
 
     public string SecretsRoot => ResolveWritableRoot().Root;
@@ -76,13 +100,192 @@ public sealed class VaultTmpfsMaterializer
         get
         {
             var resolved = ResolveWritableRoot();
-            return string.Equals(resolved.Root, EhConstants.SecretsDir, StringComparison.Ordinal)
-                ? EhConstants.HostSecretsDir
-                : resolved.Root;
+            return TryTranslateToHostPath(resolved.Root, out var mapped) ? mapped : resolved.Root;
         }
     }
 
     public bool IsWritable => ResolveWritableRoot().Writable;
+
+    public bool IsHostMapped => TryTranslateToHostPath(SecretsRoot, out _);
+
+    public void SetHostMounts(IReadOnlyList<ContainerHostMount> mounts, bool? inContainerOverride = null)
+    {
+        lock (_gate)
+        {
+            _hostMounts.Clear();
+            if (mounts is not null)
+                _hostMounts.AddRange(mounts);
+            _hasHostMounts = true;
+            if (inContainerOverride.HasValue)
+                _inContainerOverride = inContainerOverride;
+            _resolvedRoot = null;
+        }
+    }
+
+    public static List<string> CollectSelfContainerCandidates(string? fallbackName = "eh-dockmanager")
+    {
+        var candidates = new List<string>();
+        var overrideName = Environment.GetEnvironmentVariable("EHDM_SELF_CONTAINER");
+        if (!string.IsNullOrWhiteSpace(overrideName))
+            candidates.Add(overrideName.Trim());
+
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                if (File.Exists("/proc/self/mountinfo"))
+                {
+                    foreach (var line in File.ReadLines("/proc/self/mountinfo"))
+                    {
+                        var m = MountInfoContainerIdRegex.Match(line);
+                        if (m.Success)
+                        {
+                            candidates.Add(m.Groups[1].Value);
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (File.Exists("/proc/self/cgroup"))
+                {
+                    foreach (var line in File.ReadLines("/proc/self/cgroup"))
+                    {
+                        var m = CgroupContainerIdRegex.Match(line);
+                        if (m.Success)
+                        {
+                            candidates.Add(m.Groups[1].Value);
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        if (!string.IsNullOrWhiteSpace(Environment.MachineName))
+            candidates.Add(Environment.MachineName.Trim());
+        if (!string.IsNullOrWhiteSpace(fallbackName))
+            candidates.Add(fallbackName.Trim());
+
+        return candidates.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static List<ContainerHostMount> ParseContainerHostMounts(JsonElement inspectRoot)
+    {
+        var mounts = new List<ContainerHostMount>();
+        if (inspectRoot.ValueKind != JsonValueKind.Object
+            || !inspectRoot.TryGetProperty("Mounts", out var mountsEl)
+            || mountsEl.ValueKind != JsonValueKind.Array)
+        {
+            return mounts;
+        }
+
+        foreach (var item in mountsEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var type = item.TryGetProperty("Type", out var tEl) ? tEl.GetString() ?? string.Empty : string.Empty;
+            var source = item.TryGetProperty("Source", out var sEl) ? sEl.GetString() ?? string.Empty : string.Empty;
+            var destination = item.TryGetProperty("Destination", out var dEl) ? dEl.GetString() ?? string.Empty : string.Empty;
+            var rw = !item.TryGetProperty("RW", out var rwEl) || rwEl.ValueKind != JsonValueKind.False;
+            if (!string.IsNullOrWhiteSpace(destination) && !string.IsNullOrWhiteSpace(source))
+                mounts.Add(new ContainerHostMount(type, source, destination, rw));
+        }
+
+        return mounts;
+    }
+
+    public bool TryTranslateToHostPath(string containerPath, out string hostPath)
+    {
+        lock (_gate)
+            return TryTranslateToHostPathInternal(containerPath, out hostPath);
+    }
+
+    private static string NormalizeUnixPath(string path)
+    {
+        var p = Path.GetFullPath(path);
+        return p.Length > 1 ? p.TrimEnd('/') : p;
+    }
+
+    private static bool IsSameOrSubPath(string candidate, string root)
+    {
+        if (string.Equals(candidate, root, StringComparison.Ordinal)) return true;
+        if (root == "/") return candidate.StartsWith('/');
+        return candidate.StartsWith(root + "/", StringComparison.Ordinal);
+    }
+
+    private bool TryTranslateToHostPathInternal(string containerPath, out string hostPath)
+    {
+        var normPath = NormalizeUnixPath(containerPath);
+        var normSecretsDir = NormalizeUnixPath(EhConstants.SecretsDir);
+        var explicitHostDir = Environment.GetEnvironmentVariable("EHDM_HOST_SECRETS_DIR");
+        if (!string.IsNullOrWhiteSpace(explicitHostDir) && IsSameOrSubPath(normPath, normSecretsDir))
+        {
+            var normExplicit = NormalizeUnixPath(explicitHostDir);
+            if (!string.Equals(normExplicit, normSecretsDir, StringComparison.Ordinal))
+            {
+                var suffix = normPath.Length == normSecretsDir.Length ? string.Empty : normPath[normSecretsDir.Length..].TrimStart('/');
+                hostPath = string.IsNullOrEmpty(suffix) ? normExplicit : Path.Combine(normExplicit, suffix);
+                return true;
+            }
+        }
+
+        if (_hasHostMounts)
+        {
+            ContainerHostMount? best = null;
+            var bestDest = string.Empty;
+            var bestTypeScore = -1;
+            foreach (var m in _hostMounts)
+            {
+                if (!m.ReadWrite) continue;
+                var isBind = string.Equals(m.Type, "bind", StringComparison.OrdinalIgnoreCase);
+                var isHostPathVolume = string.Equals(m.Type, "volume", StringComparison.OrdinalIgnoreCase) && m.Source.StartsWith('/');
+                if (!isBind && !isHostPathVolume) continue;
+                if (string.IsNullOrWhiteSpace(m.Destination) || string.IsNullOrWhiteSpace(m.Source)) continue;
+
+                var dest = NormalizeUnixPath(m.Destination);
+                if (!IsSameOrSubPath(normPath, dest)) continue;
+                var typeScore = isBind ? 1 : 0;
+                if (best is null || dest.Length > bestDest.Length || (dest.Length == bestDest.Length && typeScore > bestTypeScore))
+                {
+                    best = m;
+                    bestDest = dest;
+                    bestTypeScore = typeScore;
+                }
+            }
+
+            if (best is not null)
+            {
+                var normSource = NormalizeUnixPath(best.Source);
+                var suffix = normPath.Length == bestDest.Length ? string.Empty : normPath[bestDest.Length..].TrimStart('/');
+                hostPath = string.IsNullOrEmpty(suffix) ? normSource : Path.Combine(normSource, suffix);
+                return true;
+            }
+
+            hostPath = normPath;
+            return false;
+        }
+
+        if (IsSameOrSubPath(normPath, normSecretsDir))
+        {
+            var normHostSecretsDir = NormalizeUnixPath(EhConstants.HostSecretsDir);
+            var suffix = normPath.Length == normSecretsDir.Length ? string.Empty : normPath[normSecretsDir.Length..].TrimStart('/');
+            hostPath = string.IsNullOrEmpty(suffix) ? normHostSecretsDir : Path.Combine(normHostSecretsDir, suffix);
+            return true;
+        }
+
+        if (!IsRunningInContainer)
+        {
+            hostPath = normPath;
+            return true;
+        }
+
+        hostPath = normPath;
+        return false;
+    }
 
     public bool IsRamBacked()
     {
@@ -143,18 +346,35 @@ public sealed class VaultTmpfsMaterializer
     {
         var safeStack = ValidateSegment(stackName, nameof(stackName));
         var safeService = ValidateSegment(serviceName, nameof(serviceName));
-        var root = ResolveWritableRoot().Root;
-        var hostRoot = string.Equals(root, EhConstants.SecretsDir, StringComparison.Ordinal)
-            ? EhConstants.HostSecretsDir
-            : root;
+        var resolved = ResolveWritableRoot();
+        var root = resolved.Root;
+        var hostMapped = TryTranslateToHostPath(root, out var hostRoot);
+        if (!resolved.Writable)
+        {
+            throw new InvalidOperationException(
+                $"No writable host-mapped Vault secrets directory is available (checked {EhConstants.SecretsDir}, {Path.Combine(EhConstants.DataDir, ".run-secrets")}). " +
+                $"Mount a writable host directory at {EhConstants.SecretsDir} (owned by uid 64198) or bind-mount {EhConstants.DataDir}.");
+        }
+        if (IsRunningInContainer && HasHostMountInfo && !hostMapped)
+        {
+            throw new InvalidOperationException(
+                $"Vault secrets directory '{root}' is inside container-local storage and cannot be bind-mounted into sibling containers. " +
+                $"Mount a writable host directory at {EhConstants.SecretsDir} (owned by uid 64198) or bind-mount {EhConstants.DataDir}.");
+        }
 
         var serviceDir = Path.Combine(root, safeStack, safeService);
         var hostServiceDir = Path.Combine(hostRoot, safeStack, safeService);
         Directory.CreateDirectory(serviceDir);
         CryptoVault.TryRestrict(Path.Combine(root, safeStack),
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        CryptoVault.TryRestrict(serviceDir,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        // Service/version dirs need world execute (+rx) so non-root target containers can traverse /run/secrets.
+        const UnixFileMode traversableDirMode =
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+        const UnixFileMode worldReadFileMode =
+            UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+        CryptoVault.TryRestrict(serviceDir, traversableDirMode);
 
         lock (_gate)
         {
@@ -162,8 +382,7 @@ public sealed class VaultTmpfsMaterializer
             var versionName = $"..v{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{seq}";
             var versionDir = Path.Combine(serviceDir, versionName);
             Directory.CreateDirectory(versionDir);
-            CryptoVault.TryRestrict(versionDir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            CryptoVault.TryRestrict(versionDir, traversableDirMode);
 
             var bindSpecs = new List<string>();
             var activeTargets = new HashSet<string>(StringComparer.Ordinal);
@@ -184,6 +403,7 @@ public sealed class VaultTmpfsMaterializer
                     var containerPath = ValidateCustomContainerPath(file.CustomContainerPath);
                     var customDir = Path.Combine(versionDir, "_custom");
                     Directory.CreateDirectory(customDir);
+                    CryptoVault.TryRestrict(customDir, traversableDirMode);
                     var customName = SanitizeCustomName(containerPath);
                     var customFile = Path.Combine(customDir, customName);
                     WriteFileWithMode(customFile, bytes, mode);
@@ -196,7 +416,7 @@ public sealed class VaultTmpfsMaterializer
             {
                 var mapJson = JsonSerializer.Serialize(envBridge.ToDictionary(m => m.EnvVarName, m => "/run/secrets/" + ValidateFileName(m.SecretFileName)));
                 WriteFileWithMode(Path.Combine(versionDir, ".bridge-map.json"), Encoding.UTF8.GetBytes(mapJson),
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    worldReadFileMode);
                 activeTargets.Add(".bridge-map.json");
 
                 var envLines = new StringBuilder();
@@ -207,7 +427,7 @@ public sealed class VaultTmpfsMaterializer
                     envLines.Append(m.EnvVarName).Append('=').Append(ValidateFileName(m.SecretFileName)).Append('\n');
                 }
                 WriteFileWithMode(Path.Combine(versionDir, ".bridge-map.env"), Encoding.UTF8.GetBytes(envLines.ToString()),
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    worldReadFileMode);
                 activeTargets.Add(".bridge-map.env");
 
                 // POSIX shell escape-hatch bridge works on glibc, musl/Alpine, and busybox images without needing DockManager binary inside target image.
@@ -215,14 +435,18 @@ public sealed class VaultTmpfsMaterializer
                     "#!/bin/sh\n" +
                     "set -e\n" +
                     "MAP=\"/run/secrets/.bridge-map.env\"\n" +
-                    "if [ -f \"$MAP\" ]; then\n" +
+                    "if [ -r \"$MAP\" ]; then\n" +
                     "  while IFS='=' read -r VAR_NAME SECRET_FILE || [ -n \"$VAR_NAME\" ]; do\n" +
                     "    [ -z \"$VAR_NAME\" ] && continue\n" +
-                    "    if [ -f \"/run/secrets/$SECRET_FILE\" ]; then\n" +
+                    "    if [ -r \"/run/secrets/$SECRET_FILE\" ]; then\n" +
                     "      VAL=$(cat \"/run/secrets/$SECRET_FILE\")\n" +
                     "      export \"$VAR_NAME=$VAL\"\n" +
+                    "    else\n" +
+                    "      echo \"vault-exec: warning: /run/secrets/$SECRET_FILE is missing or unreadable for $VAR_NAME\" >&2\n" +
                     "    fi\n" +
                     "  done < \"$MAP\"\n" +
+                    "elif [ -e \"$MAP\" ]; then\n" +
+                    "  echo \"vault-exec: warning: $MAP exists but is not readable by uid $(id -u 2>/dev/null || echo unknown)\" >&2\n" +
                     "fi\n" +
                     "exec \"$@\"\n";
                 WriteFileWithMode(Path.Combine(versionDir, ".vault-exec.sh"), Encoding.UTF8.GetBytes(bridgeScript),
@@ -234,14 +458,13 @@ public sealed class VaultTmpfsMaterializer
             {
                 var tlsDir = Path.Combine(versionDir, ".tls");
                 Directory.CreateDirectory(tlsDir);
-                CryptoVault.TryRestrict(tlsDir,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                CryptoVault.TryRestrict(tlsDir, traversableDirMode);
                 WriteFileWithMode(Path.Combine(tlsDir, "ca-bundle.pem"), Encoding.UTF8.GetBytes(tlsBundle.CaBundlePem),
-                    UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                    worldReadFileMode);
                 WriteFileWithMode(Path.Combine(tlsDir, "client.crt"), Encoding.UTF8.GetBytes(tlsBundle.ClientCertPem),
-                    UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                    worldReadFileMode);
                 WriteFileWithMode(Path.Combine(tlsDir, "client.key"), Encoding.UTF8.GetBytes(tlsBundle.ClientKeyPem),
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    worldReadFileMode);
                 activeTargets.Add(".tls");
             }
 
@@ -250,7 +473,6 @@ public sealed class VaultTmpfsMaterializer
 
             foreach (var target in activeTargets)
             {
-                var linkPath = Path.Combine(serviceDir, target);
                 var linkTarget = Path.Combine("..data", target);
                 AtomicSwapSymlink(serviceDir, target, linkTarget);
             }
@@ -259,6 +481,7 @@ public sealed class VaultTmpfsMaterializer
             {
                 var customRoot = Path.Combine(serviceDir, "_custom");
                 Directory.CreateDirectory(customRoot);
+                CryptoVault.TryRestrict(customRoot, traversableDirMode);
                 foreach (var customName in activeCustomTargets)
                 {
                     AtomicSwapSymlink(customRoot, customName, Path.Combine("..", "..data", "_custom", customName));
@@ -307,33 +530,58 @@ public sealed class VaultTmpfsMaterializer
 
     private (string Root, bool Writable) ResolveWritableRoot()
     {
-        if (_resolvedRoot is not null)
-            return (_resolvedRoot, true);
-
-        var candidates = new[]
+        lock (_gate)
         {
-            EhConstants.SecretsDir,
-            Path.Combine(EhConstants.DataDir, ".run-secrets"),
-            Path.Combine(Path.GetTempPath(), "ehdm-secrets")
-        };
+            if (_resolvedRoot is not null)
+                return (_resolvedRoot, true);
 
-        foreach (var candidate in candidates)
-        {
-            try
+            var candidates = new[]
             {
-                Directory.CreateDirectory(candidate);
-                var probe = Path.Combine(candidate, $".probe-{Guid.NewGuid():N}");
-                File.WriteAllText(probe, "ok");
-                File.Delete(probe);
-                _resolvedRoot = candidate;
-                return (candidate, true);
-            }
-            catch (Exception ex)
+                EhConstants.SecretsDir,
+                Path.Combine(EhConstants.DataDir, ".run-secrets"),
+                Path.Combine(Path.GetTempPath(), "ehdm-secrets")
+            };
+
+            string? firstWritableUnmapped = null;
+            foreach (var candidate in candidates)
             {
-                _log.LogDebug(ex, "Secrets directory candidate {Dir} is not writable; checking fallback.", candidate);
+                try
+                {
+                    Directory.CreateDirectory(candidate);
+                    var probe = Path.Combine(candidate, $".probe-{Guid.NewGuid():N}");
+                    File.WriteAllText(probe, "ok");
+                    File.Delete(probe);
+
+                    if (_hasHostMounts && !TryTranslateToHostPathInternal(candidate, out _))
+                    {
+                        firstWritableUnmapped ??= candidate;
+                        _log.LogDebug("Skipping writable secrets candidate {Dir} because it has no host bind mount.", candidate);
+                        continue;
+                    }
+
+                    _resolvedRoot = candidate;
+                    if (!_loggedFallback && !string.Equals(candidate, EhConstants.SecretsDir, StringComparison.Ordinal))
+                    {
+                        _loggedFallback = true;
+                        TryTranslateToHostPathInternal(candidate, out var mappedHost);
+                        _log.LogWarning(
+                            "Vault secrets directory {SecretsDir} is not writable or not host-mounted; falling back to {FallbackDir} (host bind: {HostDir}). " +
+                            "For RAM-backed tmpfs secrets across reboots, mount {SecretsDir} with uid 64198 ownership.",
+                            EhConstants.SecretsDir, candidate, mappedHost, EhConstants.SecretsDir);
+                    }
+                    return (candidate, true);
+                }
+                catch (Exception ex)
+                {
+                    _log.LogDebug(ex, "Secrets directory candidate {Dir} is not writable; checking fallback.", candidate);
+                }
             }
+
+            if (firstWritableUnmapped is not null)
+                return (firstWritableUnmapped, true);
+
+            return (EhConstants.SecretsDir, false);
         }
-        return (EhConstants.SecretsDir, false);
     }
 
     private static string ValidateSegment(string value, string paramName)
@@ -384,17 +632,17 @@ public sealed class VaultTmpfsMaterializer
 
     private static UnixFileMode ParseOctalFileMode(string? modeText)
     {
+        const UnixFileMode defaultReadable = UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
         if (string.IsNullOrWhiteSpace(modeText))
-            return UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            return defaultReadable;
         var clean = modeText.Trim().TrimStart('0');
-        if (clean.Length == 0) clean = "400";
+        if (clean.Length == 0) clean = "444";
         if (int.TryParse(clean, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var _)
             && TryParseOctal(modeText.Trim(), out var parsed))
         {
-            // Ensure owner read+write at minimum during creation, then chmod to exact requested read bits
             return parsed;
         }
-        return UnixFileMode.UserRead;
+        return defaultReadable;
     }
 
     private static bool TryParseOctal(string raw, out UnixFileMode mode)
@@ -464,8 +712,8 @@ public sealed class VaultTmpfsMaterializer
             }
             catch
             {
-                TryDeleteEntry(tmpPath);
             }
+            TryDeleteEntry(tmpPath);
         }
 
         TryDeleteEntry(linkPath);
@@ -512,6 +760,7 @@ public sealed class VaultService
     private readonly ConcurrentDictionary<string, FetchCoalesceState> _fetchCoalesce = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _expiryAlerted = new(StringComparer.Ordinal);
     private Func<string, ActorKind, string?, long?, CancellationToken, Task>? _recreateStackCallback;
+    private volatile bool _hostMountsDiscovered;
 
     private sealed class FetchCoalesceState
     {
@@ -546,6 +795,52 @@ public sealed class VaultService
 
     public void RegisterStackRecreateHandler(Func<string, ActorKind, string?, long?, CancellationToken, Task> callback)
         => _recreateStackCallback = callback;
+
+    /// <summary>
+    /// Inspects DockManager's own Docker container to discover host bind mounts so fallback secret trees
+    /// (e.g. <c>/data/.run-secrets</c>) always map to valid host bind sources when starting sibling containers.
+    /// </summary>
+    public async Task DiscoverHostMountMappingsAsync(CancellationToken ct = default)
+    {
+        if (!_materializer.IsRunningInContainer)
+        {
+            _hostMountsDiscovered = true;
+            return;
+        }
+
+        try
+        {
+            var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
+            if (!await client.PingAsync(ct).ConfigureAwait(false))
+                return;
+
+            foreach (var candidate in VaultTmpfsMaterializer.CollectSelfContainerCandidates())
+            {
+                try
+                {
+                    using var doc = await client.InspectContainerAsync(candidate, ct).ConfigureAwait(false);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("Id", out _))
+                        continue;
+
+                    var mounts = VaultTmpfsMaterializer.ParseContainerHostMounts(doc.RootElement);
+                    _materializer.SetHostMounts(mounts);
+                    _hostMountsDiscovered = true;
+                    _log.LogInformation(
+                        "Vault secrets root resolved to {SecretsRoot} -> host bind {HostSecretsRoot} (RAM tmpfs: {IsRam}, hostMapped: {HostMapped}).",
+                        _materializer.SecretsRoot, _materializer.HostSecretsRoot, _materializer.IsRamBacked(), _materializer.IsHostMapped);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _log.LogDebug(ex, "Host mount discovery skipped candidate {Candidate}.", candidate);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "Host mount discovery did not complete.");
+        }
+    }
 
     /// <summary>Loads or initializes the Vault envelope and performs one-time idempotent migration of legacy <c>secret:*</c> keys.</summary>
     public async Task InitializeAsync(CancellationToken ct = default)
@@ -673,6 +968,9 @@ public sealed class VaultService
 
     public async Task<VaultStatusDto> GetStatusAsync(CancellationToken ct = default)
     {
+        if (!_hostMountsDiscovered)
+            await DiscoverHostMountMappingsAsync(ct).ConfigureAwait(false);
+
         var env = _crypto.Envelope;
         var secrets = await _store.GetVaultSecretsAsync(ct: ct).ConfigureAwait(false);
         var bindings = await _store.GetVaultBindingsAsync(ct: ct).ConfigureAwait(false);
@@ -708,7 +1006,8 @@ public sealed class VaultService
             VaultPort: port,
             VaultTlsCertificate: _certs.GetVaultServerCertificateInfo(),
             CaStatus: _certs.GetCaRotationStatus(),
-            Settings: settings);
+            Settings: settings,
+            SecretsDirHostMapped: _materializer.IsHostMapped);
     }
 
     public async Task<List<VaultSecretSummaryDto>> ListSecretsAsync(
@@ -1321,6 +1620,9 @@ public sealed class VaultService
         string? actorDetail,
         CancellationToken ct = default)
     {
+        if (!_hostMountsDiscovered)
+            await DiscoverHostMountMappingsAsync(ct).ConfigureAwait(false);
+
         if (entries.Count == 0 && tlsBundle is null) return null;
 
         var files = new List<MaterializedSecretFile>();
@@ -1497,6 +1799,83 @@ public sealed class VaultService
             $"services={byService.Count}, bindings={syncedBindings}, hooks=[{string.Join(',', hooksExecuted)}]",
             true, ct).ConfigureAwait(false);
         return new VaultSyncResult(true, stackName, byService.Count, syncedBindings, hooksExecuted, warnings);
+    }
+
+    /// <summary>Ensures bound secrets for <paramref name="stackName"/> are materialized before container start/restart.</summary>
+    public async Task EnsureStackMaterializedAsync(
+        string stackName, long? hostId, ActorKind actor, string? actorDetail, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(stackName)) return;
+        var bindings = await _store.GetVaultBindingsAsync(stackName: stackName, ct: ct).ConfigureAwait(false);
+        if (bindings.Count == 0) return;
+        if (_crypto.IsSealed)
+            throw new VaultSealedException($"Vault is sealed. Unseal the Vault before starting stack '{stackName}'.");
+
+        await SyncStackAsync(stackName, actor, actorDetail ?? "start-sync", hostId, runHooks: false, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Inspects a single container before start/restart and materializes its owning stack's Vault secrets if bound.</summary>
+    public async Task EnsureContainerMaterializedAsync(
+        DockerSocketClient client, string containerIdOrName, long? hostId, ActorKind actor, string? actorDetail,
+        CancellationToken ct = default)
+    {
+        string? stackName = null;
+        string? serviceName = null;
+        string? mountedSecretsSource = null;
+
+        try
+        {
+            using var doc = await client.InspectContainerAsync(containerIdOrName, ct).ConfigureAwait(false);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return;
+
+            if (doc.RootElement.TryGetProperty("Config", out var cfg)
+                && cfg.TryGetProperty("Labels", out var labels)
+                && labels.ValueKind == JsonValueKind.Object)
+            {
+                if (labels.TryGetProperty(EhConstants.ComposeProjectLabel, out var projEl))
+                    stackName = projEl.GetString();
+                if (labels.TryGetProperty(EhConstants.ComposeServiceLabel, out var svcEl))
+                    serviceName = svcEl.GetString();
+            }
+
+            if (doc.RootElement.TryGetProperty("Mounts", out var mountsEl) && mountsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in mountsEl.EnumerateArray())
+                {
+                    if (m.ValueKind != JsonValueKind.Object) continue;
+                    var dest = m.TryGetProperty("Destination", out var dEl) ? dEl.GetString() : null;
+                    if (string.Equals(dest, "/run/secrets", StringComparison.Ordinal))
+                    {
+                        mountedSecretsSource = m.TryGetProperty("Source", out var sEl) ? sEl.GetString() : null;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "Could not inspect container {Container} before start.", containerIdOrName);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(stackName)) return;
+
+        await EnsureStackMaterializedAsync(stackName, hostId, actor, actorDetail ?? "container-start", ct).ConfigureAwait(false);
+
+        if (!string.IsNullOrWhiteSpace(serviceName)
+            && !string.IsNullOrWhiteSpace(mountedSecretsSource)
+            && client.Host.Kind != DockerHostKind.AgentMtls)
+        {
+            var expectedPrefix = Path.GetFullPath(Path.Combine(_materializer.HostSecretsRoot, stackName, serviceName))
+                .TrimEnd('/');
+            var actual = mountedSecretsSource.TrimEnd('/');
+            if (!string.Equals(actual, expectedPrefix, StringComparison.Ordinal))
+            {
+                _log.LogWarning(
+                    "Container {Container} ({Stack}/{Service}) mounts {ActualSource} at /run/secrets instead of active Vault path {ExpectedSource}; redeploy the stack to recreate it with the current mount.",
+                    containerIdOrName, stackName, serviceName, mountedSecretsSource, expectedPrefix);
+            }
+        }
     }
 
     private async Task<string?> ExecuteContainerHookAsync(

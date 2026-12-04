@@ -56,6 +56,8 @@ public sealed record AiTurnUsageDto(
     int LlmCalls,
     long LatencyMs);
 
+public sealed record ParsedInlineToolCall(string Name, JsonObject Arguments);
+
 public sealed record AiChatResponse(
     bool Ok,
     string? Reply,
@@ -64,7 +66,8 @@ public sealed record AiChatResponse(
     List<AiToolTraceItem> ToolTrace,
     AiPendingToolCallDto? PendingToolCall = null,
     string? Error = null,
-    AiTurnUsageDto? Usage = null);
+    AiTurnUsageDto? Usage = null,
+    bool StepLimitReached = false);
 
 public sealed record AiProviderTestResult(bool Ok, long LatencyMs, string? Model, string Message);
 
@@ -253,6 +256,42 @@ public sealed class LlmAssistantService
     private static readonly Regex PemBlockRegex = new(
         @"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----",
         RegexOptions.Compiled);
+    private static readonly Regex ThinkBlockRegex = new(
+        @"<(think|thought|reasoning|antThinking|reflection)\b[^>]*>[\s\S]*?</\1>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex UnclosedThinkRegex = new(
+        @"<(think|thought|reasoning|antThinking|reflection)\b[^>]*>[\s\S]*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex WrappedFunctionCallsRegex = new(
+        @"<(?:function_calls|minimax:tool_call|｜DSML｜function_calls)\b[^>]*>[\s\S]*?</(?:function_calls|minimax:tool_call|｜DSML｜function_calls)>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ToolTagBlockRegex = new(
+        @"<(tool_call|function_call|tool_use|tool_response|toolcall)\b[^>]*>([\s\S]*?)</\1>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex InvokeBlockRegex = new(
+        @"<invoke\b[^>]*\bname\s*=\s*[""']([A-Za-z0-9_.\-:]+)[""'][^>]*>([\s\S]*?)</invoke>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ArgPairRegex = new(
+        @"<arg_key>([\s\S]*?)</arg_key>\s*<arg_value>([\s\S]*?)</arg_value>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ParamPairRegex = new(
+        @"<parameter\b[^>]*\bname\s*=\s*[""']([^""']+)[""'][^>]*>([\s\S]*?)</parameter>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex UnclosedToolTagRegex = new(
+        @"<(?:tool_call|function_call|function_calls|tool_use|tool_response|toolcall|minimax:tool_call|invoke|｜DSML｜function_calls)\b[\s\S]*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex OrphanProtocolTagRegex = new(
+        @"</?(?:tool_call|arg_key|arg_value|function_call|function_calls|tool_use|tool_response|toolcall|minimax:tool_call|invoke|parameter|think|thought|reasoning|antThinking|reflection)(?:\s[^>]*)?>",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ContainsToolMarkupRegex = new(
+        @"<(?:tool_call|function_call|function_calls|tool_use|toolcall|minimax:tool_call|arg_key|arg_value|｜DSML｜function_calls)\b|<invoke\b[^>]*\bname\s*=",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ValidToolNameRegex = new(
+        @"^[A-Za-z_][A-Za-z0-9_.\-]*$",
+        RegexOptions.Compiled);
+    private static readonly Regex ExcessNewlinesRegex = new(
+        @"\n{3,}",
+        RegexOptions.Compiled);
 
     private readonly ConcurrentDictionary<string, PendingExecution> _pending = new();
 
@@ -273,6 +312,7 @@ public sealed class LlmAssistantService
         long UserId,
         string Username,
         long ProviderId,
+        string ToolCallId,
         string ToolName,
         string Resource,
         string Action,
@@ -1090,6 +1130,196 @@ public sealed class LlmAssistantService
         return normalized;
     }
 
+    public static bool ContainsToolMarkup(string? raw)
+        => !string.IsNullOrEmpty(raw) && ContainsToolMarkupRegex.IsMatch(raw);
+
+    public static string SanitizeAssistantReply(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return string.Empty;
+        var s = raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        s = ThinkBlockRegex.Replace(s, string.Empty);
+        s = UnclosedThinkRegex.Replace(s, string.Empty);
+        s = WrappedFunctionCallsRegex.Replace(s, string.Empty);
+        s = ToolTagBlockRegex.Replace(s, string.Empty);
+        s = InvokeBlockRegex.Replace(s, string.Empty);
+        s = UnclosedToolTagRegex.Replace(s, string.Empty);
+        s = OrphanProtocolTagRegex.Replace(s, string.Empty);
+        s = ExcessNewlinesRegex.Replace(s, "\n\n");
+        return s.Trim();
+    }
+
+    public static List<ParsedInlineToolCall> ParseInlineToolCalls(string? raw, JsonArray? permittedTools = null)
+    {
+        var results = new List<ParsedInlineToolCall>();
+        if (string.IsNullOrWhiteSpace(raw)) return results;
+
+        var stripped = ThinkBlockRegex.Replace(raw, " ");
+        stripped = UnclosedThinkRegex.Replace(stripped, " ");
+
+        Dictionary<string, (string CanonicalName, JsonObject? Props)>? lookup = null;
+        if (permittedTools is not null)
+        {
+            lookup = new Dictionary<string, (string, JsonObject?)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var node in permittedTools)
+            {
+                if (node is not JsonObject obj) continue;
+                var toolName = obj["name"]?.GetValue<string>()?.Trim();
+                if (string.IsNullOrWhiteSpace(toolName)) continue;
+                var props = obj["inputSchema"]?["properties"] as JsonObject;
+                lookup[toolName] = (toolName, props);
+            }
+        }
+
+        JsonObject? GetToolProps(string candidateName)
+            => lookup is not null && lookup.TryGetValue(candidateName, out var entry) ? entry.Props : null;
+
+        void TryAddCall(string candidateName, JsonObject argsObj)
+        {
+            var trimmedName = candidateName.Trim();
+            if (string.IsNullOrWhiteSpace(trimmedName)) return;
+            if (lookup is not null)
+            {
+                if (!lookup.TryGetValue(trimmedName, out var entry)) return;
+                results.Add(new ParsedInlineToolCall(entry.CanonicalName, argsObj));
+            }
+            else
+            {
+                results.Add(new ParsedInlineToolCall(trimmedName, argsObj));
+            }
+        }
+
+        var remaining = ToolTagBlockRegex.Replace(stripped, m =>
+        {
+            var tag = m.Groups[1].Value;
+            if (string.Equals(tag, "tool_response", StringComparison.OrdinalIgnoreCase))
+                return " ";
+
+            var inner = m.Groups[2].Value.Trim();
+            if (string.IsNullOrWhiteSpace(inner)) return " ";
+
+            if (inner.StartsWith("<invoke", StringComparison.OrdinalIgnoreCase))
+                return inner;
+
+            if (inner.StartsWith('{'))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(inner);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        var callName = doc.RootElement.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String
+                            ? nEl.GetString()?.Trim()
+                            : null;
+                        if (!string.IsNullOrWhiteSpace(callName))
+                        {
+                            JsonObject argsObj;
+                            if (doc.RootElement.TryGetProperty("arguments", out var aEl)
+                                || doc.RootElement.TryGetProperty("parameters", out aEl)
+                                || doc.RootElement.TryGetProperty("input", out aEl))
+                            {
+                                argsObj = aEl.ValueKind switch
+                                {
+                                    JsonValueKind.Object => JsonNode.Parse(aEl.GetRawText()) as JsonObject ?? new JsonObject(),
+                                    JsonValueKind.String => ParseJsonObject(aEl.GetString()),
+                                    _ => new JsonObject()
+                                };
+                            }
+                            else
+                            {
+                                argsObj = new JsonObject();
+                            }
+                            TryAddCall(callName, argsObj);
+                        }
+                    }
+                }
+                catch { /* ignore malformed JSON */ }
+                return " ";
+            }
+
+            var argIdx = inner.IndexOf("<arg_key>", StringComparison.OrdinalIgnoreCase);
+            var rawName = (argIdx >= 0 ? inner[..argIdx] : inner).Trim();
+            if (ValidToolNameRegex.IsMatch(rawName))
+            {
+                var props = GetToolProps(rawName);
+                var argsObj = new JsonObject();
+                foreach (Match am in ArgPairRegex.Matches(inner))
+                {
+                    var key = DecodeXmlText(am.Groups[1].Value).Trim();
+                    if (string.IsNullOrWhiteSpace(key)) continue;
+                    argsObj[key] = CoerceXmlArgValue(am.Groups[2].Value, props, key);
+                }
+                TryAddCall(rawName, argsObj);
+            }
+            return " ";
+        });
+
+        foreach (Match im in InvokeBlockRegex.Matches(remaining))
+        {
+            var rawName = im.Groups[1].Value.Trim();
+            if (!ValidToolNameRegex.IsMatch(rawName)) continue;
+            var body = im.Groups[2].Value;
+            var props = GetToolProps(rawName);
+            var argsObj = new JsonObject();
+            foreach (Match pm in ParamPairRegex.Matches(body))
+            {
+                var key = DecodeXmlText(pm.Groups[1].Value).Trim();
+                if (string.IsNullOrWhiteSpace(key)) continue;
+                argsObj[key] = CoerceXmlArgValue(pm.Groups[2].Value, props, key);
+            }
+            TryAddCall(rawName, argsObj);
+        }
+
+        return results;
+    }
+
+    private static string DecodeXmlText(string s)
+        => s.Replace("&lt;", "<", StringComparison.OrdinalIgnoreCase)
+            .Replace("&gt;", ">", StringComparison.OrdinalIgnoreCase)
+            .Replace("&quot;", "\"", StringComparison.OrdinalIgnoreCase)
+            .Replace("&apos;", "'", StringComparison.OrdinalIgnoreCase)
+            .Replace("&#39;", "'", StringComparison.OrdinalIgnoreCase)
+            .Replace("&amp;", "&", StringComparison.OrdinalIgnoreCase);
+
+    private static JsonNode? CoerceXmlArgValue(string rawValue, JsonObject? props, string key)
+    {
+        var decoded = DecodeXmlText(rawValue).Trim();
+        string? expectedType = null;
+        if (props is not null && props.TryGetPropertyValue(key, out var propNode) && propNode is JsonObject propObj)
+        {
+            expectedType = propObj["type"]?.GetValue<string>()?.Trim().ToLowerInvariant();
+        }
+
+        if (string.Equals(expectedType, "string", StringComparison.Ordinal))
+            return JsonValue.Create(decoded);
+
+        if (decoded.Length > 0 && (decoded[0] is '{' or '[' or '"'))
+        {
+            try
+            {
+                var parsed = JsonNode.Parse(decoded);
+                if (parsed is not null) return parsed;
+            }
+            catch { /* fall back to scalar parsing */ }
+        }
+
+        if (string.Equals(decoded, "true", StringComparison.OrdinalIgnoreCase))
+            return JsonValue.Create(true);
+        if (string.Equals(decoded, "false", StringComparison.OrdinalIgnoreCase))
+            return JsonValue.Create(false);
+        if (string.Equals(decoded, "null", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (expectedType is "number" or "integer" or null)
+        {
+            if (long.TryParse(decoded, NumberStyles.Integer, CultureInfo.InvariantCulture, out var lVal))
+                return JsonValue.Create(lVal);
+            if (double.TryParse(decoded, NumberStyles.Float, CultureInfo.InvariantCulture, out var dVal) && double.IsFinite(dVal))
+                return JsonValue.Create(dVal);
+        }
+
+        return JsonValue.Create(decoded);
+    }
+
     public static string RedactSecrets(string input)
     {
         if (string.IsNullOrEmpty(input)) return input;
@@ -1156,14 +1386,17 @@ public sealed class LlmAssistantService
             Enabled = true
         };
 
+        var maxSteps = Math.Clamp(Math.Min(provider.MaxToolSteps, guardrails.MaxToolStepsCap), 1, 10);
         var permittedTools = await GetContextToolsAsync(syntheticKey, pageContext, guardrails, ct).ConfigureAwait(false);
-        var systemPrompt = await BuildSystemPromptAsync(user, rbacInfo, provider, pageContext, permittedTools, guardrails, ct).ConfigureAwait(false);
+        var systemPrompt = await BuildSystemPromptAsync(user, rbacInfo, provider, pageContext, permittedTools, guardrails, maxSteps, ct).ConfigureAwait(false);
 
         var history = new List<ConversationTurn>();
         foreach (var msg in messages.TakeLast(guardrails.MaxMessagesPerConversation))
         {
             var role = string.Equals(msg.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
             var content = (msg.Content ?? string.Empty).Trim();
+            if (role == "assistant")
+                content = SanitizeAssistantReply(content);
             if (guardrails.RedactSecretsInPrompts && content.Length > 0)
                 content = RedactSecrets(content);
             if (content.Length > 0) history.Add(new ConversationTurn(role, content));
@@ -1251,8 +1484,7 @@ public sealed class LlmAssistantService
             pending.Trace.Add(new AiToolTraceItem(pending.ToolName, pending.Arguments.ToJsonString(), isErr, true, Truncate(toolOutput, 500)));
         }
 
-        var lastAssistantCallId = pending.History.LastOrDefault()?.ToolCalls?.FirstOrDefault()?.Id ?? ("call_" + Guid.NewGuid().ToString("n")[..8]);
-        pending.History.Add(new ConversationTurn("tool", ToolCallId: lastAssistantCallId, ToolName: pending.ToolName, ToolResult: Truncate(toolOutput, 8000)));
+        pending.History.Add(new ConversationTurn("tool", ToolCallId: pending.ToolCallId, ToolName: pending.ToolName, ToolResult: Truncate(toolOutput, 8000)));
 
         return await RunAgentLoopAsync(user, provider, pending.SyntheticKey, pending.Context,
             pending.SystemPrompt, pending.History, pending.Trace, pending.PermittedTools, guardrails, "confirm", ct).ConfigureAwait(false);
@@ -1333,6 +1565,9 @@ public sealed class LlmAssistantService
         }
 
         var maxSteps = Math.Clamp(Math.Min(provider.MaxToolSteps, guardrails.MaxToolStepsCap), 1, 10);
+        var needsFinalization = false;
+        string? unexecutedToolNote = null;
+
         for (var step = 0; step < maxSteps; step++)
         {
             NormalizedTurn turn;
@@ -1348,15 +1583,45 @@ public sealed class LlmAssistantService
                 return new AiChatResponse(false, null, provider.Name, provider.Model, trace, Error: ex.Message, Usage: usageDto);
             }
 
-            if (turn.ToolCalls.Count == 0)
+            var calls = turn.ToolCalls;
+            var hadRawToolMarkup = ContainsToolMarkup(turn.Text);
+            if (calls.Count == 0 && permittedTools.Count > 0 && hadRawToolMarkup)
             {
-                var usageDto = await PersistUsageAsync(true, null).ConfigureAwait(false);
-                return new AiChatResponse(true, turn.Text, provider.Name, provider.Model, trace, Usage: usageDto);
+                var recovered = ParseInlineToolCalls(turn.Text, permittedTools);
+                if (recovered.Count > 0)
+                {
+                    calls = recovered
+                        .Select(r => new NormalizedToolCall("call_" + Guid.NewGuid().ToString("n")[..8], r.Name, r.Arguments))
+                        .ToList();
+                }
             }
 
-            history.Add(new ConversationTurn("assistant", Text: turn.Text, ToolCalls: turn.ToolCalls));
+            var cleanText = SanitizeAssistantReply(turn.Text);
+            if (calls.Count == 0)
+            {
+                if (!string.IsNullOrWhiteSpace(cleanText) && !hadRawToolMarkup)
+                {
+                    var usageDto = await PersistUsageAsync(true, null).ConfigureAwait(false);
+                    return new AiChatResponse(true, cleanText, provider.Name, provider.Model, trace, Usage: usageDto);
+                }
 
-            foreach (var call in turn.ToolCalls)
+                if (hadRawToolMarkup)
+                {
+                    var attempted = ParseInlineToolCalls(turn.Text, null);
+                    unexecutedToolNote = attempted.Count > 0
+                        ? $"The assistant attempted to invoke inline tool(s) that are unavailable or not permitted in this context: {string.Join(", ", attempted.Select(a => a.Name).Distinct(StringComparer.OrdinalIgnoreCase))}."
+                        : "The assistant emitted malformed inline tool markup that could not be executed.";
+                }
+                if (!string.IsNullOrWhiteSpace(cleanText))
+                    history.Add(new ConversationTurn("assistant", Text: cleanText));
+                needsFinalization = true;
+                break;
+            }
+
+            var executedCalls = new List<NormalizedToolCall>();
+            var batchToolTurns = new List<ConversationTurn>();
+
+            foreach (var call in calls)
             {
                 using var argsDoc = JsonDocument.Parse(call.Arguments.ToJsonString());
                 var hasPolicy = McpServer.TryGetToolPolicy(call.Name, argsDoc.RootElement, out var resource, out var action);
@@ -1373,24 +1638,31 @@ public sealed class LlmAssistantService
                         tool = call.Name,
                         message = "Blocked by organization AI guardrails."
                     });
+                    executedCalls.Add(call);
                     trace.Add(new AiToolTraceItem(call.Name, call.Arguments.ToJsonString(), true, false, blockedMsg));
-                    history.Add(new ConversationTurn("tool", ToolCallId: call.Id, ToolName: call.Name, ToolResult: blockedMsg));
+                    batchToolTurns.Add(new ConversationTurn("tool", ToolCallId: call.Id, ToolName: call.Name, ToolResult: blockedMsg));
                     continue;
                 }
 
                 if (isMutating && (guardrails.RequireApprovalForWrites || isDestructive))
                 {
+                    history.Add(new ConversationTurn(
+                        "assistant",
+                        Text: string.IsNullOrWhiteSpace(cleanText) ? null : cleanText,
+                        ToolCalls: executedCalls.Concat(new[] { call }).ToList()));
+                    history.AddRange(batchToolTurns);
+
                     var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
                     var pending = new PendingExecution(
-                        token, user.Id, user.Username, provider.Id, call.Name, resource, action, isDestructive,
+                        token, user.Id, user.Username, provider.Id, call.Id, call.Name, resource, action, isDestructive,
                         call.Arguments, ctx, systemPrompt, history, trace, permittedTools, syntheticKey,
                         DateTimeOffset.UtcNow.AddMinutes(5));
                     _pending[token] = pending;
 
                     var summary = $"{call.Name} ({resource}:{action}) with {Truncate(call.Arguments.ToJsonString(), 180)}";
-                    var replyText = string.IsNullOrWhiteSpace(turn.Text)
+                    var replyText = string.IsNullOrWhiteSpace(cleanText) || cleanText.TrimEnd().EndsWith(':')
                         ? $"I'd like to run `{call.Name}` ({resource}:{action}). Review the arguments and confirm to proceed."
-                        : turn.Text;
+                        : cleanText;
                     var usageDto = await PersistUsageAsync(true, null).ConfigureAwait(false);
                     return new AiChatResponse(true, replyText, provider.Name, provider.Model, trace,
                         new AiPendingToolCallDto(token, call.Name, resource, action, isDestructive, call.Arguments.ToJsonString(), summary),
@@ -1434,24 +1706,184 @@ public sealed class LlmAssistantService
                     }, ct).ConfigureAwait(false);
                 }
 
+                executedCalls.Add(call);
                 trace.Add(new AiToolTraceItem(call.Name, call.Arguments.ToJsonString(), isErr, false, Truncate(output, 500)));
-                history.Add(new ConversationTurn("tool", ToolCallId: call.Id, ToolName: call.Name, ToolResult: Truncate(output, 8000)));
+                batchToolTurns.Add(new ConversationTurn("tool", ToolCallId: call.Id, ToolName: call.Name, ToolResult: Truncate(output, 8000)));
             }
+
+            history.Add(new ConversationTurn(
+                "assistant",
+                Text: string.IsNullOrWhiteSpace(cleanText) ? null : cleanText,
+                ToolCalls: executedCalls));
+            history.AddRange(batchToolTurns);
         }
 
-        // Final turn without tools to summarize results if loop reached step cap
+        var stepLimitReached = !needsFinalization;
+        var finalSystemPrompt = systemPrompt +
+            "\n\nFINALIZATION MODE: Tool calling is disabled for this response. Never emit <tool_call>, <function_call>, <invoke>, <arg_key>, <arg_value>, or <think> tags. Provide a clear, actionable Markdown answer grounded strictly in the tool results already collected.";
+        var summaryHistory = BuildFinalSummaryConversation(history, trace, stepLimitReached, unexecutedToolNote);
+
+        // Final turn without tools (and without dangling tool_calls/tool history) to summarize results cleanly
         try
         {
-            var finalTurn = await InvokeLlmAsync(provider, systemPrompt, history, new JsonArray(), guardrails.MaxOutputTokensPerCall, ct).ConfigureAwait(false);
+            var finalTurn = await InvokeLlmAsync(provider, finalSystemPrompt, summaryHistory, new JsonArray(), guardrails.MaxOutputTokensPerCall, ct).ConfigureAwait(false);
             Accumulate(finalTurn.Usage);
+            var finalText = SanitizeAssistantReply(finalTurn.Text);
+            if (string.IsNullOrWhiteSpace(finalText)
+                || (ContainsToolMarkup(finalTurn.Text) && finalText.Length < 80 && finalText.TrimEnd().EndsWith(':')))
+            {
+                finalText = BuildFallbackSummaryFromTrace(trace, stepLimitReached, unexecutedToolNote);
+            }
             var usageDto = await PersistUsageAsync(true, null).ConfigureAwait(false);
-            return new AiChatResponse(true, finalTurn.Text, provider.Name, provider.Model, trace, Usage: usageDto);
+            return new AiChatResponse(true, finalText, provider.Name, provider.Model, trace, Usage: usageDto, StepLimitReached: stepLimitReached);
         }
         catch (Exception ex)
         {
             var usageDto = await PersistUsageAsync(false, ex.Message).ConfigureAwait(false);
-            return new AiChatResponse(false, null, provider.Name, provider.Model, trace, Error: ex.Message, Usage: usageDto);
+            return new AiChatResponse(false, null, provider.Name, provider.Model, trace, Error: ex.Message, Usage: usageDto, StepLimitReached: stepLimitReached);
         }
+    }
+
+    private static List<ConversationTurn> BuildFinalSummaryConversation(
+        List<ConversationTurn> history,
+        List<AiToolTraceItem> trace,
+        bool stepLimitReached,
+        string? unexecutedToolNote)
+    {
+        var argsByCallId = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var h in history)
+        {
+            if (h.ToolCalls is not { Count: > 0 }) continue;
+            foreach (var tc in h.ToolCalls)
+                argsByCallId[tc.Id] = tc.Arguments.ToJsonString();
+        }
+
+        var result = new List<ConversationTurn>();
+        void AppendAlternating(string role, string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            if (result.Count > 0 && string.Equals(result[^1].Role, role, StringComparison.Ordinal))
+            {
+                var prev = result[^1];
+                result[^1] = prev with { Text = (prev.Text ?? string.Empty) + "\n\n" + text };
+            }
+            else
+            {
+                result.Add(new ConversationTurn(role, Text: text));
+            }
+        }
+
+        foreach (var h in history)
+        {
+            if (string.Equals(h.Role, "user", StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrWhiteSpace(h.Text))
+                    AppendAlternating("user", h.Text.Trim());
+            }
+            else if (string.Equals(h.Role, "assistant", StringComparison.Ordinal))
+            {
+                var cleaned = SanitizeAssistantReply(h.Text);
+                if (!string.IsNullOrWhiteSpace(cleaned))
+                    AppendAlternating("assistant", cleaned);
+            }
+        }
+
+        var toolEntries = new List<string>();
+        var idx = 0;
+        foreach (var h in history)
+        {
+            if (!string.Equals(h.Role, "tool", StringComparison.Ordinal)) continue;
+            idx++;
+            var name = string.IsNullOrWhiteSpace(h.ToolName) ? "tool" : h.ToolName;
+            var args = h.ToolCallId is not null && argsByCallId.TryGetValue(h.ToolCallId, out var a) ? a : "{}";
+            var output = SanitizeAssistantReply(h.ToolResult);
+            if (string.IsNullOrWhiteSpace(output)) output = h.ToolResult ?? string.Empty;
+            toolEntries.Add($"[{idx}] {name}({Truncate(args, 240)}):\n{output}");
+        }
+        if (toolEntries.Count == 0 && trace.Count > 0)
+        {
+            foreach (var item in trace)
+            {
+                idx++;
+                var status = item.IsError ? "error" : "ok";
+                toolEntries.Add($"[{idx}] {item.Name}({Truncate(item.ArgumentsJson, 240)}) [{status}]:\n{item.OutputPreview}");
+            }
+        }
+
+        // Keep most recent tool outputs intact within a ~20 KB budget
+        const int maxToolChars = 20_000;
+        var kept = new List<string>();
+        var usedChars = 0;
+        for (var i = toolEntries.Count - 1; i >= 0; i--)
+        {
+            var entry = toolEntries[i];
+            if (entry.Length > 6000) entry = entry[..6000] + "\n…(truncated)";
+            if (usedChars + entry.Length > maxToolChars && kept.Count > 0) break;
+            kept.Add(entry);
+            usedChars += entry.Length + 2;
+        }
+        kept.Reverse();
+        var omitted = toolEntries.Count - kept.Count;
+
+        var directive = new StringBuilder();
+        if (stepLimitReached)
+            directive.AppendLine("The maximum tool-calling step limit for this turn has been reached, and tool calling is now disabled.");
+        else if (!string.IsNullOrWhiteSpace(unexecutedToolNote))
+            directive.AppendLine(unexecutedToolNote + " Tool calling is now disabled.");
+        else
+            directive.AppendLine("Tool execution is complete and tool calling is now disabled.");
+
+        if (kept.Count > 0)
+        {
+            directive.AppendLine();
+            directive.AppendLine(omitted > 0
+                ? $"Tool outputs collected (showing latest {kept.Count} of {toolEntries.Count}; {omitted} earlier outputs omitted):"
+                : "Tool outputs collected:");
+            directive.AppendLine(string.Join("\n\n", kept));
+        }
+
+        directive.AppendLine();
+        directive.AppendLine("Write the final answer for the operator in concise, clear Markdown (for example: **Root Cause / Status**, **Key Evidence**, **Recommended Fix / Next Steps**).");
+        directive.AppendLine("Explain clearly what was found and note anything that could not be verified yet.");
+        directive.AppendLine("IMPORTANT: Do NOT output <tool_call>, <function_call>, <invoke>, <arg_key>, <arg_value>, or <think> tags.");
+
+        if (result.Count > 0 && string.Equals(result[0].Role, "assistant", StringComparison.Ordinal))
+            result.Insert(0, new ConversationTurn("user", Text: "Please review the active DockManager context."));
+
+        AppendAlternating("user", directive.ToString().Trim());
+        return result;
+    }
+
+    private static string BuildFallbackSummaryFromTrace(
+        List<AiToolTraceItem> trace,
+        bool stepLimitReached,
+        string? unexecutedToolNote)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("### Investigation Summary");
+        if (stepLimitReached)
+            sb.AppendLine("The assistant reached the tool-step limit before producing a complete summary.");
+        else if (!string.IsNullOrWhiteSpace(unexecutedToolNote))
+            sb.AppendLine(unexecutedToolNote);
+        else
+            sb.AppendLine("The model did not return a complete text answer.");
+
+        if (trace.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("**Checks completed:**");
+            foreach (var item in trace.TakeLast(10))
+            {
+                var status = item.IsError ? "error" : "ok";
+                var preview = SanitizeAssistantReply(item.OutputPreview).Replace('\n', ' ');
+                if (preview.Length > 200) preview = preview[..200] + "…";
+                sb.AppendLine($"- `{item.Name}` ({status}): {preview}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("**Next steps:** Ask a focused follow-up question or raise **Max tool steps** under **AI & Guardrails**.");
+        return sb.ToString().Trim();
     }
 
     private async Task<LlmProviderConfig?> ResolveProviderAsync(long? providerId, CancellationToken ct)
@@ -1500,8 +1932,9 @@ public sealed class LlmAssistantService
         var view = (ctx.View ?? "dashboard").Trim().ToLowerInvariant();
         var priorityPrefixes = view switch
         {
-            "stacks" => new[] { "stack", "convert", "container", "image", "validate_stack", "check_stack", "rollback_stack", "get_stack" },
-            "containers" => new[] { "container", "exec", "image", "network", "volume", "stack" },
+            "stacks" => new[] { "stack", "vault", "secret", "convert", "container", "image", "validate_stack", "check_stack", "rollback_stack", "get_stack" },
+            "containers" => new[] { "container", "exec", "image", "network", "volume", "stack", "vault", "secret" },
+            "vault" => new[] { "vault", "secret", "stack", "container", "audit" },
             "monitor" => new[] { "host", "container", "system", "network" },
             "hosts" => new[] { "host", "cluster", "webhook" },
             "clusters" => new[] { "k8s", "cluster" },
@@ -1511,13 +1944,21 @@ public sealed class LlmAssistantService
             "security" or "users" or "ai" => new[] { "user", "rbac", "oidc", "saml", "audit", "certificate", "acme" },
             "portal" => new[] { "portal", "container" },
             "settings" => new[] { "system", "settings", "acme", "certificate", "self_update" },
-            _ => new[] { "system", "host", "container", "stack", "portal", "audit", "update" }
+            _ => new[] { "system", "host", "container", "stack", "vault", "portal", "audit", "update" }
         };
         var coreAlways = new HashSet<string>(StringComparer.Ordinal)
         {
             "get_recommendations", "get_system_health", "get_system_dashboard", "list_update_history",
             "list_audit", "get_events", "list_stacks", "list_containers", "get_host_metrics", "get_host_alerts"
         };
+        var viewKeyTools = view is "stacks" or "containers" or "vault" or "dashboard"
+            ? new HashSet<string>(StringComparer.Ordinal)
+            {
+                "list_vault_secrets", "sync_stack_secrets", "list_stack_secrets",
+                "get_stack", "validate_stack", "deploy_stack", "stack_action",
+                "get_container", "get_container_logs", "list_container_files", "read_container_file"
+            }
+            : new HashSet<string>(StringComparer.Ordinal);
 
         var scored = new List<(int Score, JsonNode Def)>();
         foreach (var node in allTools)
@@ -1535,13 +1976,15 @@ public sealed class LlmAssistantService
                     continue;
             }
             var score = coreAlways.Contains(name) ? 100 : 0;
+            if (viewKeyTools.Contains(name))
+                score += 80;
             if (priorityPrefixes.Any(p => name.Contains(p, StringComparison.OrdinalIgnoreCase)))
                 score += 50;
             scored.Add((score, node.DeepClone()));
         }
 
         var selected = new JsonArray();
-        foreach (var item in scored.OrderByDescending(s => s.Score).Take(34))
+        foreach (var item in scored.OrderByDescending(s => s.Score).Take(40))
             selected.Add(item.Def);
         return selected;
     }
@@ -1553,6 +1996,7 @@ public sealed class LlmAssistantService
         AiPageContext ctx,
         JsonArray permittedTools,
         AiGuardrailsConfig guardrails,
+        int maxSteps,
         CancellationToken ct)
     {
         var sb = new StringBuilder();
@@ -1560,6 +2004,8 @@ public sealed class LlmAssistantService
         sb.AppendLine("Give concise, actionable, accurate answers grounded in live DockManager telemetry and tools.");
         sb.AppendLine("Never fabricate container/image/host metrics or timestamps — call read-only tools when you need fresh details.");
         sb.AppendLine("Any mutating tool call will automatically pause for explicit operator confirmation.");
+        sb.AppendLine($"You have up to {maxSteps} tool-calling steps for this turn. Gather key facts efficiently (batch independent read-only tool calls in parallel when helpful) and finish with a clear, structured answer.");
+        sb.AppendLine("Format your final reply in concise, readable Markdown (Diagnosis / Root Cause, Key Evidence, and Recommended Fix or Next Steps). Never output raw <tool_call>, <function_call>, <invoke>, <arg_key>, <arg_value>, or <think> tags in your response — use structured tool calling only.");
         sb.AppendLine($"Signed-in operator: {user.Username} (Role: {user.Role}, RBAC: {rbacInfo.ScopeString}).");
         sb.AppendLine($"Current UI location: view={ctx.View ?? "dashboard"}, hostId={ctx.HostId?.ToString() ?? "local"}" +
                       (ctx.ClusterId.HasValue ? $", clusterId={ctx.ClusterId}" : "") +
@@ -1844,20 +2290,54 @@ public sealed class LlmAssistantService
             throw new InvalidOperationException($"LLM HTTP {(int)resp.StatusCode}: {Truncate(raw, 400)}");
 
         using var doc = JsonDocument.Parse(raw);
-        var choice = doc.RootElement.GetProperty("choices")[0].GetProperty("message");
-        var text = choice.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String
-            ? cEl.GetString() ?? ""
-            : "";
+        if (!doc.RootElement.TryGetProperty("choices", out var choicesEl)
+            || choicesEl.ValueKind != JsonValueKind.Array
+            || choicesEl.GetArrayLength() == 0)
+        {
+            throw new InvalidOperationException("LLM returned an empty choices array.");
+        }
+        var choice = choicesEl[0].GetProperty("message");
+        var text = string.Empty;
+        if (choice.TryGetProperty("content", out var cEl))
+        {
+            if (cEl.ValueKind == JsonValueKind.String)
+            {
+                text = cEl.GetString() ?? "";
+            }
+            else if (cEl.ValueKind == JsonValueKind.Array)
+            {
+                var contentSb = new StringBuilder();
+                foreach (var part in cEl.EnumerateArray())
+                {
+                    if (part.ValueKind == JsonValueKind.String)
+                        contentSb.Append(part.GetString());
+                    else if (part.ValueKind == JsonValueKind.Object && part.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String)
+                        contentSb.Append(tEl.GetString());
+                }
+                text = contentSb.ToString();
+            }
+        }
         var calls = new List<NormalizedToolCall>();
         if (choice.TryGetProperty("tool_calls", out var tcEl) && tcEl.ValueKind == JsonValueKind.Array)
         {
             foreach (var tc in tcEl.EnumerateArray())
             {
-                var cid = tc.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? Guid.NewGuid().ToString("n")[..8] : Guid.NewGuid().ToString("n")[..8];
+                var rawId = tc.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString() : null;
+                var cid = !string.IsNullOrWhiteSpace(rawId) ? rawId : "call_" + Guid.NewGuid().ToString("n")[..8];
                 if (!tc.TryGetProperty("function", out var fn)) continue;
-                var name = fn.GetProperty("name").GetString() ?? "";
-                var argsRaw = fn.TryGetProperty("arguments", out var aEl) ? aEl.GetString() : "{}";
-                calls.Add(new NormalizedToolCall(cid, name, ParseJsonObject(argsRaw)));
+                var name = fn.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+                string? argsRaw = "{}";
+                if (fn.TryGetProperty("arguments", out var aEl))
+                {
+                    argsRaw = aEl.ValueKind switch
+                    {
+                        JsonValueKind.String => aEl.GetString(),
+                        JsonValueKind.Object => aEl.GetRawText(),
+                        _ => "{}"
+                    };
+                }
+                if (!string.IsNullOrWhiteSpace(name))
+                    calls.Add(new NormalizedToolCall(cid, name, ParseJsonObject(argsRaw)));
             }
         }
         var usage = ExtractCounts(provider.Kind, doc.RootElement, systemPrompt, history, text, calls);

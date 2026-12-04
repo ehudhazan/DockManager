@@ -53,6 +53,8 @@ import type {
   StackStats,
   StackSummary,
   StackUpdateCheckResult,
+  StackYamlHistoryResponse,
+  StackYamlRestoreResponse,
   SystemInfo,
   SystemSettings,
   TarEntryInfo,
@@ -381,8 +383,19 @@ export const api = {
       '/api/stacks/validate',
       { yaml }
     ),
-  saveStack: (name: string, payload: Record<string, unknown>) =>
+  saveStack: (name: string, payload: Record<string, unknown> & { changeNote?: string }) =>
     put<{ saved: boolean }>(`/api/stacks/${encodeURIComponent(name)}`, payload),
+  stackYamlHistory: (name: string, limit = 50) =>
+    get<StackYamlHistoryResponse>(`/api/stacks/${encodeURIComponent(name)}/yaml-history?limit=${limit}`),
+  restoreStackYamlRevision: (name: string, id: number, deploy = false, hostId?: number) =>
+    post<StackYamlRestoreResponse>(
+      `/api/stacks/${encodeURIComponent(name)}/yaml-history/${id}/restore`,
+      { deploy, hostId }
+    ),
+  deleteStackYamlRevision: (name: string, id: number) =>
+    del<{ deleted: boolean; id: number }>(`/api/stacks/${encodeURIComponent(name)}/yaml-history/${id}`),
+  clearStackYamlHistory: (name: string) =>
+    del<{ deleted: number }>(`/api/stacks/${encodeURIComponent(name)}/yaml-history`),
   deleteStack: (name: string) => del<{ deleted: boolean }>(`/api/stacks/${encodeURIComponent(name)}`),
   deployStack: (name: string, hostId?: number) =>
     post<unknown>(`/api/stacks/${encodeURIComponent(name)}/deploy${hostId ? `?hostId=${hostId}` : ''}`),

@@ -80,7 +80,7 @@ const SERVICE: SchemaNode = map(
           target: scalar('Target filename under /run/secrets or absolute path.'),
           uid: scalar('Numeric owner UID.', undefined, '0'),
           gid: scalar('Numeric group GID.', undefined, '0'),
-          mode: scalar('Octal file mode (default 0400).', ['0400', '0440', '0600']),
+          mode: scalar('Octal file mode (default 0444).', ['0444', '0440', '0400', '0600']),
           'x-vault-env': scalar('Expose secret value to entrypoint via Tier-3 env-bridge under this env var name.')
         },
         scalar('Secret name')

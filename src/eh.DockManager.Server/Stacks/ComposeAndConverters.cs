@@ -630,7 +630,28 @@ public sealed class ComposeStackService
         return doc;
     }
 
-    public async Task<ComposeDocument> SaveAsync(string name, string yaml, CancellationToken ct = default)
+    public static string ComputeYamlSha256(string yaml)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(yaml ?? string.Empty))).ToLowerInvariant();
+
+    public async Task<string?> ReadCurrentYamlHashAsync(string name, CancellationToken ct = default)
+    {
+        var clean = ValidateStackName(name);
+        var dir = StackDirectory(clean);
+        var path = File.Exists(ComposePath(clean)) ? ComposePath(clean)
+            : Path.Combine(dir, "docker-compose.yml");
+        if (!File.Exists(path)) return null;
+        var currentYaml = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+        return ComputeYamlSha256(currentYaml);
+    }
+
+    public async Task<ComposeDocument> SaveAsync(
+        string name,
+        string yaml,
+        CancellationToken ct = default,
+        ActorKind actor = ActorKind.WebUi,
+        string? actorDetail = null,
+        string source = "save",
+        string? changeNote = null)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Stack name is required.", nameof(name));
         name = SanitizeStackName(name);
@@ -638,14 +659,91 @@ public sealed class ComposeStackService
         doc.Name = name;
         var dir = StackDirectory(name);
         Directory.CreateDirectory(dir);
-        await File.WriteAllTextAsync(ComposePath(name), yaml, ct).ConfigureAwait(false);
+
+        var newHash = ComputeYamlSha256(yaml);
+        var primaryPath = ComposePath(name);
+        var legacyPath = Path.Combine(dir, "docker-compose.yml");
+        var existingPath = File.Exists(primaryPath) ? primaryPath
+            : (File.Exists(legacyPath) ? legacyPath : null);
+
+        var latest = await _store.GetLatestStackYamlRevisionAsync(name, ct).ConfigureAwait(false);
+        if (existingPath is not null)
+        {
+            var existingYaml = await File.ReadAllTextAsync(existingPath, ct).ConfigureAwait(false);
+            var existingHash = ComputeYamlSha256(existingYaml);
+            if (latest is null || !string.Equals(latest.ContentHash, existingHash, StringComparison.OrdinalIgnoreCase))
+            {
+                var existingServices = 0;
+                try { existingServices = _parser.Parse(existingYaml, name).Services.Count; } catch { }
+                var lastWrite = new DateTimeOffset(File.GetLastWriteTimeUtc(existingPath), TimeSpan.Zero);
+                latest = await _store.AddStackYamlRevisionAsync(new StackYamlRevision
+                {
+                    StackName = name,
+                    YamlContent = existingYaml,
+                    ContentHash = existingHash,
+                    ServiceCount = existingServices,
+                    ByteLength = Encoding.UTF8.GetByteCount(existingYaml),
+                    Actor = latest is null ? ActorKind.System : ActorKind.Cli,
+                    ActorDetail = latest is null ? "disk" : "external",
+                    Source = latest is null ? "baseline" : "external",
+                    ChangeNote = latest is null
+                        ? "Captured existing compose.yaml before edit"
+                        : "Captured external on-disk change before save",
+                    CreatedAt = lastWrite
+                }, ct: ct).ConfigureAwait(false);
+            }
+        }
+
+        await File.WriteAllTextAsync(primaryPath, yaml, ct).ConfigureAwait(false);
 
         var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? new StackMeta { Name = name };
         meta.ConfigHash = doc.ComputeHash();
         meta.State = StackState.Stopped;
         await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
+
+        if (latest is null || !string.Equals(latest.ContentHash, newHash, StringComparison.OrdinalIgnoreCase))
+        {
+            await _store.AddStackYamlRevisionAsync(new StackYamlRevision
+            {
+                StackName = name,
+                YamlContent = yaml,
+                ContentHash = newHash,
+                ServiceCount = doc.Services.Count,
+                ByteLength = Encoding.UTF8.GetByteCount(yaml),
+                Actor = actor,
+                ActorDetail = actorDetail,
+                Source = string.IsNullOrWhiteSpace(source) ? "save" : source.Trim(),
+                ChangeNote = string.IsNullOrWhiteSpace(changeNote) ? null : changeNote.Trim(),
+                CreatedAt = DateTimeOffset.UtcNow
+            }, ct: ct).ConfigureAwait(false);
+        }
+
         return doc;
     }
+
+    public Task<List<StackYamlRevision>> ListYamlHistoryAsync(string name, int limit = 100, CancellationToken ct = default)
+        => _store.ListStackYamlRevisionsAsync(ValidateStackName(name), limit, ct);
+
+    public Task<StackYamlRevision?> GetYamlRevisionAsync(string name, long revisionId, CancellationToken ct = default)
+        => _store.GetStackYamlRevisionByIdAsync(ValidateStackName(name), revisionId, ct);
+
+    public async Task<(ComposeDocument Doc, StackYamlRevision RestoredFrom, StackYamlRevision? CurrentRevision)> RestoreYamlRevisionAsync(
+        string name, long revisionId, ActorKind actor, string? actorDetail, CancellationToken ct = default)
+    {
+        var clean = ValidateStackName(name);
+        var target = await _store.GetStackYamlRevisionByIdAsync(clean, revisionId, ct).ConfigureAwait(false)
+            ?? throw new KeyNotFoundException($"YAML revision #{revisionId} not found for stack '{clean}'.");
+        var doc = await SaveAsync(clean, target.YamlContent, ct, actor, actorDetail,
+            source: "restore", changeNote: $"Restored from v{target.Version}").ConfigureAwait(false);
+        var current = await _store.GetLatestStackYamlRevisionAsync(clean, ct).ConfigureAwait(false);
+        return (doc, target, current);
+    }
+
+    public Task<bool> DeleteYamlRevisionAsync(string name, long revisionId, CancellationToken ct = default)
+        => _store.DeleteStackYamlRevisionAsync(ValidateStackName(name), revisionId, ct);
+
+    public Task<int> ClearYamlHistoryAsync(string name, CancellationToken ct = default)
+        => _store.DeleteAllStackYamlRevisionsAsync(ValidateStackName(name), ct);
 
     public async Task DeleteAsync(string name, CancellationToken ct = default)
     {
@@ -658,6 +756,7 @@ public sealed class ComposeStackService
         var dir = StackDirectory(name);
         if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         await _store.DeleteStackAsync(name, ct).ConfigureAwait(false);
+        await _store.DeleteAllStackYamlRevisionsAsync(name, ct).ConfigureAwait(false);
     }
 
     private static string SanitizeStackName(string name)
@@ -950,7 +1049,7 @@ public sealed class ComposeStackService
     }
 
     public async Task<StackDeployResult> DeployAsync(string name, ActorKind actor, string? actorDetail,
-        bool forceRecreate = false, long? hostId = null, CancellationToken ct = default)
+        bool forceRecreate = false, long? hostId = null, CancellationToken ct = default, bool skipPull = false)
     {
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
         var client = hostId.HasValue
@@ -992,12 +1091,28 @@ public sealed class ComposeStackService
                 {
                     var registry = await _store.GetRegistryForHostAsync(RegistryHost(service.Image), ct)
                         .ConfigureAwait(false);
-                    await PullImageAsync(client, service.Image, registry, ct).ConfigureAwait(false);
-                    using var inspected = await client.InspectImageAsync(service.Image, ct).ConfigureAwait(false);
-                    if (inspected.RootElement.ValueKind == JsonValueKind.Object)
+                    JsonDocument? inspected = null;
+                    if (skipPull)
                     {
-                        imageId = inspected.RootElement.TryGetProperty("Id", out var iidEl) ? iidEl.GetString() : null;
-                        (imageEntrypoint, imageCmd) = ExtractImageDefaults(inspected.RootElement);
+                        inspected = await client.InspectImageAsync(service.Image, ct).ConfigureAwait(false);
+                        if (inspected.RootElement.ValueKind != JsonValueKind.Object)
+                        {
+                            inspected.Dispose();
+                            inspected = null;
+                        }
+                    }
+                    if (inspected is null)
+                    {
+                        await PullImageAsync(client, service.Image, registry, ct).ConfigureAwait(false);
+                        inspected = await client.InspectImageAsync(service.Image, ct).ConfigureAwait(false);
+                    }
+                    using (inspected)
+                    {
+                        if (inspected.RootElement.ValueKind == JsonValueKind.Object)
+                        {
+                            imageId = inspected.RootElement.TryGetProperty("Id", out var iidEl) ? iidEl.GetString() : null;
+                            (imageEntrypoint, imageCmd) = ExtractImageDefaults(inspected.RootElement);
+                        }
                     }
                 }
 
@@ -1023,6 +1138,22 @@ public sealed class ComposeStackService
                     if (imageId is not null && currentImageId is not null && !string.Equals(currentImageId, imageId))
                         needsRecreate = true;
 
+                    if (!needsRecreate)
+                    {
+                        await PrepareServiceVaultSecretsAsync(doc, service, containerName, hostId,
+                            imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: false, ct).ConfigureAwait(false);
+                        if (ExistingContainerMatchesVaultRuntime(existing.RootElement, service))
+                        {
+                            await client.StartContainerAsync(containerName, ct).ConfigureAwait(false);
+                            started.Add(containerName);
+                            continue;
+                        }
+                        _log.LogInformation(
+                            "Recreating container {Container} because Vault secret mounts or entrypoint drifted from expected runtime config.",
+                            containerName);
+                        needsRecreate = true;
+                    }
+
                     if (needsRecreate)
                     {
                         if (!string.IsNullOrWhiteSpace(currentImageId)
@@ -1047,14 +1178,6 @@ public sealed class ComposeStackService
                             await client.RemoveContainerAsync(containerName, true, false, ct).ConfigureAwait(false);
                         }
                         recreated.Add(containerName);
-                    }
-                    else
-                    {
-                        await PrepareServiceVaultSecretsAsync(doc, service, containerName, hostId,
-                            imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: false, ct).ConfigureAwait(false);
-                        await client.StartContainerAsync(containerName, ct).ConfigureAwait(false);
-                        started.Add(containerName);
-                        continue;
                     }
                 }
                 else if (matchingContainers.Count > 0)
@@ -1467,7 +1590,7 @@ public sealed class ComposeStackService
                 DeliveryTier = tier,
                 TargetPath = targetPath,
                 EnvVarName = explicitBridgeEnv,
-                FileMode = string.IsNullOrWhiteSpace(sec.Mode) ? "0400" : sec.Mode!,
+                FileMode = string.IsNullOrWhiteSpace(sec.Mode) ? "0444" : sec.Mode!,
                 Uid = sec.Uid,
                 Gid = sec.Gid,
                 RotationHook = secret.DefaultHook
@@ -1542,18 +1665,133 @@ public sealed class ComposeStackService
 
         if (envBridge.Count > 0)
         {
+            var hasExplicitEntrypoint = service.EntrypointArgs is { Count: > 0 }
+                || !string.IsNullOrWhiteSpace(service.Entrypoint);
             var origEntry = service.EntrypointArgs is { Count: > 0 } ? service.EntrypointArgs
-                : !string.IsNullOrWhiteSpace(service.Entrypoint) ? ShellSplit(service.Entrypoint)
+                : !string.IsNullOrWhiteSpace(service.Entrypoint) ? ShellSplit(service.Entrypoint!)
                 : imageEntrypoint;
             var origCmd = service.CommandArgs is { Count: > 0 } ? service.CommandArgs
-                : !string.IsNullOrWhiteSpace(service.Command) ? ShellSplit(service.Command)
-                : imageCmd;
+                : !string.IsNullOrWhiteSpace(service.Command) ? ShellSplit(service.Command!)
+                : (!hasExplicitEntrypoint ? imageCmd : null);
             var combined = new List<string>();
             if (origEntry is not null) combined.AddRange(origEntry);
             if (origCmd is not null) combined.AddRange(origCmd);
             service.OverrideEntrypoint = new List<string> { "/bin/sh", "/run/secrets/.vault-exec.sh" };
             service.OverrideCommand = combined.Count > 0 ? combined : null;
         }
+    }
+
+    internal static bool ExistingContainerMatchesVaultRuntime(JsonElement existingRoot, ComposeService service)
+    {
+        if (existingRoot.ValueKind != JsonValueKind.Object) return false;
+
+        var existingBinds = new List<string>();
+        var parsedBinds = new List<(string Source, string Destination)>();
+        if (existingRoot.TryGetProperty("HostConfig", out var hostCfg)
+            && hostCfg.ValueKind == JsonValueKind.Object
+            && hostCfg.TryGetProperty("Binds", out var bindsEl)
+            && bindsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var b in bindsEl.EnumerateArray())
+            {
+                var raw = b.GetString();
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                existingBinds.Add(raw);
+                var parsed = ParseBindSourceDest(raw);
+                if (parsed is not null) parsedBinds.Add(parsed.Value);
+            }
+        }
+
+        var existingMounts = new List<(string Source, string Destination)>();
+        if (existingRoot.TryGetProperty("Mounts", out var mountsEl) && mountsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in mountsEl.EnumerateArray())
+            {
+                if (m.ValueKind != JsonValueKind.Object) continue;
+                var src = m.TryGetProperty("Source", out var sEl) ? sEl.GetString() : null;
+                var dest = m.TryGetProperty("Destination", out var dEl) ? dEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(src) && !string.IsNullOrWhiteSpace(dest))
+                    existingMounts.Add((NormalizeComparePath(src), NormalizeComparePath(dest)));
+            }
+        }
+
+        foreach (var expected in service.ExtraSecretBinds)
+        {
+            var parsedExpected = ParseBindSourceDest(expected);
+            if (parsedExpected is null)
+            {
+                if (!existingBinds.Contains(expected, StringComparer.Ordinal))
+                    return false;
+                continue;
+            }
+
+            var (expSrc, expDest) = parsedExpected.Value;
+            var matched = existingBinds.Contains(expected, StringComparer.Ordinal)
+                || existingMounts.Any(m => string.Equals(m.Source, expSrc, StringComparison.Ordinal)
+                    && string.Equals(m.Destination, expDest, StringComparison.Ordinal))
+                || parsedBinds.Any(b => string.Equals(b.Source, expSrc, StringComparison.Ordinal)
+                    && string.Equals(b.Destination, expDest, StringComparison.Ordinal));
+            if (!matched) return false;
+        }
+
+        if (service.ExtraSecretBinds.Count == 0)
+        {
+            var hasStaleSecretsMount = existingMounts.Any(m =>
+                    string.Equals(m.Destination, "/run/secrets", StringComparison.Ordinal)
+                    && (m.Source.Contains("ehdm-secrets", StringComparison.Ordinal)
+                        || m.Source.Contains(".run-secrets", StringComparison.Ordinal)))
+                || parsedBinds.Any(b =>
+                    string.Equals(b.Destination, "/run/secrets", StringComparison.Ordinal)
+                    && (b.Source.Contains("ehdm-secrets", StringComparison.Ordinal)
+                        || b.Source.Contains(".run-secrets", StringComparison.Ordinal)));
+            if (hasStaleSecretsMount) return false;
+        }
+
+        List<string>? existingEntrypoint = null;
+        if (existingRoot.TryGetProperty("Config", out var cfgEl)
+            && cfgEl.ValueKind == JsonValueKind.Object
+            && cfgEl.TryGetProperty("Entrypoint", out var epEl)
+            && epEl.ValueKind == JsonValueKind.Array)
+        {
+            existingEntrypoint = epEl.EnumerateArray()
+                .Select(x => x.GetString() ?? string.Empty)
+                .ToList();
+        }
+
+        if (service.OverrideEntrypoint is { Count: > 0 })
+        {
+            if (existingEntrypoint is null
+                || !existingEntrypoint.SequenceEqual(service.OverrideEntrypoint, StringComparer.Ordinal))
+                return false;
+        }
+        else if (existingEntrypoint is not null
+                 && existingEntrypoint.Contains("/run/secrets/.vault-exec.sh", StringComparer.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string NormalizeComparePath(string path)
+    {
+        var p = path.Trim();
+        return p.Length > 1 ? p.TrimEnd('/') : p;
+    }
+
+    private static (string Source, string Destination)? ParseBindSourceDest(string spec)
+    {
+        if (string.IsNullOrWhiteSpace(spec)) return null;
+        var s = spec.Trim();
+        var startIdx = s.Length >= 2 && s[1] == ':' ? 2 : 0;
+        var firstColon = s.IndexOf(':', startIdx);
+        if (firstColon <= 0 || firstColon >= s.Length - 1) return null;
+        var src = NormalizeComparePath(s[..firstColon]);
+        var rest = s[(firstColon + 1)..];
+        var secondColon = rest.IndexOf(':');
+        var dest = NormalizeComparePath(secondColon > 0 ? rest[..secondColon] : rest);
+        if (src.Length == 0 || dest.Length == 0) return null;
+        return (src, dest);
     }
 
     private static List<(string EnvVar, string SecretName)> ParseEnvBridgeMappings(
@@ -1597,6 +1835,9 @@ public sealed class ComposeStackService
     public async Task StartStackAsync(string name, ActorKind actor, CancellationToken ct = default, long? hostId = null)
     {
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
+        if (await EnsureAndReconcileVaultBeforeStartAsync(name, doc, actor, "stack-start", hostId, ct).ConfigureAwait(false))
+            return;
+
         var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         foreach (var service in doc.Services.Values)
         {
@@ -1623,6 +1864,9 @@ public sealed class ComposeStackService
     public async Task RestartStackAsync(string name, ActorKind actor, CancellationToken ct = default, long? hostId = null)
     {
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
+        if (await EnsureAndReconcileVaultBeforeStartAsync(name, doc, actor, "stack-restart", hostId, ct).ConfigureAwait(false))
+            return;
+
         var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         foreach (var service in doc.Services.Values)
         {
@@ -1631,6 +1875,114 @@ public sealed class ComposeStackService
             catch (DockerApiException ex) { _log.LogWarning(ex, "Could not restart {Container}.", containerName); }
         }
         await UpdateStateAsync(name, StackState.Running, ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> EnsureAndReconcileVaultBeforeStartAsync(
+        string name, ComposeDocument doc, ActorKind actor, string actorDetail, long? hostId, CancellationToken ct)
+    {
+        if (_vaultService is null) return false;
+
+        await _vaultService.EnsureStackMaterializedAsync(name, hostId, actor, actorDetail, ct).ConfigureAwait(false);
+
+        var vaultServices = doc.Services.Values
+            .Where(s => !string.IsNullOrWhiteSpace(s.VaultEnvBridge)
+                || !string.IsNullOrWhiteSpace(s.VaultPullAuth)
+                || s.Secrets.Any(sec =>
+                {
+                    doc.Secrets.TryGetValue(sec.Source, out var topDef);
+                    return string.IsNullOrWhiteSpace(topDef?.File)
+                        || !string.IsNullOrWhiteSpace(topDef?.VaultRef)
+                        || !string.IsNullOrWhiteSpace(topDef?.ExternalName);
+                }))
+            .ToList();
+        if (vaultServices.Count == 0) return false;
+
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
+        var needsReconcile = false;
+        var isAgentMtls = client.Host.Kind == DockerHostKind.AgentMtls;
+        var activeHostRoot = isAgentMtls ? null : _vaultService.Materializer.HostSecretsRoot;
+
+        foreach (var service in vaultServices)
+        {
+            var containerName = service.ContainerName ?? $"{name}-{service.Name}";
+            using var existing = await client.InspectContainerAsync(containerName, ct).ConfigureAwait(false);
+            if (existing.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                needsReconcile = true;
+                break;
+            }
+
+            if (!isAgentMtls && !string.IsNullOrWhiteSpace(activeHostRoot))
+            {
+                var expectedHostSvcDir = NormalizeComparePath(Path.Combine(activeHostRoot, name, service.Name));
+                var hasMatchingSecretsMount = false;
+                if (existing.RootElement.TryGetProperty("Mounts", out var mountsEl) && mountsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var m in mountsEl.EnumerateArray())
+                    {
+                        if (m.ValueKind != JsonValueKind.Object) continue;
+                        var dest = m.TryGetProperty("Destination", out var dEl) ? dEl.GetString() : null;
+                        var src = m.TryGetProperty("Source", out var sEl) ? sEl.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(dest)
+                            && string.Equals(NormalizeComparePath(dest), "/run/secrets", StringComparison.Ordinal)
+                            && !string.IsNullOrWhiteSpace(src)
+                            && string.Equals(NormalizeComparePath(src), expectedHostSvcDir, StringComparison.Ordinal))
+                        {
+                            hasMatchingSecretsMount = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasMatchingSecretsMount
+                    && existing.RootElement.TryGetProperty("HostConfig", out var hostCfg)
+                    && hostCfg.ValueKind == JsonValueKind.Object
+                    && hostCfg.TryGetProperty("Binds", out var bindsEl)
+                    && bindsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var b in bindsEl.EnumerateArray())
+                    {
+                        var parsed = b.GetString() is { } raw ? ParseBindSourceDest(raw) : null;
+                        if (parsed is not null
+                            && string.Equals(parsed.Value.Destination, "/run/secrets", StringComparison.Ordinal)
+                            && string.Equals(parsed.Value.Source, expectedHostSvcDir, StringComparison.Ordinal))
+                        {
+                            hasMatchingSecretsMount = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasMatchingSecretsMount)
+                {
+                    needsReconcile = true;
+                    break;
+                }
+            }
+
+            var expectsEnvBridge = !string.IsNullOrWhiteSpace(service.VaultEnvBridge)
+                || service.Secrets.Any(x => !string.IsNullOrWhiteSpace(x.EnvVarName));
+            if (expectsEnvBridge)
+            {
+                var hasBridgeEntrypoint = existing.RootElement.TryGetProperty("Config", out var cfgEl)
+                    && cfgEl.ValueKind == JsonValueKind.Object
+                    && cfgEl.TryGetProperty("Entrypoint", out var epEl)
+                    && epEl.ValueKind == JsonValueKind.Array
+                    && epEl.EnumerateArray().Any(e => string.Equals(e.GetString(), "/run/secrets/.vault-exec.sh", StringComparison.Ordinal));
+                if (!hasBridgeEntrypoint)
+                {
+                    needsReconcile = true;
+                    break;
+                }
+            }
+        }
+
+        if (!needsReconcile) return false;
+
+        _log.LogInformation("Reconciling stale Vault mounts or entrypoints for stack {Stack} before {Action}.", name, actorDetail);
+        var deployRes = await DeployAsync(name, actor, "vault-mount-reconcile", forceRecreate: false, hostId: hostId, ct: ct, skipPull: true)
+            .ConfigureAwait(false);
+        if (!deployRes.Success)
+            throw new InvalidOperationException(deployRes.Error ?? $"Failed to reconcile Vault runtime for stack '{name}'.");
+        return true;
     }
 
     public async Task DownStackAsync(string name, ActorKind actor, CancellationToken ct = default, long? hostId = null)

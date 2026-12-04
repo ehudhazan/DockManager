@@ -195,7 +195,10 @@ public sealed class DockerSocketClient : IDisposable
 
     // ── Low-level helpers ─────────────────────────────────────────────────
 
-    private string Url(string path) => "/" + _apiVersion + path;
+    internal static string FormatApiUrl(string apiVersion, string path)
+        => path.StartsWith("/agent/", StringComparison.OrdinalIgnoreCase) ? path : "/" + apiVersion + path;
+
+    private string Url(string path) => FormatApiUrl(_apiVersion, path);
 
     public async Task<bool> PingAsync(CancellationToken ct = default)
     {

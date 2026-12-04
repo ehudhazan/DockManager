@@ -491,6 +491,7 @@ var stackMigrator = services.GetRequiredService<StackSecretMigrator>();
 
 await vaultService.InitializeAsync();
 await EnsureLocalDockerHostAsync();
+await vaultService.DiscoverHostMountMappingsAsync();
 await samlSp.ReloadAsync();
 await samlIdp.ReloadAsync();
 
@@ -2797,7 +2798,8 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     var yaml = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
     var isNewStack = !compose.ListStackNames().Contains(body.Name, StringComparer.OrdinalIgnoreCase)
         && await store.GetStackAsync(body.Name, ctx.RequestAborted) is null;
-    await compose.SaveAsync(body.Name, yaml, ctx.RequestAborted);
+    await compose.SaveAsync(body.Name, yaml, ctx.RequestAborted,
+        ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value, "import", body.Url);
     if (isNewStack)
         await store.UpsertStackAsync(CreateDefaultStackMeta(body.Name), ctx.RequestAborted);
     await store.AddAuditAsync(new AuditLog
@@ -3815,7 +3817,8 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
     if (body is null) return Results.BadRequest();
     var isNewStack = !compose.ListStackNames().Contains(name, StringComparer.OrdinalIgnoreCase)
         && await store.GetStackAsync(name, ctx.RequestAborted) is null;
-    var doc = await compose.SaveAsync(name, body.Yaml, ctx.RequestAborted);
+    var doc = await compose.SaveAsync(name, body.Yaml, ctx.RequestAborted,
+        ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value, "save", body.ChangeNote);
     if (body.Env is not null)
         await compose.SaveEnvAsync(doc.Name, body.Env, ctx.RequestAborted);
     if (body.AutoUpdateEnabled is not null)
@@ -3876,22 +3879,33 @@ stacks.MapPost("/{name}/action", async (string name, HttpContext ctx) =>
     if (string.Equals(body?.Action, "down", StringComparison.OrdinalIgnoreCase)
         && await RequireStepUpResultAsync(ctx, $"tear down stack '{name}'", ctx.RequestAborted) is { } stepUp)
         return stepUp;
-    switch (body?.Action)
+    try
     {
-        case "start": await compose.StartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
-        case "stop": await compose.StopStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
-        case "restart": await compose.RestartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
-        case "down": await compose.DownStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
-        case "update":
-            var updated = await compose.AutoUpdateAsync(name, ctx.RequestAborted, hostId, ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value ?? "webui");
-            services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
-            if (updated.Recreated.Count > 0)
-            {
-                await notifier.NotifyAsync("stack.update", $"Stack '{name}' updated",
-                    updated.Success ? $"Recreated {updated.Recreated.Count} container(s)." : (updated.Error ?? "Update failed"), updated, ctx.RequestAborted);
-            }
-            return Results.Json(updated);
-        default: return Results.BadRequest(new { error = "Unknown action." });
+        switch (body?.Action)
+        {
+            case "start": await compose.StartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
+            case "stop": await compose.StopStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
+            case "restart": await compose.RestartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
+            case "down": await compose.DownStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
+            case "update":
+                var updated = await compose.AutoUpdateAsync(name, ctx.RequestAborted, hostId, ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value ?? "webui");
+                services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
+                if (updated.Recreated.Count > 0)
+                {
+                    await notifier.NotifyAsync("stack.update", $"Stack '{name}' updated",
+                        updated.Success ? $"Recreated {updated.Recreated.Count} container(s)." : (updated.Error ?? "Update failed"), updated, ctx.RequestAborted);
+                }
+                return Results.Json(updated);
+            default: return Results.BadRequest(new { error = "Unknown action." });
+        }
+    }
+    catch (VaultSealedException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
     }
     services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
     return Results.Ok(new { ok = true });
@@ -3939,6 +3953,101 @@ stacks.MapPost("/{name}/rollback", async (string name, HttpContext ctx) =>
     return ok
         ? Results.Json(new { rolledBack = true, name, body.ImageId })
         : Results.BadRequest(new { error = "Rollback failed or no retained snapshot found." });
+});
+
+stacks.MapGet("/{name}/yaml-history", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 200) : 50;
+    try
+    {
+        var revisions = await compose.ListYamlHistoryAsync(name, limit, ct);
+        var currentHash = await compose.ReadCurrentYamlHashAsync(name, ct);
+        return Results.Json(new { stack = name, currentHash, revisions });
+    }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+stacks.MapPost("/{name}/yaml-history/{id:long}/restore", async (string name, long id, HttpContext ctx, CancellationToken ct) =>
+{
+    RestoreStackYamlRequest? body = null;
+    try { body = await ctx.Request.ReadFromJsonAsync<RestoreStackYamlRequest>(cancellationToken: ct); }
+    catch (JsonException) { /* allow empty optional body */ }
+
+    var username = ctx.User.FindFirst(EhClaims.Username)?.Value;
+    try
+    {
+        var (_, restoredFrom, currentRev) = await compose.RestoreYamlRevisionAsync(name, id, ActorKind.WebUi, username, ct);
+        StackDeployResult? deployResult = null;
+        if (body?.Deploy == true)
+        {
+            deployResult = await compose.DeployAsync(name, ActorKind.WebUi, username, hostId: body.HostId, ct: ct);
+            services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
+            await notifier.NotifyAsync("stack.deploy", $"Stack '{name}' deployed",
+                deployResult.Success ? "Deploy succeeded." : (deployResult.Error ?? "Deploy failed"), deployResult, ct);
+        }
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = username,
+            Action = "stack.yaml.restore",
+            Target = name,
+            Detail = $"Restored from v{restoredFrom.Version} (rev #{id})" +
+                     (deployResult is not null ? $"; deploy={(deployResult.Success ? "ok" : deployResult.Error)}" : ""),
+            Success = deployResult?.Success ?? true,
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Json(new
+        {
+            restored = true,
+            stack = name,
+            restoredFromVersion = restoredFrom.Version,
+            currentVersion = currentRev?.Version,
+            yaml = restoredFrom.YamlContent,
+            deploy = deployResult
+        });
+    }
+    catch (KeyNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+stacks.MapDelete("/{name}/yaml-history/{id:long}", async (string name, long id, HttpContext ctx, CancellationToken ct) =>
+{
+    try
+    {
+        var deleted = await compose.DeleteYamlRevisionAsync(name, id, ct);
+        if (!deleted) return Results.NotFound(new { error = $"YAML revision #{id} not found for stack '{name}'." });
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "stack.yaml.history.delete",
+            Target = name,
+            Detail = $"revision #{id}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Json(new { deleted = true, id });
+    }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+stacks.MapDelete("/{name}/yaml-history", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    if (await RequireStepUpResultAsync(ctx, $"clear YAML history for stack '{name}'", ct) is { } stepUp) return stepUp;
+    try
+    {
+        var deletedCount = await compose.ClearYamlHistoryAsync(name, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "stack.yaml.history.clear",
+            Target = name,
+            Detail = $"{deletedCount} revision(s) removed",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Json(new { deleted = deletedCount });
+    }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
 });
 
 stacks.MapPut("/{name}/autoupdate", async (string name, HttpContext ctx) =>
@@ -4106,20 +4215,39 @@ containers.MapPost("/{id}/action", async (string id, HttpContext ctx, Cancellati
         return stepUp;
     var client = await ClientForAsync(ctx, ct);
     var (containerName, containerShortId) = await ResolveContainerAuditLabelAsync(client, id, ct);
-    switch (body?.Action)
+    var hostId = long.TryParse(ctx.Request.Query["hostId"].FirstOrDefault(), out var hid) ? hid : (long?)null;
+    var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+    try
     {
-        case "start": await client.StartContainerAsync(id, ct); break;
-        case "stop": await client.StopContainerAsync(id, 10, ct); break;
-        case "restart": await client.RestartContainerAsync(id, 10, ct); break;
-        case "kill": await client.KillContainerAsync(id, "SIGKILL", ct); break;
-        case "pause": await client.PauseContainerAsync(id, ct); break;
-        case "unpause": await client.UnpauseContainerAsync(id, ct); break;
-        case "remove": await client.RemoveContainerAsync(id, true, true, ct); break;
-        default: return Results.BadRequest(new { error = "Unknown action." });
+        switch (body?.Action)
+        {
+            case "start":
+                await vaultService.EnsureContainerMaterializedAsync(client, id, hostId, ActorKind.WebUi, actorName, ct);
+                await client.StartContainerAsync(id, ct);
+                break;
+            case "stop": await client.StopContainerAsync(id, 10, ct); break;
+            case "restart":
+                await vaultService.EnsureContainerMaterializedAsync(client, id, hostId, ActorKind.WebUi, actorName, ct);
+                await client.RestartContainerAsync(id, 10, ct);
+                break;
+            case "kill": await client.KillContainerAsync(id, "SIGKILL", ct); break;
+            case "pause": await client.PauseContainerAsync(id, ct); break;
+            case "unpause": await client.UnpauseContainerAsync(id, ct); break;
+            case "remove": await client.RemoveContainerAsync(id, true, true, ct); break;
+            default: return Results.BadRequest(new { error = "Unknown action." });
+        }
+    }
+    catch (VaultSealedException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
     }
     await store.AddAuditAsync(new AuditLog
     {
-        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Actor = ActorKind.WebUi, ActorDetail = actorName,
         Action = "container." + body!.Action, Target = containerName, Detail = containerShortId, Timestamp = DateTimeOffset.UtcNow
     }, ct);
     services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
@@ -6004,6 +6132,7 @@ internal sealed record SaveStackRequest
 {
     public string Yaml { get; init; } = "";
     public string? Env { get; init; }
+    public string? ChangeNote { get; init; }
     public bool? AutoUpdateEnabled { get; init; }
     public int? AutoUpdateIntervalMinutes { get; init; }
     public List<WeeklyScheduleSlot>? AutoUpdateSchedule { get; init; }
@@ -6011,6 +6140,7 @@ internal sealed record SaveStackRequest
     public int? KeepRollbackImages { get; init; }
     public bool? RollbackOnFailure { get; init; }
 }
+internal sealed record RestoreStackYamlRequest(bool Deploy = false, long? HostId = null);
 internal sealed record StackActionRequest(string Action);
 internal sealed record AutoUpdateRequest(bool Enabled, int IntervalMinutes, bool PruneOldImages, bool RollbackOnFailure,
     List<WeeklyScheduleSlot>? Schedule = null, int? KeepRollbackImages = null);
@@ -7073,23 +7203,49 @@ internal static class EhAgent
         var hostSource = new LinuxProcHostSource(
             Environment.GetEnvironmentVariable("EHDM_HOST_ROOT"), isDirectHost: true);
         var materializer = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+        if (VaultTmpfsMaterializer.DetectRunningInContainer())
+        {
+            foreach (var candidate in VaultTmpfsMaterializer.CollectSelfContainerCandidates(fallbackName: null))
+            {
+                try
+                {
+                    using var resp = await docker.GetAsync($"/v1.45/containers/{Uri.EscapeDataString(candidate)}/json").ConfigureAwait(false);
+                    if (!resp.IsSuccessStatusCode) continue;
+                    var inspectJson = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    using var inspectDoc = JsonDocument.Parse(inspectJson);
+                    if (inspectDoc.RootElement.ValueKind == JsonValueKind.Object && inspectDoc.RootElement.TryGetProperty("Id", out _))
+                    {
+                        materializer.SetHostMounts(VaultTmpfsMaterializer.ParseContainerHostMounts(inspectDoc.RootElement));
+                        break;
+                    }
+                }
+                catch { }
+            }
+        }
 
         var app = builder.Build();
         app.Run(async ctx =>
         {
-            if (ctx.Request.Path.Equals("/agent/host-capabilities", StringComparison.OrdinalIgnoreCase))
+            var reqPath = ctx.Request.Path.Value ?? string.Empty;
+            if (reqPath.Length > 3 && reqPath.StartsWith("/v", StringComparison.OrdinalIgnoreCase) && char.IsDigit(reqPath[2]))
+            {
+                var agentIdx = reqPath.IndexOf("/agent/", StringComparison.OrdinalIgnoreCase);
+                if (agentIdx > 0) reqPath = reqPath[agentIdx..];
+            }
+
+            if (reqPath.Equals("/agent/host-capabilities", StringComparison.OrdinalIgnoreCase))
             {
                 await ctx.Response.WriteAsJsonAsync(hostSource.GetCapabilities(), ctx.RequestAborted).ConfigureAwait(false);
                 return;
             }
-            if (ctx.Request.Path.Equals("/agent/host-metrics", StringComparison.OrdinalIgnoreCase))
+            if (reqPath.Equals("/agent/host-metrics", StringComparison.OrdinalIgnoreCase))
             {
                 var sample = await hostSource.SampleAsync(0, ctx.RequestAborted).ConfigureAwait(false);
                 await ctx.Response.WriteAsJsonAsync(sample, ctx.RequestAborted).ConfigureAwait(false);
                 return;
             }
             if (ctx.Request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
-                && ctx.Request.Path.Equals("/agent/secrets/sync", StringComparison.OrdinalIgnoreCase))
+                && reqPath.Equals("/agent/secrets/sync", StringComparison.OrdinalIgnoreCase))
             {
                 var payload = await ctx.Request.ReadFromJsonAsync<RemoteSecretSyncPayload>(ctx.RequestAborted).ConfigureAwait(false);
                 if (payload is null || string.IsNullOrWhiteSpace(payload.StackName) || string.IsNullOrWhiteSpace(payload.ServiceName))
@@ -7108,20 +7264,18 @@ internal static class EhAgent
                 return;
             }
             if (ctx.Request.Method.Equals("DELETE", StringComparison.OrdinalIgnoreCase)
-                && ctx.Request.Path.Value is { } delPath
-                && delPath.StartsWith("/agent/secrets/", StringComparison.OrdinalIgnoreCase))
+                && reqPath.StartsWith("/agent/secrets/", StringComparison.OrdinalIgnoreCase))
             {
-                var stack = Uri.UnescapeDataString(delPath["/agent/secrets/".Length..]);
+                var stack = Uri.UnescapeDataString(reqPath["/agent/secrets/".Length..]);
                 if (!string.IsNullOrWhiteSpace(stack)) materializer.WipeStack(stack);
                 await ctx.Response.WriteAsJsonAsync(new { wiped = true }, ctx.RequestAborted).ConfigureAwait(false);
                 return;
             }
             if (ctx.Request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
-                && ctx.Request.Path.Value is { } p
-                && p.StartsWith("/agent/processes/", StringComparison.OrdinalIgnoreCase)
-                && p.EndsWith("/signal", StringComparison.OrdinalIgnoreCase))
+                && reqPath.StartsWith("/agent/processes/", StringComparison.OrdinalIgnoreCase)
+                && reqPath.EndsWith("/signal", StringComparison.OrdinalIgnoreCase))
             {
-                var segs = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                var segs = reqPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
                 if (segs.Length == 4 && int.TryParse(segs[2], out var pid))
                 {
                     var req = await ctx.Request.ReadFromJsonAsync<ProcessSignalRequest>(ctx.RequestAborted).ConfigureAwait(false);

@@ -4,20 +4,26 @@ title: Stack YAML editor
 description: How the Stacks view YAML editor validates a compose document, offers keyboard-driven key and value completions, and indents lists and mappings intelligently, and the schema validator endpoint behind it.
 tags: [stacks, compose, yaml, editor, validation, ux, api, mcp]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T21:04:35Z }
 sources:
   - id: validator
     resource: ../../src/eh.DockManager.Server/Stacks/ComposeSchemaValidator.cs
     title: ComposeSchemaValidator.cs — schema, enum and port validation with source locations
+  - id: compose-stacks
+    resource: ../../src/eh.DockManager.Server/Stacks/ComposeAndConverters.cs
+    title: ComposeAndConverters.cs — StackYamlRevision capture, deduplication, restore, and delete
   - id: engine
     resource: ../../src/eh.DockManager.Client/src/yaml.ts
     title: yaml.ts — schema tree, completion engine, smart Enter and local enum lint
   - id: editor
     resource: ../../src/eh.DockManager.Client/src/ui.tsx
     title: ui.tsx — YamlEditor component
+  - id: history-ui
+    resource: ../../src/eh.DockManager.Client/src/components/StackYamlHistoryPanel.tsx
+    title: StackYamlHistoryPanel.tsx & stackHistoryUtils.ts — YAML change history diff, restore & delete UI
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
-    title: Program.cs — POST /api/stacks/validate
+    title: Program.cs — POST /api/stacks/validate and /api/stacks/{name}/yaml-history endpoints
   - id: mcp
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
     title: McpAndWebhookEngine.cs — the validate_stack tool
@@ -136,6 +142,19 @@ smart Enter (including `- key: value`), `Tab`/`Shift+Tab` indentation, and the e
 `YamlEditor`'s `apply`/`enter`/`tab` handlers, so a change to the component's splicing must change the test
 with it.[^tests]
 
+# YAML change history
+
+Compose YAML revisions (`StackYamlRevision`) are stored in SQLite WAL (`StackYamlRevisions`, capped at 100 revisions per stack) — storing `compose.yaml` only and never `.env` secrets:[^compose-stacks][^program-cs]
+
+* **Automatic capture & deduplication:** `ComposeStackService.SaveAsync` computes a SHA-256 `ContentHash`. When an existing file on disk differs from the latest stored revision (or has no prior tracked revision), it records a `baseline` or `external` snapshot before overwriting, and skips duplicate rows when `ContentHash` is unchanged. Deleting a stack (`DeleteAsync`) also purges its `StackYamlRevisions`.
+* **Admin REST endpoints & MCP allowlist:**
+  * `GET /api/stacks/{name}/yaml-history` (`?limit=`, default `50`) — lists stored revisions and current on-disk `currentHash`.
+  * `POST /api/stacks/{name}/yaml-history/{id:long}/restore` — accepts `{ deploy?, hostId? }`, writes the selected revision back to disk, appends a new `restore` revision (`"Restored from v{N}"`), optionally deploys, and audits `stack.yaml.restore`.
+  * `DELETE /api/stacks/{name}/yaml-history/{id:long}` — deletes a single revision scoped strictly to `Id` + `StackName` and audits `stack.yaml.history.delete`.
+  * `DELETE /api/stacks/{name}/yaml-history` — TOTP step-up guarded (`RequireStepUpResultAsync`), clears all history rows for the stack, and audits `stack.yaml.history.clear`.
+  * All four routes are excluded from MCP in `route-tool-allowlist.json` (`save_stack` remains the MCP mutation tool).
+* **Stacks UI (`StackYamlHistoryPanel.tsx` & `stackHistoryUtils.ts`):** Exposed via the **YAML history** editor tab and toolbar shortcut inside `StacksView`, providing revision metadata (`vN`, `Current` badge, `Saved`/`Restored`/`Imported`/`Vault migrated`/`Baseline`/`Disk / External` tags, actor, service count, byte size), LCS line diff vs. current YAML (`computeLineDiff`) or full YAML copy, **Load in editor**, **Restore YAML**, **Restore & Deploy**, per-item **Delete**, and **Clear history**.[^history-ui]
+
 # Related
 
 * [UI & UX conventions](/project/ui-ux.md) — where the editor sits and the surrounding controls.
@@ -143,8 +162,10 @@ with it.[^tests]
 * [Delivered implementation](/project/implementation-status.md) — the pass that added it.
 
 [^validator]: ComposeSchemaValidator.cs — schema, enum and port validation with source locations
+[^compose-stacks]: ComposeAndConverters.cs — StackYamlRevision capture, deduplication, restore, and delete
 [^engine]: yaml.ts — schema tree, completion engine, smart Enter and local enum lint
 [^editor]: ui.tsx — YamlEditor component
-[^program-cs]: Program.cs — POST /api/stacks/validate
+[^history-ui]: StackYamlHistoryPanel.tsx & stackHistoryUtils.ts — YAML change history diff, restore & delete UI
+[^program-cs]: Program.cs — POST /api/stacks/validate and /api/stacks/{name}/yaml-history endpoints
 [^mcp]: McpAndWebhookEngine.cs — the validate_stack tool
 [^tests]: yaml.test.mjs — engine and editor key-handling checks

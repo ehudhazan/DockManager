@@ -104,7 +104,7 @@ internal sealed class EhVaultBindingEntry
     public VaultDeliveryTier DeliveryTier { get; set; }
     public string TargetPath { get; set; } = string.Empty;
     public string? EnvVarName { get; set; }
-    public string FileMode { get; set; } = "0400";
+    public string FileMode { get; set; } = "0444";
     public string? Uid { get; set; }
     public string? Gid { get; set; }
     public VaultRotationHook RotationHook { get; set; } = VaultRotationHook.None;

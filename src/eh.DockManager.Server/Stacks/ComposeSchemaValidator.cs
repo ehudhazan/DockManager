@@ -331,7 +331,7 @@ public sealed class ComposeSchemaValidator
                             issues.Add(new ValidationIssue(1, 1, $"Secret target '{tgt}' contains unsafe path traversal characters.", "error", $"{path}.secrets[{idx}].target"));
                         if (secMap.TryGetValue("mode", out var mv) && mv?.ToString() is { Length: > 0 } modeText
                             && !Regex.IsMatch(modeText.Trim(), "^0?[0-7]{3}$"))
-                            issues.Add(new ValidationIssue(1, 1, $"Secret mode '{modeText}' must be a valid octal permission (e.g. 0400).", "warning", $"{path}.secrets[{idx}].mode"));
+                            issues.Add(new ValidationIssue(1, 1, $"Secret mode '{modeText}' must be a valid octal permission (e.g. 0444 or 0400).", "warning", $"{path}.secrets[{idx}].mode"));
                     }
                 }
             }

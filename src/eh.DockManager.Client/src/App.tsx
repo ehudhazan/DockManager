@@ -12,6 +12,7 @@ import { RecommendationsBar } from './components/RecommendationsBar';
 import { AiSettingsView } from './components/AiSettingsView';
 import { VaultView } from './components/VaultView';
 import { MoveToVaultModal, detectPlaintextEnvHints } from './components/MoveToVaultModal';
+import { StackYamlHistoryPanel } from './components/StackYamlHistoryPanel';
 import { VolumesView, NetworksView } from './components/VolumesAndNetworksViews';
 import { MySessionsPanel, RbacRolesPanel, RbacTeamsPanel, AdminUserSessionsPanel } from './components/SessionAndRbacPanels';
 import { splitScopeTokens } from './components/scopeUtils';
@@ -96,6 +97,7 @@ import type {
   SessionUser,
   StackSummary,
   StackUpdateCheckResult,
+  StackYamlRevision,
   SystemInfo,
   SystemSettings,
   TarEntryInfo,
@@ -5223,8 +5225,12 @@ function StacksView({
   const [original, setOriginal] = useState('');
   const [envText, setEnvText] = useState('');
   const [originalEnv, setOriginalEnv] = useState('');
-  const [editorTab, setEditorTab] = useState<'yaml' | 'diff' | 'env'>('yaml');
+  const [editorTab, setEditorTab] = useState<'yaml' | 'diff' | 'env' | 'history'>('yaml');
   const [editorOpen, setEditorOpen] = useState(false);
+  const [yamlHistory, setYamlHistory] = useState<StackYamlRevision[]>([]);
+  const [yamlCurrentHash, setYamlCurrentHash] = useState<string | null>(null);
+  const [yamlHistoryLoading, setYamlHistoryLoading] = useState(false);
+  const [yamlHistoryBusy, setYamlHistoryBusy] = useState(false);
   const [secrets, setSecrets] = useState<StackSecretMeta[]>([]);
   const [secretName, setSecretName] = useState('');
   const [secretValue, setSecretValue] = useState('');
@@ -5289,6 +5295,20 @@ function StacksView({
     api.vault.list().then((items) => setVaultSecretNames(Array.from(new Set(items.map((i) => i.name))))).catch(() => undefined);
   }, []);
 
+  const loadYamlHistory = useCallback((stackName: string) => {
+    setYamlHistoryLoading(true);
+    api.stackYamlHistory(stackName, 50)
+      .then((res) => {
+        setYamlHistory(res.revisions ?? []);
+        setYamlCurrentHash(res.currentHash ?? null);
+      })
+      .catch(() => {
+        setYamlHistory([]);
+        setYamlCurrentHash(null);
+      })
+      .finally(() => setYamlHistoryLoading(false));
+  }, []);
+
   const load = useCallback(() => {
     api.stacks(activeHost).then(setStacks).catch((e) => notify((e as Error).message, 'error'));
   }, [activeHost, notify]);
@@ -5317,12 +5337,13 @@ function StacksView({
         api.stackStats(name, activeHost).then(setStats).catch(() => setStats(null));
         loadUpdateHistory(name);
         loadSecrets(name);
+        loadYamlHistory(name);
         validateYaml(result.yaml);
       } catch (error) {
         notify((error as Error).message, 'error');
       }
     },
-    [activeHost, loadSecrets, loadUpdateHistory, notify, validateYaml]
+    [activeHost, loadSecrets, loadUpdateHistory, loadYamlHistory, notify, validateYaml]
   );
 
   const requestOpen = useCallback(
@@ -5504,6 +5525,12 @@ function StacksView({
                             label: '.env & Vault secrets',
                             icon: 'key',
                             badge: secrets.length > 0 ? <span className="badge border border-transparent bg-ink-800 text-slate-300">{secrets.length}</span> : undefined
+                          },
+                          {
+                            key: 'history',
+                            label: 'YAML history',
+                            icon: 'history',
+                            badge: yamlHistory.length > 0 ? yamlHistory.length : undefined
                           }
                         ]}
                       />
@@ -5730,6 +5757,76 @@ function StacksView({
                       </div>
                     </div>
                   )}
+                  {editorTab === 'history' && (
+                    <StackYamlHistoryPanel
+                      stackName={selected}
+                      currentYaml={yaml}
+                      currentHash={yamlCurrentHash}
+                      revisions={yamlHistory}
+                      loading={yamlHistoryLoading}
+                      busy={yamlHistoryBusy}
+                      onRefresh={() => loadYamlHistory(selected)}
+                      onLoadIntoEditor={(revYaml, version) => {
+                        setYaml(revYaml);
+                        setEditorTab('yaml');
+                        validateYaml(revYaml);
+                        notify(`Loaded v${version} into editor (not saved yet)`);
+                      }}
+                      onRestore={async (id, deploy) => {
+                        setYamlHistoryBusy(true);
+                        try {
+                          const res = await api.restoreStackYamlRevision(selected, id, deploy, activeHost);
+                          setYaml(res.yaml);
+                          setOriginal(res.yaml);
+                          validateYaml(res.yaml);
+                          load();
+                          loadYamlHistory(selected);
+                          if (deploy) {
+                            api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
+                            loadUpdateHistory(selected);
+                            if (res.deploy && !res.deploy.success) {
+                              notify(res.deploy.error || `Restored v${res.restoredFromVersion}, but deploy failed`, 'error');
+                              return;
+                            }
+                          }
+                          notify(
+                            deploy
+                              ? `Restored YAML from v${res.restoredFromVersion} and deployed ${selected}`
+                              : `Restored YAML from v${res.restoredFromVersion} (saved as v${res.currentVersion ?? 'new'})`,
+                            'success'
+                          );
+                        } catch (err) {
+                          notify((err as Error).message, 'error');
+                        } finally {
+                          setYamlHistoryBusy(false);
+                        }
+                      }}
+                      onDelete={async (id) => {
+                        setYamlHistoryBusy(true);
+                        try {
+                          await api.deleteStackYamlRevision(selected, id);
+                          loadYamlHistory(selected);
+                          notify('Deleted YAML history item', 'success');
+                        } catch (err) {
+                          notify((err as Error).message, 'error');
+                        } finally {
+                          setYamlHistoryBusy(false);
+                        }
+                      }}
+                      onClearAll={async () => {
+                        setYamlHistoryBusy(true);
+                        try {
+                          const res = await api.clearStackYamlHistory(selected);
+                          loadYamlHistory(selected);
+                          notify(`Cleared ${res.deleted} YAML history item(s)`, 'success');
+                        } catch (err) {
+                          notify((err as Error).message, 'error');
+                        } finally {
+                          setYamlHistoryBusy(false);
+                        }
+                      }}
+                    />
+                  )}
                   </div>
                 )}
               </div>
@@ -5747,6 +5844,7 @@ function StacksView({
                     setOriginal(yaml);
                     setOriginalEnv(envText);
                     load();
+                    loadYamlHistory(selected);
                     if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
                     notify('Stack and .env saved', 'success');
                   } catch (error) {
@@ -5781,6 +5879,7 @@ function StacksView({
                       await api.saveStack(selected, { yaml, env: envText });
                       setOriginal(yaml);
                       setOriginalEnv(envText);
+                      loadYamlHistory(selected);
                     }
                     return api.deployStack(selected, activeHost);
                   }, `Deployed & started ${selected}`)}
@@ -5833,6 +5932,23 @@ function StacksView({
                   onClick={() => onOpenAudit({ target: selected, category: 'Updates & Rollbacks', tab: 'audit' })}
                 >
                   <Icon name="history" className="h-3.5 w-3.5" /> View logs
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost px-2.5 py-1.5 text-xs"
+                  onClick={() => {
+                    setEditorOpen(true);
+                    setEditorTab('history');
+                    loadYamlHistory(selected);
+                  }}
+                >
+                  <Icon name="history" className="h-3.5 w-3.5" />
+                  <span>YAML history</span>
+                  {yamlHistory.length > 0 && (
+                    <span className="rounded-full bg-ink-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-slate-300">
+                      {yamlHistory.length}
+                    </span>
+                  )}
                 </button>
                 {validation && (
                   <span className="text-[11px] text-slate-400">
@@ -6225,6 +6341,7 @@ function StacksView({
               setOriginalEnv(res.afterEnv);
               load();
               loadSecrets(selected);
+              loadYamlHistory(selected);
               if (res.deployed) {
                 api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
               }

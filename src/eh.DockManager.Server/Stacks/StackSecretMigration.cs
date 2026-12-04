@@ -584,7 +584,7 @@ public sealed class StackSecretMigrator
                     DeliveryTier = tier,
                     TargetPath = targetPath,
                     EnvVarName = envVar,
-                    FileMode = "0400",
+                    FileMode = "0444",
                     RotationHook = VaultRotationHook.None
                 }, ct).ConfigureAwait(false);
                 bindingsWritten++;
@@ -594,7 +594,8 @@ public sealed class StackSecretMigrator
         var stackSaved = false;
         if (req.IsExistingStack)
         {
-            await _compose.SaveAsync(stackName, afterYaml, ct).ConfigureAwait(false);
+            await _compose.SaveAsync(stackName, afterYaml, ct, ActorKind.WebUi, actorDetail,
+                source: "vault-migrate", changeNote: $"Migrated {activeItems.Count} env var(s) to Vault").ConfigureAwait(false);
             await _compose.SaveEnvAsync(stackName, afterEnv, ct).ConfigureAwait(false);
             stackSaved = true;
         }

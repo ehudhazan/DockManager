@@ -697,11 +697,12 @@ public sealed class ServerlessWakeMiddleware
     private readonly WakeOnLanService _wol;
     private readonly PortalProxyConfigurator _configurator;
     private readonly PortalProxyLogService _proxyLogs;
+    private readonly VaultService? _vaultService;
     private readonly ILogger<ServerlessWakeMiddleware> _log;
 
     public ServerlessWakeMiddleware(RequestDelegate next, SqliteWalStore store, DockerClientFactory docker,
         WakeOnLanService wol, PortalProxyConfigurator configurator, PortalProxyLogService proxyLogs,
-        ILogger<ServerlessWakeMiddleware> log)
+        ILogger<ServerlessWakeMiddleware> log, VaultService? vaultService = null)
     {
         _next = next;
         _store = store;
@@ -710,6 +711,7 @@ public sealed class ServerlessWakeMiddleware
         _configurator = configurator;
         _proxyLogs = proxyLogs;
         _log = log;
+        _vaultService = vaultService;
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -791,6 +793,18 @@ public sealed class ServerlessWakeMiddleware
                       && state.TryGetProperty("Running", out var r) && r.GetBoolean();
         if (!running)
         {
+            if (_vaultService is not null)
+            {
+                try
+                {
+                    await _vaultService.EnsureContainerMaterializedAsync(
+                        client, app.ContainerName!, app.HostId, ActorKind.System, "scale-to-zero", ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "Scale-to-zero: Vault pre-materialization failed for {Container}.", app.ContainerName);
+                }
+            }
             _log.LogInformation("Scale-to-zero: starting container {Container}.", app.ContainerName);
             await client.StartContainerAsync(app.ContainerName!, ct).ConfigureAwait(false);
         }

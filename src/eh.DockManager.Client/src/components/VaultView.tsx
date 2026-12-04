@@ -311,6 +311,16 @@ export function VaultView({
         </Callout>
       )}
 
+      {status && status.secretsDirHostMapped === false && (
+        <Callout tone="warn" icon="alertTriangle" title="Vault Secret Directory Not Host-Mapped">
+          Active secrets directory <code className="font-mono">{status.secretsDir}</code> is inside container-local storage
+          and cannot be bind-mounted into sibling containers. Bind-mount{' '}
+          <code className="font-mono">/run/ehdm-secrets</code> (owned by UID <code className="font-mono">64198</code>)
+          or bind-mount <code className="font-mono">/data</code> from the host in{' '}
+          <code className="font-mono">docker-compose.yml</code>.
+        </Callout>
+      )}
+
       {/* Summary Bar */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         <StatTile
@@ -322,7 +332,14 @@ export function VaultView({
         <StatTile
           label="Active Bindings"
           value={String(status?.activeBindings ?? 0)}
-          hint={status?.secretsDirIsRamBacked ? 'RAM tmpfs verified' : status?.secretsDir ?? '/run/ehdm-secrets'}
+          tone={status?.secretsDirHostMapped === false ? 'bad' : undefined}
+          hint={
+            status?.secretsDirHostMapped === false
+              ? 'Host bind missing'
+              : status?.secretsDirIsRamBacked
+              ? 'RAM tmpfs verified'
+              : status?.hostSecretsDir ?? status?.secretsDir ?? '/run/ehdm-secrets'
+          }
           icon="link"
         />
         <StatTile
@@ -485,7 +502,7 @@ export function VaultView({
                           </td>
                           <td className="px-3 py-2.5 text-slate-300">{sec.kind}</td>
                           <td className="px-3 py-2.5 font-mono text-slate-200">
-                            v{sec.currentVersion}
+                            v{sec.currentVersion}{' '}
                             <span className="ml-1.5 text-[10px] text-slate-500">{formatBytes(sec.byteLength)}</span>
                           </td>
                           <td className="px-3 py-2.5">
@@ -811,7 +828,15 @@ export function VaultView({
                     </div>
                     <div>
                       <div className="text-[10px] uppercase text-slate-500">RAM Secret Tree</div>
-                      <div className="font-mono text-slate-300">{status.secretsDir}</div>
+                      <div className="font-mono text-slate-300">
+                        {status.secretsDir}
+                        {!status.secretsDirIsRamBacked && ' (disk fallback)'}
+                      </div>
+                      {status.hostSecretsDir && status.hostSecretsDir !== status.secretsDir && (
+                        <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+                          Host bind: {status.hostSecretsDir}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1353,7 +1378,7 @@ export function VaultView({
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2">
               <span className="font-medium text-slate-300">Generate:</span>
               <select className="input w-auto py-1 text-xs" value={genType} onChange={(e) => setGenType(e.target.value)}>
-                <option value="password">Password (32ch)</option>
+                <option value="password">Password (32 chars)</option>
                 <option value="token">URL-safe Token</option>
                 <option value="hex">256-bit Hex</option>
                 <option value="base64">256-bit Base64</option>

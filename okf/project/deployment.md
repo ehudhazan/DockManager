@@ -4,7 +4,7 @@ title: Host preparation
 description: "Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback."
 tags: [deployment, compose, permissions, bootstrap]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-12-01T17:48:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T21:24:00Z }
 sources:
   - id: compose-file
     resource: ../../docker-compose.yml
@@ -143,6 +143,19 @@ In addition to Docker Compose, production-ready Kubernetes manifests are provide
   (`security_opt: []`) or comment out `no-new-privileges:true` in `docker-compose.yml`
   (keep `cap_drop: [ALL]` and `read_only: true`). See the quick-start and troubleshooting
   comments in [`docker-compose.yml`](../../docker-compose.yml).
+* **RAM-backed Vault `/run/ehdm-secrets` across reboots.** Linux `/run` is an ephemeral
+  `tmpfs` recreated as `root:root` after every reboot. To keep Tier-1 Vault secrets in RAM
+  `tmpfs`, configure `systemd-tmpfiles` on the Docker host:
+
+  ```bash
+  echo "d /run/ehdm-secrets 0755 64198 64198 -" | sudo tee /etc/tmpfiles.d/eh-dockmanager.conf
+  sudo systemd-tmpfiles --create
+  ```
+
+  If `/run/ehdm-secrets` is absent or unwritable (e.g. `root`-owned), DockManager
+  automatically falls back to `/data/.run-secrets`, inspects its own Docker `.Mounts` to
+  translate the container path into the host's `./data/.run-secrets` bind source, and
+  warns in `#vault` if no host bind mount backs the active secrets tree.
 * **Publishing to Docker Hub.** `./build.sh` builds, tags the image both `latest` and the
   date-based version (`yyyy.M.d.<buildNumber>`), and pushes both tags from the build host
   (the operator's `docker login` credentials in `~/.docker/config.json` are already in

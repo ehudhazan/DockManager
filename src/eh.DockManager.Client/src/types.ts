@@ -230,6 +230,36 @@ export interface UpdateHistoryEntry {
   createdAt: string;
 }
 
+export interface StackYamlRevision {
+  id: number;
+  stackName: string;
+  version: number;
+  yamlContent: string;
+  contentHash: string;
+  serviceCount: number;
+  byteLength: number;
+  actor: string;
+  actorDetail?: string | null;
+  source: string;
+  changeNote?: string | null;
+  createdAt: string;
+}
+
+export interface StackYamlHistoryResponse {
+  stack: string;
+  currentHash?: string | null;
+  revisions: StackYamlRevision[];
+}
+
+export interface StackYamlRestoreResponse {
+  restored: boolean;
+  stack: string;
+  restoredFromVersion: number;
+  currentVersion?: number | null;
+  yaml: string;
+  deploy?: { success: boolean; error?: string | null } | null;
+}
+
 export interface DockerContainerSummary {
   Id: string;
   Names: string[];
@@ -893,6 +923,36 @@ export interface CustomRoleInfo {
   createdAt: string;
 }
 
+export interface StackYamlRevision {
+  id: number;
+  stackName: string;
+  version: number;
+  yamlContent: string;
+  contentHash: string;
+  serviceCount: number;
+  byteLength: number;
+  actor: string;
+  actorDetail?: string | null;
+  source: string;
+  changeNote?: string | null;
+  createdAt: string;
+}
+
+export interface StackYamlHistoryResponse {
+  stack: string;
+  currentHash?: string | null;
+  revisions: StackYamlRevision[];
+}
+
+export interface StackYamlRestoreResponse {
+  restored: boolean;
+  stack: string;
+  restoredFromVersion: number;
+  currentVersion?: number | null;
+  yaml: string;
+  deploy?: { success: boolean; error?: string | null } | null;
+}
+
 export interface TeamInfo {
   id: number;
   name: string;
@@ -979,6 +1039,7 @@ export interface AiChatResponse {
   pendingToolCall?: AiPendingToolCall | null;
   error?: string | null;
   usage?: AiTurnUsage | null;
+  stepLimitReached?: boolean;
 }
 
 export interface AiProviderTestResult {
@@ -1359,6 +1420,7 @@ export interface VaultStatus {
   hostSecretsDir: string;
   secretsDirWritable: boolean;
   secretsDirIsRamBacked: boolean;
+  secretsDirHostMapped?: boolean;
   vaultPort: number;
   vaultTlsCertificate: { subject: string; thumbprint: string; notAfter: string; dnsNames: string[]; ipAddresses: string[] };
   caStatus: VaultCaRotationStatus;

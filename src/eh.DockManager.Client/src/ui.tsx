@@ -843,23 +843,43 @@ export function counterRate(previous: number | undefined, current: number, secon
 export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; onChange: (value: T) => void; tabs: { key: T; label: string; icon?: IconName; badge?: ReactNode }[] }) {
   return (
     <div className="flex max-w-full flex-wrap gap-1 rounded-xl border border-ink-700/80 bg-ink-900/75 p-1 shadow-inner sm:inline-flex">
-      {tabs.map((tab) => (
-        <button
-          key={tab.key}
-          type="button"
-          onClick={() => onChange(tab.key)}
-          className={classNames(
-            'inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all duration-150 sm:px-3',
-            value === tab.key
-              ? 'bg-ink-800 text-white shadow-sm ring-1 ring-accent-soft/45'
-              : 'text-slate-400 hover:bg-ink-800/60 hover:text-slate-200'
-          )}
-        >
-          {tab.icon && <Icon name={tab.icon} className="h-3.5 w-3.5 shrink-0" />}
-          {tab.label}
-          {tab.badge}
-        </button>
-      ))}
+      {tabs.map((tab) => {
+        const active = value === tab.key;
+        const hasBadge = tab.badge !== undefined && tab.badge !== null && tab.badge !== false;
+        const badgeNode = !hasBadge
+          ? null
+          : typeof tab.badge === 'number' || typeof tab.badge === 'string'
+            ? (
+                <span
+                  className={classNames(
+                    'rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums',
+                    active ? 'bg-accent/20 text-accent' : 'bg-ink-800 text-slate-300'
+                  )}
+                >
+                  {tab.badge}
+                </span>
+              )
+            : tab.badge;
+
+        return (
+          <button
+            key={tab.key}
+            type="button"
+            onClick={() => onChange(tab.key)}
+            className={classNames(
+              'inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all duration-150 sm:px-3',
+              active
+                ? 'bg-ink-800 text-white shadow-sm ring-1 ring-accent-soft/45'
+                : 'text-slate-400 hover:bg-ink-800/60 hover:text-slate-200'
+            )}
+          >
+            {tab.icon && <Icon name={tab.icon} className="h-3.5 w-3.5 shrink-0" />}
+            <span>{tab.label}</span>
+            {hasBadge && ' '}
+            {badgeNode}
+          </button>
+        );
+      })}
     </div>
   );
 }

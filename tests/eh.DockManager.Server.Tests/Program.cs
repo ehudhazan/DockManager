@@ -1,6 +1,7 @@
 // File: tests/eh.DockManager.Server.Tests/Program.cs
 // Zero-dependency .NET 11 security regression test suite for eh.DockManager.Server.
 using System.IO.Compression;
+using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -2597,10 +2598,521 @@ try
             "Restored system backup secrets must decrypt cleanly on fresh host");
     });
 
+    // 52. AI inline XML tool-call recovery, sanitization, step-cap finalization & vault tool prioritization
+    await TestAsync("52. AI inline XML tool-call recovery, sanitization, step-cap finalization & vault tool prioritization", async () =>
+    {
+        // Unit checks: ParseInlineToolCalls & SanitizeAssistantReply
+        var schemaTools = new JsonArray
+        {
+            new JsonObject
+            {
+                ["name"] = "list_vault_secrets",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["properties"] = new JsonObject
+                    {
+                        ["stack"] = new JsonObject { ["type"] = "string" }
+                    }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "list_container_files",
+                ["inputSchema"] = new JsonObject
+                {
+                    ["properties"] = new JsonObject
+                    {
+                        ["id"] = new JsonObject { ["type"] = "string" },
+                        ["path"] = new JsonObject { ["type"] = "string" },
+                        ["hostId"] = new JsonObject { ["type"] = "number" },
+                        ["confirm"] = new JsonObject { ["type"] = "boolean" },
+                        ["tags"] = new JsonObject { ["type"] = "array" }
+                    }
+                }
+            },
+            new JsonObject
+            {
+                ["name"] = "list_stacks",
+                ["inputSchema"] = new JsonObject { ["properties"] = new JsonObject { ["filter"] = new JsonObject { ["type"] = "string" } } }
+            }
+        };
+
+        var glmSingle = LlmAssistantService.ParseInlineToolCalls(
+            "Let me check:<tool_call>list_vault_secrets<arg_key>stack</arg_key><arg_value>eufy</arg_value></tool_call>",
+            schemaTools);
+        Assert(glmSingle.Count == 1 && glmSingle[0].Name == "list_vault_secrets"
+               && glmSingle[0].Arguments["stack"]?.GetValue<string>() == "eufy",
+            "Must parse GLM single-arg <tool_call>");
+
+        var glmMulti = LlmAssistantService.ParseInlineToolCalls(
+            "<tool_call>list_container_files<arg_key>id</arg_key><arg_value>007</arg_value><arg_key>hostId</arg_key><arg_value>2</arg_value><arg_key>confirm</arg_key><arg_value>true</arg_value><arg_key>tags</arg_key><arg_value>[\"a\",\"b\"]</arg_value></tool_call>",
+            schemaTools);
+        Assert(glmMulti.Count == 1
+               && glmMulti[0].Arguments["id"]?.GetValue<string>() == "007"
+               && glmMulti[0].Arguments["hostId"]?.GetValue<long>() == 2
+               && glmMulti[0].Arguments["confirm"]?.GetValue<bool>() == true
+               && (glmMulti[0].Arguments["tags"] as JsonArray)?.Count == 2,
+            "Must coerce XML arg types strictly per schema (preserving string '007' and coercing number/bool/array)");
+
+        var qwenJson = LlmAssistantService.ParseInlineToolCalls(
+            "<tool_call>{\"name\":\"list_stacks\",\"arguments\":{\"filter\":\"eufy\"}}</tool_call>",
+            schemaTools);
+        Assert(qwenJson.Count == 1 && qwenJson[0].Name == "list_stacks"
+               && qwenJson[0].Arguments["filter"]?.GetValue<string>() == "eufy",
+            "Must parse Qwen/Hermes JSON inside <tool_call>");
+
+        var invokeCalls = LlmAssistantService.ParseInlineToolCalls(
+            "<function_calls><invoke name=\"list_stacks\"><parameter name=\"filter\">eufy</parameter></invoke></function_calls>",
+            schemaTools);
+        Assert(invokeCalls.Count == 1 && invokeCalls[0].Name == "list_stacks"
+               && invokeCalls[0].Arguments["filter"]?.GetValue<string>() == "eufy",
+            "Must parse <invoke>/<parameter> calls");
+
+        var thinkIgnoredAndUnpermitted = LlmAssistantService.ParseInlineToolCalls(
+            "<think><tool_call>list_stacks</tool_call></think>" +
+            "<tool_call>exec_command<arg_key>id</arg_key><arg_value>eufy</arg_value></tool_call>" +
+            "<tool_call>list_vault_secrets<arg_key>stack</arg_key><arg_value>eufy</arg_value></tool_call>",
+            schemaTools);
+        Assert(thinkIgnoredAndUnpermitted.Count == 1 && thinkIgnoredAndUnpermitted[0].Name == "list_vault_secrets",
+            "Must ignore calls inside <think> and reject unpermitted tools");
+
+        var sanitized = LlmAssistantService.SanitizeAssistantReply(
+            "<think>internal</think>Use <VAULT:DB_PW> on <host>.\n" +
+            "<tool_call>list_vault_secrets<arg_key>stack</arg_key><arg_value>eufy</arg_value></tool_call>\n" +
+            "<invoke name=\"list_stacks\"></invoke>\n" +
+            "<tool_call>unclosed<arg_key>a</arg_key>");
+        Assert(sanitized == "Use <VAULT:DB_PW> on <host>.",
+            $"SanitizeAssistantReply must strip protocol tags while keeping <VAULT:DB_PW> and <host>, got: {sanitized}");
+
+        // End-to-end setup with stubbed OpenRouter HTTP handler
+        var dir52 = Path.Combine(tempRoot, "t52");
+        Directory.CreateDirectory(dir52);
+        var store52 = new SqliteWalStore(Path.Combine(dir52, "v52.db"));
+        await store52.InitializeAsync();
+        var vault52 = new CryptoVault(Path.Combine(dir52, "v52.key"));
+        var vaultCrypto52 = new VaultCryptoService(vault52);
+        var certs52 = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(dir52, "certs"), null, vault52);
+        var mat52 = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+        var docker52 = new DockerClientFactory(store52, vault52, certs52, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var compose52 = new ComposeStackService(store52, docker52, vault52, parser, loggerFactory.CreateLogger<ComposeStackService>());
+        var stubHandler = new StubLlmHttpHandler();
+        var stubFactory = new StubLlmHttpClientFactory(stubHandler);
+        var notifier52 = new WebhookNotifier(store52, stubFactory, vault52, loggerFactory.CreateLogger<WebhookNotifier>());
+        var vaultSvc52 = new VaultService(store52, vaultCrypto52, certs52, mat52, docker52, notifier52, loggerFactory.CreateLogger<VaultService>());
+        await vaultSvc52.InitializeAsync();
+        await vaultSvc52.CreateSecretAsync("stack", "eufy", "EUFY_PW", VaultSecretKind.Text, "secret123", actor: ActorKind.WebUi, actorDetail: "admin");
+
+        var sp52 = new ServiceCollection().AddSingleton(vaultSvc52).BuildServiceProvider();
+        var proxy52 = new DynamicProxyConfigProvider();
+        var portalCfg52 = new PortalProxyConfigurator(store52, proxy52, new ConfigurationBuilder().Build(),
+            loggerFactory.CreateLogger<PortalProxyConfigurator>(), docker52);
+        var kube52 = new KubeClusterService(store52, vault52, loggerFactory.CreateLogger<KubeClusterService>());
+        var wol52 = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp52 = new McpServer(compose52, parser, new ComposeSchemaValidator(), docker52,
+            kube52, store52, portalCfg52, null!, certs52, vault52, notifier52, wol52,
+            loggerFactory.CreateLogger<McpServer>(), sp52);
+        var rbac52 = new RbacService(store52);
+        var hostMetrics52 = new HostMetricsCollector(docker52, store52, notifier52, loggerFactory.CreateLogger<HostMetricsCollector>());
+        var selfUpdate52 = new SelfUpdateService(docker52, store52, loggerFactory.CreateLogger<SelfUpdateService>());
+        var rec52 = new RecommendationsEngine(store52, compose52, docker52, hostMetrics52, selfUpdate52, certs52);
+        var aiSvc52 = new LlmAssistantService(store52, vault52, stubFactory, mcp52, rbac52, rec52, compose52,
+            hostMetrics52, selfUpdate52, loggerFactory.CreateLogger<LlmAssistantService>());
+
+        await aiSvc52.SaveGuardrailsAsync(new AiGuardrailsConfig
+        {
+            Enabled = true,
+            RequireApprovalForWrites = true,
+            MaxToolStepsCap = 5
+        });
+        var provId52 = await store52.UpsertLlmProviderAsync(new LlmProviderConfig
+        {
+            Name = "stub-openrouter",
+            Kind = LlmProviderKind.OpenRouter,
+            BaseUrl = "http://127.0.0.1:19999/v1",
+            Model = "z-ai/glm-5.3-flash",
+            EncryptedApiKey = vault52.ProtectSecret("sk-or-test-1234567890"),
+            AllowToolExecution = true,
+            McpScopeCap = "*:*",
+            MaxToolSteps = 2,
+            IsDefault = true,
+            Enabled = true
+        });
+        var adminUser52 = new User { Id = 1, Username = "admin", Role = UserRole.Admin, Approved = true };
+
+        static string MakeOpenAiReply(string? content, string? toolCallsJson = null)
+        {
+            var msg = new JsonObject { ["role"] = "assistant" };
+            if (content is not null) msg["content"] = content;
+            if (toolCallsJson is not null) msg["tool_calls"] = JsonNode.Parse(toolCallsJson);
+            return new JsonObject
+            {
+                ["choices"] = new JsonArray { new JsonObject { ["message"] = msg } },
+                ["usage"] = new JsonObject { ["prompt_tokens"] = 10, ["completion_tokens"] = 5, ["total_tokens"] = 15 }
+            }.ToJsonString();
+        }
+
+        // 1 & 2. Stacks view exposes vault tools AND mid-loop GLM inline <tool_call> is recovered and executed
+        stubHandler.Reset();
+        stubHandler.EnqueueJson(MakeOpenAiReply(
+            "Checking vault:<tool_call>list_vault_secrets<arg_key>stack</arg_key><arg_value>eufy</arg_value></tool_call>"));
+        stubHandler.EnqueueJson(MakeOpenAiReply("### Root Cause\nFound `EUFY_PW` for stack `eufy`."));
+
+        var resp1 = await aiSvc52.ChatAsync(
+            adminUser52, provId52,
+            new List<AiInputMessage> { new("user", "Why won't eufy start?") },
+            new AiPageContext("stacks", SelectedStack: "eufy"),
+            CancellationToken.None);
+
+        Assert(stubHandler.RequestBodies.Count == 2, $"Expected 2 LLM calls, got {stubHandler.RequestBodies.Count}");
+        using (var req1Doc = JsonDocument.Parse(stubHandler.RequestBodies[0]))
+        {
+            var toolNames = req1Doc.RootElement.GetProperty("tools").EnumerateArray()
+                .Select(t => t.GetProperty("function").GetProperty("name").GetString())
+                .ToHashSet(StringComparer.Ordinal);
+            Assert(toolNames.Contains("list_vault_secrets") && toolNames.Contains("sync_stack_secrets"),
+                "Stacks view context must include list_vault_secrets and sync_stack_secrets");
+        }
+        Assert(resp1.Ok && !resp1.StepLimitReached && resp1.ToolTrace.Count == 1
+               && resp1.ToolTrace[0].Name == "list_vault_secrets" && !resp1.ToolTrace[0].IsError
+               && (resp1.Reply?.Contains("EUFY_PW") ?? false) && !LlmAssistantService.ContainsToolMarkup(resp1.Reply),
+            $"Inline GLM tool recovery failed: ok={resp1.Ok}, reply={resp1.Reply}");
+
+        // 3. Step-cap finalization receives NO tools, NO tool/tool_calls history, includes FINALIZATION MODE & StepLimitReached=true
+        stubHandler.Reset();
+        stubHandler.EnqueueJson(MakeOpenAiReply(null, """[{"id":"call_s1","type":"function","function":{"name":"list_stacks","arguments":"{}"}}]"""));
+        stubHandler.EnqueueJson(MakeOpenAiReply(null, """[{"id":"call_s2","type":"function","function":{"name":"list_vault_secrets","arguments":"{\"stack\":\"eufy\"}"}}]"""));
+        stubHandler.EnqueueJson(MakeOpenAiReply("### Summary\nChecked `list_stacks` and `list_vault_secrets`."));
+
+        var resp2 = await aiSvc52.ChatAsync(
+            adminUser52, provId52,
+            new List<AiInputMessage> { new("user", "Inspect eufy stack") },
+            new AiPageContext("stacks", SelectedStack: "eufy"),
+            CancellationToken.None);
+
+        Assert(stubHandler.RequestBodies.Count == 3, $"Expected 3 LLM calls (2 steps + finalization), got {stubHandler.RequestBodies.Count}");
+        using (var req3Doc = JsonDocument.Parse(stubHandler.RequestBodies[2]))
+        {
+            var root3 = req3Doc.RootElement;
+            Assert(!root3.TryGetProperty("tools", out _), "Finalization request must omit tools");
+            var msgs3 = root3.GetProperty("messages").EnumerateArray().ToList();
+            Assert(msgs3[0].GetProperty("content").GetString()!.Contains("FINALIZATION MODE", StringComparison.Ordinal),
+                "Finalization system prompt must include FINALIZATION MODE");
+            Assert(msgs3.All(m => m.GetProperty("role").GetString() != "tool" && !m.TryGetProperty("tool_calls", out _)),
+                "Finalization conversation must omit role=tool and tool_calls");
+            Assert(msgs3.Count >= 2 && msgs3[1].GetProperty("role").GetString() == "user",
+                "Finalization conversation must begin with user after system");
+        }
+        Assert(resp2.Ok && resp2.StepLimitReached && resp2.ToolTrace.Count == 2 && !LlmAssistantService.ContainsToolMarkup(resp2.Reply),
+            $"Expected clean step-limit finalization, got ok={resp2.Ok}, limit={resp2.StepLimitReached}, reply={resp2.Reply}");
+
+        // 4. Stubborn model emitting only <tool_call> on finalization falls back to deterministic trace summary
+        stubHandler.Reset();
+        stubHandler.EnqueueJson(MakeOpenAiReply(null, """[{"id":"call_f1","type":"function","function":{"name":"list_stacks","arguments":"{}"}}]"""));
+        stubHandler.EnqueueJson(MakeOpenAiReply(null, """[{"id":"call_f2","type":"function","function":{"name":"list_vault_secrets","arguments":"{\"stack\":\"eufy\"}"}}]"""));
+        stubHandler.EnqueueJson(MakeOpenAiReply("Let me check:<tool_call>list_container_files<arg_key>id</arg_key><arg_value>eufy-security-ws</arg_value></tool_call>"));
+
+        var resp3 = await aiSvc52.ChatAsync(
+            adminUser52, provId52,
+            new List<AiInputMessage> { new("user", "Can u fix it?") },
+            new AiPageContext("stacks", SelectedStack: "eufy"),
+            CancellationToken.None);
+
+        Assert(resp3.Ok && resp3.StepLimitReached && !string.IsNullOrWhiteSpace(resp3.Reply)
+               && !LlmAssistantService.ContainsToolMarkup(resp3.Reply)
+               && resp3.Reply!.Contains("list_stacks", StringComparison.Ordinal)
+               && resp3.Reply.Contains("list_vault_secrets", StringComparison.Ordinal),
+            $"Deterministic trace fallback failed: {resp3.Reply}");
+
+        // 5. Multi-tool confirmation preserves exact PendingExecution.ToolCallId
+        stubHandler.Reset();
+        stubHandler.EnqueueJson(MakeOpenAiReply(null,
+            """[{"id":"call_read_1","type":"function","function":{"name":"list_stacks","arguments":"{}"}},{"id":"call_write_2","type":"function","function":{"name":"deploy_stack","arguments":"{\"name\":\"eufy\"}"}}]"""));
+        stubHandler.EnqueueJson(MakeOpenAiReply("Understood, skipped deployment."));
+
+        var resp4 = await aiSvc52.ChatAsync(
+            adminUser52, provId52,
+            new List<AiInputMessage> { new("user", "Check and deploy eufy") },
+            new AiPageContext("stacks", SelectedStack: "eufy"),
+            CancellationToken.None);
+        Assert(resp4.PendingToolCall is not null && resp4.PendingToolCall.ToolName == "deploy_stack",
+            "Expected pending tool confirmation for deploy_stack");
+
+        var confirmResp = await aiSvc52.ConfirmToolCallAsync(adminUser52, resp4.PendingToolCall!.Token, approved: false, CancellationToken.None);
+        Assert(confirmResp.Ok && confirmResp.Reply == "Understood, skipped deployment.",
+            $"Unexpected confirm reply: {confirmResp.Reply}");
+        using (var confReqDoc = JsonDocument.Parse(stubHandler.RequestBodies[1]))
+        {
+            var toolMsgs = confReqDoc.RootElement.GetProperty("messages").EnumerateArray()
+                .Where(m => m.GetProperty("role").GetString() == "tool")
+                .ToList();
+            Assert(toolMsgs.Any(m => m.GetProperty("tool_call_id").GetString() == "call_write_2"),
+                "ConfirmToolCallAsync must match exact PendingExecution.ToolCallId ('call_write_2') rather than first call in batch");
+        }
+    });
+
+    // 53. Stack YAML change history: baseline capture, dedup, restore, cross-stack isolation & delete/clear
+    await TestAsync("53. Stack YAML change history: baseline capture, dedup, restore, cross-stack isolation & delete/clear", async () =>
+    {
+        var stackName = "hist-" + Guid.NewGuid().ToString("N")[..6];
+        var otherStack = "other-" + Guid.NewGuid().ToString("N")[..6];
+        var v1Yaml = "services:\n  web:\n    image: nginx:1.25\n    ports:\n      - \"8080:80\"\n";
+        var v2Yaml = "services:\n  web:\n    image: nginx:1.26\n    ports:\n      - \"8080:80\"\n";
+        var sshYaml = "services:\n  web:\n    image: nginx:1.26-alpine\n    ports:\n      - \"8080:80\"\n";
+        var v3Yaml = "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"8080:80\"\n";
+
+        // 1. Pre-existing compose.yaml on disk before any tracked save captures baseline + new save
+        var stackDir = compose.StackDirectory(stackName);
+        Directory.CreateDirectory(stackDir);
+        await File.WriteAllTextAsync(compose.ComposePath(stackName), v1Yaml);
+
+        await compose.SaveAsync(stackName, v2Yaml, CancellationToken.None, ActorKind.WebUi, "alice", "save", "Bump nginx");
+        var hist1 = await compose.ListYamlHistoryAsync(stackName);
+        Assert(hist1.Count == 2, $"Expected baseline + save (2 revisions), got {hist1.Count}");
+        var revBaseline = hist1.First(r => r.Version == 1);
+        var revSave1 = hist1.First(r => r.Version == 2);
+        Assert(revBaseline.Source == "baseline" && revBaseline.YamlContent == v1Yaml,
+            $"Expected v1 baseline matching disk YAML, got source={revBaseline.Source}");
+        Assert(revSave1.Source == "save" && revSave1.ActorDetail == "alice" && revSave1.ChangeNote == "Bump nginx",
+            "Expected v2 save metadata");
+
+        // 2. Identical consecutive save deduplicates via ContentHash
+        await compose.SaveAsync(stackName, v2Yaml, CancellationToken.None, ActorKind.WebUi, "alice", "save");
+        var histAfterDup = await compose.ListYamlHistoryAsync(stackName);
+        Assert(histAfterDup.Count == 2, $"Identical YAML save must not add duplicate revision, got {histAfterDup.Count}");
+
+        // 3. External on-disk modification before SaveAsync captures external snapshot
+        await File.WriteAllTextAsync(compose.ComposePath(stackName), sshYaml);
+        await compose.SaveAsync(stackName, v3Yaml, CancellationToken.None, ActorKind.Mcp, "bot-key", "save");
+        var histAfterExt = await compose.ListYamlHistoryAsync(stackName);
+        Assert(histAfterExt.Count == 4, $"Expected external + save (4 revisions total), got {histAfterExt.Count}");
+        var revExternal = histAfterExt.First(r => r.Version == 3);
+        Assert(revExternal.Source == "external" && revExternal.Actor == ActorKind.Cli && revExternal.YamlContent == sshYaml,
+            $"Expected v3 external capture, got source={revExternal.Source}, actor={revExternal.Actor}");
+
+        // 4. Restore back to v1 writes disk, records 'restore' revision, and preserves history
+        var (_, restoredFrom, currentRev) = await compose.RestoreYamlRevisionAsync(
+            stackName, revBaseline.Id, ActorKind.WebUi, "alice", CancellationToken.None);
+        Assert(restoredFrom.Id == revBaseline.Id, "RestoredFrom must match target v1");
+        Assert(await File.ReadAllTextAsync(compose.ComposePath(stackName)) == v1Yaml,
+            "On-disk compose.yaml must match restored v1");
+        Assert(currentRev is not null && currentRev.Source == "restore" && currentRev.ChangeNote == "Restored from v1",
+            $"Expected restore revision metadata, got source={currentRev?.Source}, note={currentRev?.ChangeNote}");
+        Assert((await compose.ListYamlHistoryAsync(stackName)).Count == 5, "Restore must append v5 without dropping history");
+
+        // 5. Cross-stack isolation & path traversal guards
+        await compose.SaveAsync(otherStack, v1Yaml, CancellationToken.None, ActorKind.WebUi, "bob");
+        Assert(await compose.GetYamlRevisionAsync(otherStack, revBaseline.Id) is null,
+            "Cross-stack GetYamlRevisionAsync must return null");
+        Assert(!await compose.DeleteYamlRevisionAsync(otherStack, revBaseline.Id),
+            "Cross-stack DeleteYamlRevisionAsync must return false");
+        await AssertThrowsAsync<ArgumentException>(
+            () => compose.ListYamlHistoryAsync("../escape"),
+            "Path-traversal stack name must throw ArgumentException");
+
+        // 6. Delete single history item
+        var deletedOne = await compose.DeleteYamlRevisionAsync(stackName, revExternal.Id);
+        Assert(deletedOne, "DeleteYamlRevisionAsync must return true for owned revision");
+        var afterSingleDelete = await compose.ListYamlHistoryAsync(stackName);
+        Assert(afterSingleDelete.Count == 4 && afterSingleDelete.All(r => r.Id != revExternal.Id),
+            "Single deleted item must be removed while other revisions remain");
+
+        // 7. Clear remaining history items
+        var cleared = await compose.ClearYamlHistoryAsync(stackName);
+        Assert(cleared == 4 && (await compose.ListYamlHistoryAsync(stackName)).Count == 0,
+            $"ClearYamlHistoryAsync must remove remaining 4 revisions, cleared={cleared}");
+
+        // 8. AuditLogEnricher category, titles & warning severity
+        Assert(AuditLogEnricher.CategorizeAction("stack.yaml.restore") == "Stacks", "stack.yaml.restore must categorize as Stacks");
+        var eRestore = AuditLogEnricher.Enrich(new AuditLog { Action = "stack.yaml.restore", Target = stackName, Success = true });
+        var eDel = AuditLogEnricher.Enrich(new AuditLog { Action = "stack.yaml.history.delete", Target = stackName, Success = true });
+        var eClear = AuditLogEnricher.Enrich(new AuditLog { Action = "stack.yaml.history.clear", Target = stackName, Success = true });
+        Assert(eRestore.Title == "Stack YAML restored" && eRestore.Severity == "warning",
+            $"Unexpected restore audit enrichment: {eRestore.Title}/{eRestore.Severity}");
+        Assert(eDel.Title == "Stack YAML history item deleted" && eDel.Severity == "warning",
+            $"Unexpected delete audit enrichment: {eDel.Title}/{eDel.Severity}");
+        Assert(eClear.Title == "Stack YAML history cleared" && eClear.Severity == "warning",
+            $"Unexpected clear audit enrichment: {eClear.Title}/{eClear.Severity}");
+    });
+
+    // 54. Vault self-container mount translation, non-root POSIX perms, stale mount detection & agent URL routing
+    await TestAsync("54. Vault mount translation, non-root permissions, stale mount detection and agent URL routing", async () =>
+    {
+        const string hostDataPath = "/srv/dockmanager/data";
+        var mat54 = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+        mat54.SetHostMounts(new[]
+        {
+            new ContainerHostMount("bind", hostDataPath, EhConstants.DataDir, true),
+            new ContainerHostMount("bind", "/", "/host", false)
+        }, inContainerOverride: true);
+
+        Assert(mat54.IsRunningInContainer && mat54.HasHostMountInfo && mat54.IsHostMapped,
+            "VaultTmpfsMaterializer must report container mode, mount table, and host-mapped fallback");
+
+        var expectedHostRoot = Path.Combine(hostDataPath, ".run-secrets");
+        Assert(mat54.HostSecretsRoot == expectedHostRoot,
+            $"Expected HostSecretsRoot '{expectedHostRoot}', got '{mat54.HostSecretsRoot}'");
+
+        var stack54 = "v54-" + Guid.NewGuid().ToString("N")[..6];
+        try
+        {
+            var res54 = mat54.MaterializeService(
+                stack54,
+                "ws",
+                new[]
+                {
+                    new MaterializedSecretFile("api_key", "secret-val"),
+                    new MaterializedSecretFile("priv_key", "priv-val", FileMode: "0400")
+                },
+                new[] { new EnvBridgeMapping("API_KEY", "api_key") });
+
+            var expectedHostSvc = Path.Combine(expectedHostRoot, stack54, "ws");
+            Assert(res54.HostServiceDir == expectedHostSvc,
+                $"Expected HostServiceDir '{expectedHostSvc}', got '{res54.HostServiceDir}'");
+            Assert(res54.BindSpecs.Count >= 1 && res54.BindSpecs[0] == $"{expectedHostSvc}:/run/secrets:ro",
+                $"Expected bind spec '{expectedHostSvc}:/run/secrets:ro', got '{string.Join(", ", res54.BindSpecs)}'");
+            Assert(File.Exists(Path.Combine(res54.ServiceDir, ".vault-exec.sh")), ".vault-exec.sh missing");
+            Assert(File.ReadAllText(Path.Combine(res54.ServiceDir, ".vault-exec.sh")).Contains("if [ -r \"$MAP\" ]; then"),
+                ".vault-exec.sh must check map readability");
+            Assert(File.ReadAllText(Path.Combine(res54.ServiceDir, ".bridge-map.env")).Contains("API_KEY=api_key\n"),
+                ".bridge-map.env mapping missing");
+            Assert(File.Exists(Path.Combine(res54.ServiceDir, ".bridge-map.json")), ".bridge-map.json missing");
+            Assert(File.ReadAllText(Path.Combine(res54.ServiceDir, "api_key")) == "secret-val",
+                "Secret symlink content mismatch");
+
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode dir755 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                    | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+                const UnixFileMode file444 = UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+                const UnixFileMode script555 = UnixFileMode.UserRead | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                    | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+                var stackDir54 = Path.Combine(mat54.SecretsRoot, stack54);
+                var versionDir54 = Directory.EnumerateDirectories(res54.ServiceDir, "..v*").Single();
+                Assert(File.GetUnixFileMode(stackDir54) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute),
+                    $"Stack dir should be 0700, got {File.GetUnixFileMode(stackDir54)}");
+                Assert(File.GetUnixFileMode(res54.ServiceDir) == dir755,
+                    $"Service dir should be 0755 for non-root containers, got {File.GetUnixFileMode(res54.ServiceDir)}");
+                Assert(File.GetUnixFileMode(versionDir54) == dir755,
+                    $"Version dir should be 0755 for non-root containers, got {File.GetUnixFileMode(versionDir54)}");
+                Assert(File.GetUnixFileMode(Path.Combine(versionDir54, ".vault-exec.sh")) == script555,
+                    $"Bridge script should be 0555, got {File.GetUnixFileMode(Path.Combine(versionDir54, ".vault-exec.sh"))}");
+                Assert(File.GetUnixFileMode(Path.Combine(versionDir54, ".bridge-map.env")) == file444,
+                    $"Bridge env map should be 0444, got {File.GetUnixFileMode(Path.Combine(versionDir54, ".bridge-map.env"))}");
+                Assert(File.GetUnixFileMode(Path.Combine(versionDir54, ".bridge-map.json")) == file444,
+                    $"Bridge json map should be 0444, got {File.GetUnixFileMode(Path.Combine(versionDir54, ".bridge-map.json"))}");
+                Assert(File.GetUnixFileMode(Path.Combine(versionDir54, "api_key")) == file444,
+                    $"Default secret file should be 0444, got {File.GetUnixFileMode(Path.Combine(versionDir54, "api_key"))}");
+                Assert(File.GetUnixFileMode(Path.Combine(versionDir54, "priv_key")) == UnixFileMode.UserRead,
+                    $"Explicit 0400 secret mode must be honored, got {File.GetUnixFileMode(Path.Combine(versionDir54, "priv_key"))}");
+            }
+
+            var matUnmapped = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+            matUnmapped.SetHostMounts(Array.Empty<ContainerHostMount>(), inContainerOverride: true);
+            Assert(!matUnmapped.IsHostMapped, "Unmapped container must report IsHostMapped == false");
+            AssertThrows<InvalidOperationException>(
+                () => matUnmapped.MaterializeService(stack54, "ws", new[] { new MaterializedSecretFile("k", "v") }),
+                "MaterializeService must fail clearly when container storage has no host bind mount");
+
+            var svc54 = new ComposeService
+            {
+                Name = "ws",
+                ExtraSecretBinds = new List<string> { $"{res54.HostServiceDir}:/run/secrets:ro" },
+                OverrideEntrypoint = new List<string> { "/bin/sh", "/run/secrets/.vault-exec.sh" }
+            };
+
+            using var okDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                HostConfig = new { Binds = new[] { $"{res54.HostServiceDir}:/run/secrets:ro" } },
+                Mounts = new[] { new { Source = res54.HostServiceDir, Destination = "/run/secrets" } },
+                Config = new { Entrypoint = new[] { "/bin/sh", "/run/secrets/.vault-exec.sh" } }
+            }));
+            Assert(ComposeStackService.ExistingContainerMatchesVaultRuntime(okDoc.RootElement, svc54),
+                "Matching Vault mounts and entrypoint must validate cleanly");
+
+            using var staleMountDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                HostConfig = new { Binds = new[] { $"/data/.run-secrets/{stack54}/ws:/run/secrets:ro" } },
+                Mounts = new[] { new { Source = $"/data/.run-secrets/{stack54}/ws", Destination = "/run/secrets" } },
+                Config = new { Entrypoint = new[] { "/bin/sh", "/run/secrets/.vault-exec.sh" } }
+            }));
+            Assert(!ComposeStackService.ExistingContainerMatchesVaultRuntime(staleMountDoc.RootElement, svc54),
+                "Stale unmapped /data/.run-secrets bind mount must force recreation");
+
+            using var missingMountDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                HostConfig = new { Binds = Array.Empty<string>() },
+                Mounts = Array.Empty<object>(),
+                Config = new { Entrypoint = new[] { "/bin/sh", "/run/secrets/.vault-exec.sh" } }
+            }));
+            Assert(!ComposeStackService.ExistingContainerMatchesVaultRuntime(missingMountDoc.RootElement, svc54),
+                "Missing /run/secrets bind mount must force recreation");
+
+            using var badEntryDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                HostConfig = new { Binds = new[] { $"{res54.HostServiceDir}:/run/secrets:ro" } },
+                Mounts = new[] { new { Source = res54.HostServiceDir, Destination = "/run/secrets" } },
+                Config = new { Entrypoint = new[] { "node", "server.js" } }
+            }));
+            Assert(!ComposeStackService.ExistingContainerMatchesVaultRuntime(badEntryDoc.RootElement, svc54),
+                "Mismatched container Entrypoint must force recreation");
+
+            Assert(DockerSocketClient.FormatApiUrl("v1.45", "/agent/secrets/sync") == "/agent/secrets/sync",
+                "/agent/secrets/sync must not be prefixed with Docker API version");
+            Assert(DockerSocketClient.FormatApiUrl("v1.45", "/agent/secrets/eufy") == "/agent/secrets/eufy",
+                "/agent/secrets/{stack} must not be prefixed with Docker API version");
+            Assert(DockerSocketClient.FormatApiUrl("v1.45", "/containers/json") == "/v1.45/containers/json",
+                "Regular Docker Engine paths must retain API version prefix");
+        }
+        finally
+        {
+            mat54.WipeStack(stack54);
+        }
+        await Task.CompletedTask;
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }
 finally
 {
     try { Directory.Delete(tempRoot, recursive: true); } catch { /* best effort cleanup */ }
+}
+
+sealed class StubLlmHttpHandler : HttpMessageHandler
+{
+    private readonly Queue<Func<string, string>> _responders = new();
+    public List<string> RequestBodies { get; } = new();
+
+    public void EnqueueJson(string responseJson) => _responders.Enqueue(_ => responseJson);
+
+    public void Reset()
+    {
+        _responders.Clear();
+        RequestBodies.Clear();
+    }
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var body = request.Content is not null
+            ? await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+            : string.Empty;
+        RequestBodies.Add(body);
+        var json = _responders.Count > 0
+            ? _responders.Dequeue()(body)
+            : """{"choices":[{"message":{"role":"assistant","content":"OK"}}]}""";
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+    }
+}
+
+sealed class StubLlmHttpClientFactory : IHttpClientFactory
+{
+    private readonly HttpMessageHandler _handler;
+    public StubLlmHttpClientFactory(HttpMessageHandler handler) => _handler = handler;
+    public HttpClient CreateClient(string name) => new HttpClient(_handler, disposeHandler: false);
 }

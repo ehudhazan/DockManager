@@ -4,7 +4,7 @@ title: Contextual AI assistant and smart recommendations
 description: How the built-in contextual AI assistant connects to 7 BYOK LLM providers securely via CryptoVault and pure-C# AWS SigV4, generates contextual recommendations, and runs read-only or user-confirmed MCP tools.
 tags: [ai, llm, bedrock, sigv4, recommendations, mcp, security, ssrf]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T15:27:30Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T20:49:24Z }
 sources:
   - id: llm-service
     resource: ../../src/eh.DockManager.Server/Ai/LlmAssistantService.cs
@@ -15,6 +15,9 @@ sources:
   - id: ai-drawer
     resource: ../../src/eh.DockManager.Client/src/components/AiAssistantDrawer.tsx
     title: Lazy-loaded AiAssistantDrawer UI
+  - id: ai-format
+    resource: ../../src/eh.DockManager.Client/src/components/aiMessageFormat.ts
+    title: Client AI protocol-tag sanitizer and Markdown AST parser
 ---
 
 # Supported BYOK LLM providers & storage security
@@ -71,16 +74,44 @@ A dedicated admin **AI & Guardrails** view (`#ai`, `Configure` group in `NAV`, r
 * **SQLite persistence & retention pruning:** Every `chat`, `confirm`, and provider `test` invocation persists an `AiTokenUsageRecord` into `AiUsageLogs` (`SqliteWalStore`) with user, provider, model, operation, active view, input/output/cached/total tokens, call counts, latency, and status/error. Startup and `audit.retentionDays` updates prune aged `AiUsageLogs` rows alongside `AuditLogs` via `PruneOldAiUsageAsync`.
 * **Report API, exports & UI:** Admin-only `GET /api/ai/usage` returns `AiUsageReportDto` (`?days`, `?user`, `?provider`, `?model`, `?limit`, `?offset`, `?format=csv|jsonl`) with continuous hourly (`<= 2d`) or daily (`> 2d`) zero-filled `TimeSeries`, UTC budget counters, `ByProvider`, `ByModel`, `ByUser`, `ByView`, filter `Facets`, paginated `Recent` records, and CSV (`dockmanager-ai-usage.csv`) / JSONL (`dockmanager-ai-usage.jsonl`) downloads rendered responsively across desktop tables and mobile stacked cards in `AiUsagePanel.tsx`.[^llm-service]
 
-# Page-aware tool execution & confirmation safety
+# Page-aware tool execution, protocol-tag resilience & Markdown UI
 
-* **Lazy-loaded drawer (`Ctrl/⌘+J`):** `AiAssistantDrawer.tsx` is code-split via `React.lazy` in
+* **Lazy-loaded drawer (`Ctrl/⌘+J`) & safe Markdown rendering:** `AiAssistantDrawer.tsx` is code-split via `React.lazy` in
   `App.tsx` and sends the user's current view, active host ID, stack/container/cluster target, and
-  tailored quick prompts (`CONTEXT_PROMPTS`).[^ai-drawer]
-* **Scoped tool calls:** Read-only MCP tools within the provider's configured `mcpScopeCap` and
-  `maxToolSteps` execute automatically so the assistant grounds answers in live state.
-* **Explicit write/delete approval:** Any write or destructive MCP tool invocation pauses execution
-  and returns a pending tool card to the browser; `POST /api/ai/chat/confirm` requires explicit user
-  approval (plus TOTP step-up when 2FA is active) and logs cleanly to `AuditLogs`.
+  tailored quick prompts (`CONTEXT_PROMPTS`). Assistant replies are rendered via the zero-dependency
+  `aiMessageFormat.ts` parser (`parseMarkdownBlocks`/`parseMarkdownInlines`) into native React elements
+  (headings, ordered/unordered lists, blockquotes, GFM tables, `http(s)`-only links, and copyable
+  fenced code blocks) while preserving snake_case identifiers (`list_vault_secrets`,
+  `eufy_security_ws`) and stripping any residual LLM protocol markup (`sanitizeAiDisplayText`). When
+  `AiChatResponse.StepLimitReached` is true, the drawer shows a subtle amber notice below the reply.[^ai-drawer][^ai-format]
+* **Prioritized context tools (`GetContextToolsAsync`):** The per-turn tool window selects up to **40**
+  scored MCP tools, including a dedicated `vault` view and boosted priority (`viewKeyTools`) for Vault
+  and stack/container diagnostic tools (`list_vault_secrets`, `sync_stack_secrets`,
+  `list_stack_secrets`, `list_container_files`, `read_container_file`, `get_container_logs`) on the
+  `stacks`, `containers`, `vault`, and `dashboard` views.[^llm-service]
+* **Inline XML tool-call recovery & protocol sanitization:** Models that fall back to inline tool or
+  reasoning tags inside `message.content` (such as OpenRouter/GLM `<tool_call>fn<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`,
+  Qwen/Hermes JSON-in-`<tool_call>`, `<function_calls><invoke name="..."><parameter name="...">`, and
+  `<think>`/`<thought>` blocks) are handled safely: `ParseInlineToolCalls` ignores `<think>` blocks,
+  coerces XML arguments strictly against the tool JSON schema while preserving `"string"` parameters,
+  and executes only tools present in `permittedTools`. `SanitizeAssistantReply` and
+  `ContainsToolMarkup` strip protocol tags from outgoing replies and incoming `assistant` history
+  turns without touching legitimate angle-bracket placeholders such as `<VAULT:...>` or `<host>`.
+  `InvokeOpenAiCompatibleAsync` also guards empty `choices` arrays and handles array `content` and
+  object `arguments`.[^llm-service]
+* **Tool-free step-cap finalization & deterministic fallback:** When `RunAgentLoopAsync` hits
+  `maxSteps` (or encounters unexecutable inline markup), `BuildFinalSummaryConversation` flattens
+  collected `tool` outputs into a strictly alternating `user`/`assistant` conversation with **zero**
+  `tools` definitions, `tool_calls`, or `role: "tool"` turns and appends `FINALIZATION MODE` instructions
+  so all 7 providers compose a clean Markdown diagnosis instead of emitting raw `<tool_call>` XML; if
+  a model still omits narrative prose, `BuildFallbackSummaryFromTrace` returns a structured summary
+  of completed tool checks and sets `StepLimitReached = true`.[^llm-service]
+* **Scoped tool calls & exact confirmation ID:** Read-only MCP tools within the provider's configured
+  `mcpScopeCap` and `maxToolSteps` execute automatically so the assistant grounds answers in live
+  state. Any write or destructive MCP tool invocation pauses execution, records the exact
+  `PendingExecution.ToolCallId` (fixing multi-tool batch confirmations where earlier read-only calls
+  ran in the same turn), and returns a pending tool card to the browser; `POST /api/ai/chat/confirm`
+  requires explicit user approval (plus TOTP step-up when 2FA is active) and logs cleanly to `AuditLogs`.[^llm-service]
 
 # Contextual recommendations (`RecommendationsEngine`)
 
@@ -98,3 +129,4 @@ one-click **"Ask AI"** hand-off.[^recommendations-engine]
 [^llm-service]: LlmAssistantService.cs — LlmAssistantService and AwsSigV4Signer
 [^recommendations-engine]: RecommendationsEngine.cs — Contextual RecommendationsEngine
 [^ai-drawer]: AiAssistantDrawer.tsx — Lazy-loaded AiAssistantDrawer UI
+[^ai-format]: aiMessageFormat.ts — Client AI protocol-tag sanitizer and Markdown AST parser

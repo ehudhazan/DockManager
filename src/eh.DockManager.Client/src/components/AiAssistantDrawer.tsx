@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
+import { parseMarkdownBlocks, sanitizeAiDisplayText, type MdBlock, type MdInline } from './aiMessageFormat';
 import type {
   AiGuardrailsConfig,
   AiInputMessage,
@@ -24,6 +25,189 @@ interface ChatTurn {
   pendingToolCall?: AiPendingToolCall | null;
   error?: string | null;
   usage?: AiTurnUsage | null;
+  stepLimitReached?: boolean;
+}
+
+function InlineList({ inlines }: { inlines: MdInline[] }) {
+  return (
+    <>
+      {inlines.map((node, idx) => {
+        switch (node.type) {
+          case 'code':
+            return (
+              <code
+                key={idx}
+                className="rounded bg-ink-950/85 px-1 py-0.5 font-mono text-[11px] text-accent break-all"
+              >
+                {node.text}
+              </code>
+            );
+          case 'bold':
+            return (
+              <strong key={idx} className="font-semibold text-slate-100">
+                <InlineList inlines={node.children} />
+              </strong>
+            );
+          case 'italic':
+            return (
+              <em key={idx} className="italic text-slate-200">
+                <InlineList inlines={node.children} />
+              </em>
+            );
+          case 'link':
+            return (
+              <a
+                key={idx}
+                href={node.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-accent underline underline-offset-2 hover:brightness-110 break-all"
+              >
+                {node.label}
+              </a>
+            );
+          default:
+            return <span key={idx}>{node.text}</span>;
+        }
+      })}
+    </>
+  );
+}
+
+function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard?.writeText(code);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      /* clipboard may be unavailable in insecure contexts */
+    }
+  };
+
+  return (
+    <div className="my-1.5 min-w-0 max-w-full overflow-hidden rounded-lg border border-ink-700 bg-ink-950/85">
+      <div className="flex items-center justify-between gap-2 border-b border-ink-800 bg-ink-900/80 px-2.5 py-1 text-[10px] text-slate-400">
+        <span className="truncate font-mono uppercase tracking-wide">{lang || 'code'}</span>
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          className="inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-slate-300 hover:bg-ink-800 hover:text-accent"
+        >
+          <Icon name={copied ? 'check' : 'copy'} className="h-3 w-3" />
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <pre className="overflow-x-auto p-2.5 font-mono text-[11px] leading-relaxed text-slate-200">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+function renderMdBlock(block: MdBlock, key: number) {
+  switch (block.type) {
+    case 'heading': {
+      const cls =
+        block.level <= 2
+          ? 'mt-2 first:mt-0 text-[13px] font-semibold text-slate-100'
+          : 'mt-1.5 first:mt-0 text-xs font-semibold text-slate-200';
+      return block.level <= 2 ? (
+        <h3 key={key} className={cls}>
+          <InlineList inlines={block.children} />
+        </h3>
+      ) : (
+        <h4 key={key} className={cls}>
+          <InlineList inlines={block.children} />
+        </h4>
+      );
+    }
+    case 'code':
+      return <CodeBlock key={key} lang={block.lang} code={block.code} />;
+    case 'hr':
+      return <hr key={key} className="my-1.5 border-ink-700" />;
+    case 'blockquote':
+      return (
+        <blockquote
+          key={key}
+          className="space-y-1 border-l-2 border-accent-soft/60 pl-2.5 text-slate-300"
+        >
+          {block.lines.map((line, li) => (
+            <div key={li}>
+              <InlineList inlines={line} />
+            </div>
+          ))}
+        </blockquote>
+      );
+    case 'ul':
+      return (
+        <ul key={key} className="list-disc space-y-1 pl-4">
+          {block.items.map((item, ii) => (
+            <li key={ii}>
+              <InlineList inlines={item} />
+            </li>
+          ))}
+        </ul>
+      );
+    case 'ol':
+      return (
+        <ol key={key} className="list-decimal space-y-1 pl-4">
+          {block.items.map((item, ii) => (
+            <li key={ii}>
+              <InlineList inlines={item} />
+            </li>
+          ))}
+        </ol>
+      );
+    case 'table':
+      return (
+        <div key={key} className="my-1.5 min-w-0 max-w-full overflow-x-auto rounded-lg border border-ink-700">
+          <table className="w-full border-collapse text-left text-[11px]">
+            <thead className="bg-ink-950/70 text-slate-300">
+              <tr>
+                {block.headers.map((hdr, hi) => (
+                  <th key={hi} className="border-b border-ink-700 px-2 py-1 font-semibold">
+                    <InlineList inlines={hdr} />
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {block.rows.map((row, ri) => (
+                <tr key={ri} className="border-b border-ink-800/70 last:border-b-0">
+                  {row.map((cell, ci) => (
+                    <td key={ci} className="px-2 py-1 align-top text-slate-200">
+                      <InlineList inlines={cell} />
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    default:
+      return (
+        <p key={key} className="leading-relaxed">
+          {block.lines.map((line, li) => (
+            <span key={li}>
+              {li > 0 && <br />}
+              <InlineList inlines={line} />
+            </span>
+          ))}
+        </p>
+      );
+  }
+}
+
+function AiMessageContent({ content }: { content: string }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
+  if (blocks.length === 0) {
+    return <span className="text-slate-400">(empty reply)</span>;
+  }
+  return <div className="min-w-0 space-y-1.5">{blocks.map((b, i) => renderMdBlock(b, i))}</div>;
 }
 
 const CONTEXT_PROMPTS: Record<string, string[]> = {
@@ -112,9 +296,12 @@ export function AiAssistantDrawer({
         content: trimmed
       };
       const historyPayload: AiInputMessage[] = [...turns, userTurn]
-        .filter((t) => t.content.trim().length > 0)
-        .slice(-16)
-        .map((t) => ({ role: t.role, content: t.content }));
+        .map((t) => ({
+          role: t.role,
+          content: t.role === 'assistant' ? sanitizeAiDisplayText(t.content) : t.content.trim()
+        }))
+        .filter((t) => t.content.length > 0)
+        .slice(-16);
 
       setTurns((prev) => [...prev, userTurn]);
       setDraft('');
@@ -125,18 +312,23 @@ export function AiAssistantDrawer({
           messages: historyPayload,
           context
         });
+        const cleanReply = sanitizeAiDisplayText(res.reply ?? '');
+        const content = res.ok
+          ? cleanReply || 'Completed checks, but no narrative summary was returned. Expand "MCP tools used" below for details.'
+          : res.error || cleanReply || 'AI request failed.';
         setTurns((prev) => [
           ...prev,
           {
             id: `${Date.now()}-a`,
             role: 'assistant',
-            content: res.reply || res.error || '(empty reply)',
+            content,
             provider: res.providerName,
             model: res.model,
             toolTrace: res.toolTrace,
             pendingToolCall: res.pendingToolCall,
             error: res.ok ? null : res.error,
-            usage: res.usage
+            usage: res.usage,
+            stepLimitReached: Boolean(res.stepLimitReached)
           }
         ]);
       } catch (err) {
@@ -163,17 +355,22 @@ export function AiAssistantDrawer({
     setConfirmBusy(true);
     try {
       const res = await api.aiConfirm(token, approved);
+      const cleanReply = sanitizeAiDisplayText(res.reply ?? '');
+      const content = res.ok
+        ? cleanReply || (approved ? 'Executed action.' : 'Cancelled action.')
+        : res.error || cleanReply || 'AI action confirmation failed.';
       setTurns((prev) =>
         prev.map((t) => (t.id === turnId ? { ...t, pendingToolCall: null } : t)).concat({
           id: `${Date.now()}-confirm`,
           role: 'assistant',
-          content: res.reply || res.error || (approved ? 'Executed action.' : 'Cancelled action.'),
+          content,
           provider: res.providerName,
           model: res.model,
           toolTrace: res.toolTrace,
           pendingToolCall: res.pendingToolCall,
           error: res.ok ? null : res.error,
-          usage: res.usage
+          usage: res.usage,
+          stepLimitReached: Boolean(res.stepLimitReached)
         })
       );
       if (approved && res.ok) notify('AI-proposed MCP action completed.', 'success');
@@ -347,16 +544,27 @@ export function AiAssistantDrawer({
               <div key={t.id} className={classNames('flex flex-col gap-1.5', t.role === 'user' ? 'items-end' : 'items-start')}>
                 <div
                   className={classNames(
-                    'max-w-[92%] rounded-xl border px-3 py-2 leading-relaxed whitespace-pre-wrap break-words',
+                    'min-w-0 max-w-[92%] rounded-xl border px-3 py-2 leading-relaxed break-words',
                     t.role === 'user'
-                      ? 'border-accent-soft/40 bg-accent-muted/35 text-slate-100'
+                      ? 'whitespace-pre-wrap border-accent-soft/40 bg-accent-muted/35 text-slate-100'
                       : t.error
-                        ? 'border-red-900/60 bg-red-950/40 text-red-200'
+                        ? 'whitespace-pre-wrap border-red-900/60 bg-red-950/40 text-red-200'
                         : 'border-ink-700 bg-ink-900/80 text-slate-200'
                   )}
                 >
-                  {t.content}
+                  {t.role === 'assistant' && !t.error ? (
+                    <AiMessageContent content={t.content} />
+                  ) : (
+                    t.content
+                  )}
                 </div>
+
+                {t.stepLimitReached && (
+                  <div className="inline-flex max-w-[92%] items-center gap-1.5 rounded-md border border-amber-800/60 bg-amber-950/40 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                    <Icon name="alertTriangle" className="h-3 w-3 shrink-0" />
+                    <span>Step limit reached · summary based on checks run so far</span>
+                  </div>
+                )}
 
                 {t.toolTrace && t.toolTrace.length > 0 && (
                   <details className="w-full max-w-[92%] rounded-lg border border-ink-700 bg-ink-900/50 px-2.5 py-1.5 text-[11px] text-slate-300">

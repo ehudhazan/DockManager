@@ -513,7 +513,7 @@ public sealed class SqliteWalStore
             DeliveryTier  INTEGER NOT NULL DEFAULT 0,
             TargetPath    TEXT NOT NULL,
             EnvVarName    TEXT,
-            FileMode      TEXT NOT NULL DEFAULT '0400',
+            FileMode      TEXT NOT NULL DEFAULT '0444',
             Uid           TEXT,
             Gid           TEXT,
             RotationHook  INTEGER NOT NULL DEFAULT 0,
@@ -545,6 +545,23 @@ public sealed class SqliteWalStore
         CREATE INDEX IF NOT EXISTS IX_VaultLeases_TokenHash ON VaultLeases(TokenHash);
         CREATE INDEX IF NOT EXISTS IX_VaultLeases_CertSerial ON VaultLeases(CertSerial);
         CREATE INDEX IF NOT EXISTS IX_VaultLeases_StackSvc ON VaultLeases(StackName, ServiceName);
+
+        CREATE TABLE IF NOT EXISTS StackYamlRevisions (
+            Id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            StackName    TEXT NOT NULL,
+            Version      INTEGER NOT NULL,
+            YamlContent  TEXT NOT NULL,
+            ContentHash  TEXT NOT NULL,
+            ServiceCount INTEGER NOT NULL DEFAULT 0,
+            ByteLength   INTEGER NOT NULL DEFAULT 0,
+            Actor        INTEGER NOT NULL DEFAULT 0,
+            ActorDetail  TEXT,
+            Source       TEXT NOT NULL DEFAULT 'save',
+            ChangeNote   TEXT,
+            CreatedAt    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS IX_StackYamlRev_Stack_Version
+            ON StackYamlRevisions(StackName, Version DESC, Id DESC);
         """;
 
     private static string Iso(DateTimeOffset v) => v.ToUniversalTime().ToString("O");
@@ -2510,7 +2527,7 @@ public sealed class SqliteWalStore
         DeliveryTier = (VaultDeliveryTier)I32(r, "DeliveryTier"),
         TargetPath = S(r, "TargetPath") ?? string.Empty,
         EnvVarName = S(r, "EnvVarName"),
-        FileMode = S(r, "FileMode") ?? "0400",
+        FileMode = S(r, "FileMode") ?? "0444",
         Uid = S(r, "Uid"),
         Gid = S(r, "Gid"),
         RotationHook = (VaultRotationHook)I32(r, "RotationHook"),
@@ -2653,6 +2670,102 @@ public sealed class SqliteWalStore
 
     public Task ClearAllVaultSecretsAsync(CancellationToken ct = default)
         => ExecAsync("DELETE FROM VaultSecrets", ct);
+
+    private static StackYamlRevision MapStackYamlRevision(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        StackName = S(r, "StackName") ?? string.Empty,
+        Version = I32(r, "Version"),
+        YamlContent = S(r, "YamlContent") ?? string.Empty,
+        ContentHash = S(r, "ContentHash") ?? string.Empty,
+        ServiceCount = I32(r, "ServiceCount"),
+        ByteLength = I32(r, "ByteLength"),
+        Actor = (ActorKind)I32(r, "Actor"),
+        ActorDetail = S(r, "ActorDetail"),
+        Source = S(r, "Source") ?? "save",
+        ChangeNote = S(r, "ChangeNote"),
+        CreatedAt = ParseIso(S(r, "CreatedAt"))
+    };
+
+    public async Task<StackYamlRevision> AddStackYamlRevisionAsync(StackYamlRevision rev, int maxKeep = 100,
+        CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var maxCmd = conn.CreateCommand();
+            maxCmd.Transaction = tx;
+            maxCmd.CommandText = "SELECT COALESCE(MAX(Version), 0) FROM StackYamlRevisions WHERE StackName=$s";
+            maxCmd.Parameters.AddWithValue("$s", rev.StackName);
+            var nextVersion = Convert.ToInt32(await maxCmd.ExecuteScalarAsync(ct).ConfigureAwait(false)) + 1;
+
+            await using var ins = conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText =
+                "INSERT INTO StackYamlRevisions(StackName, Version, YamlContent, ContentHash, ServiceCount, ByteLength, Actor, ActorDetail, Source, ChangeNote, CreatedAt) " +
+                "VALUES($s, $v, $y, $h, $sc, $bl, $ac, $ad, $src, $cn, $ca); SELECT last_insert_rowid();";
+            ins.Parameters.AddWithValue("$s", rev.StackName);
+            ins.Parameters.AddWithValue("$v", nextVersion);
+            ins.Parameters.AddWithValue("$y", rev.YamlContent);
+            ins.Parameters.AddWithValue("$h", rev.ContentHash);
+            ins.Parameters.AddWithValue("$sc", rev.ServiceCount);
+            ins.Parameters.AddWithValue("$bl", rev.ByteLength);
+            ins.Parameters.AddWithValue("$ac", (int)rev.Actor);
+            ins.Parameters.AddWithValue("$ad", (object?)rev.ActorDetail ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$src", rev.Source);
+            ins.Parameters.AddWithValue("$cn", (object?)rev.ChangeNote ?? DBNull.Value);
+            ins.Parameters.AddWithValue("$ca", Iso(rev.CreatedAt));
+            var id = Convert.ToInt64(await ins.ExecuteScalarAsync(ct).ConfigureAwait(false));
+
+            if (maxKeep > 0)
+            {
+                await using var prune = conn.CreateCommand();
+                prune.Transaction = tx;
+                prune.CommandText =
+                    "DELETE FROM StackYamlRevisions WHERE StackName=$s AND Id NOT IN " +
+                    "(SELECT Id FROM StackYamlRevisions WHERE StackName=$s ORDER BY Version DESC, Id DESC LIMIT $keep)";
+                prune.Parameters.AddWithValue("$s", rev.StackName);
+                prune.Parameters.AddWithValue("$keep", maxKeep);
+                await prune.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            rev.Id = id;
+            rev.Version = nextVersion;
+            return rev;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public Task<StackYamlRevision?> GetLatestStackYamlRevisionAsync(string stackName, CancellationToken ct = default)
+        => QuerySingleAsync(
+            "SELECT * FROM StackYamlRevisions WHERE StackName=$s ORDER BY Version DESC, Id DESC LIMIT 1",
+            MapStackYamlRevision, ct, ("$s", stackName));
+
+    public Task<List<StackYamlRevision>> ListStackYamlRevisionsAsync(string stackName, int limit = 100,
+        CancellationToken ct = default)
+        => QueryAsync(
+            "SELECT * FROM StackYamlRevisions WHERE StackName=$s ORDER BY Version DESC, Id DESC LIMIT $lim",
+            MapStackYamlRevision, ct, ("$s", stackName), ("$lim", Math.Clamp(limit, 1, 200)));
+
+    public Task<StackYamlRevision?> GetStackYamlRevisionByIdAsync(string stackName, long id, CancellationToken ct = default)
+        => QuerySingleAsync(
+            "SELECT * FROM StackYamlRevisions WHERE Id=$id AND StackName=$s",
+            MapStackYamlRevision, ct, ("$id", id), ("$s", stackName));
+
+    public async Task<bool> DeleteStackYamlRevisionAsync(string stackName, long id, CancellationToken ct = default)
+        => await ExecAsync(
+            "DELETE FROM StackYamlRevisions WHERE Id=$id AND StackName=$s",
+            ct, ("$id", id), ("$s", stackName)).ConfigureAwait(false) > 0;
+
+    public Task<int> DeleteAllStackYamlRevisionsAsync(string stackName, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM StackYamlRevisions WHERE StackName=$s", ct, ("$s", stackName));
 }
 
 public sealed record PersistedEvent(long Id, string Level, string Kind, ActorKind Actor, string? ActorDetail,

@@ -45,6 +45,9 @@ services:
       - "${EHDM_VAULT_PORT:-8444}:8444"
     volumes:
       # Shared RAM tmpfs for Tier-1 /run/secrets mounts (optional for remote agents; keep path identical inside & on host).
+      # For RAM-backed tmpfs secrets across reboots, create /run/ehdm-secrets owned by uid/gid 64198:
+      #   echo "d /run/ehdm-secrets 0755 64198 64198 -" | sudo tee /etc/tmpfiles.d/eh-dockmanager.conf && sudo systemd-tmpfiles --create
+      # Otherwise DockManager automatically falls back to /data/.run-secrets and translates it to the host's ./data/.run-secrets bind path.
       # To share host-visible paths when DockManager runs in Docker, mount:
       #   - /run/ehdm-secrets:/run/ehdm-secrets:rshared
       - ${EHDM_SECRETS_DIR:-/run/ehdm-secrets}:${EHDM_SECRETS_DIR:-/run/ehdm-secrets}:rw

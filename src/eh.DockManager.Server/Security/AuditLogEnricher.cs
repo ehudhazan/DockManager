@@ -76,6 +76,9 @@ public static class AuditLogEnricher
         ["stack.image.prune"] = ("Stack old image cleanup", "Evaluated and pruned old stack images beyond the rollback retention limit"),
         ["stack.deploy"] = ("Stack deploy", "Deployed or updated stack services from compose definition"),
         ["stack.save"] = ("Stack compose saved", "Saved Compose YAML/environment changes for stack"),
+        ["stack.yaml.restore"] = ("Stack YAML restored", "Restored Compose YAML from a previous change-history revision"),
+        ["stack.yaml.history.delete"] = ("Stack YAML history item deleted", "Deleted a saved Compose YAML change-history revision"),
+        ["stack.yaml.history.clear"] = ("Stack YAML history cleared", "Deleted all saved Compose YAML change-history revisions for stack"),
         ["stack.delete"] = ("Stack deleted", "Stopped and removed stack files and configuration"),
         ["stack.autoupdate.config"] = ("Stack auto-update policy saved", "Updated stack auto-update schedule, health-guard, and image retention policy"),
         ["stack.settings"] = ("Stack settings updated", "Updated stack startup delay configuration"),
@@ -350,7 +353,8 @@ public static class AuditLogEnricher
         if (!success) return "critical";
         var lower = action.ToLowerInvariant();
         if (lower.Contains(".delete") || lower.Contains(".remove") || lower.Contains(".rollback")
-            || lower.Contains(".prune") || lower == "system.restore" || lower.Contains(".revoke")
+            || lower.Contains(".prune") || lower.Contains(".clear") || lower == "stack.yaml.restore"
+            || lower == "system.restore" || lower.Contains(".revoke")
             || lower.Contains("_denied") || lower is "vault.kek.rotate" or "vault.ca.rotate"
                 or "vault.backup.export" or "vault.backup.restore" or "vault.seal")
             return "warning";

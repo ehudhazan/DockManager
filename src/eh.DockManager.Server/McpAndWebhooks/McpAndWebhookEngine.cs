@@ -534,7 +534,7 @@ public sealed class McpServer
                     if (!string.Equals(expectedRevision.Trim(), actualRevision, StringComparison.OrdinalIgnoreCase))
                         return Error(idNode, -32602, $"Conflict: stack '{name}' was modified concurrently (expectedRevision={expectedRevision}, actualRevision={actualRevision}).");
                 }
-                var doc = await _compose.SaveAsync(name, yaml, ct).ConfigureAwait(false);
+                var doc = await _compose.SaveAsync(name, yaml, ct, ActorKind.Mcp, key.Name, "save").ConfigureAwait(false);
                 var newRevision = ComputeContentRevision(yaml);
                 await Audit("stack.save", name, requestedHostId.HasValue ? $"host={requestedHostId.Value}" : null);
                 return TextResult(idNode, new JsonObject
@@ -782,9 +782,17 @@ public sealed class McpServer
                 }
                 switch (containerAction)
                 {
-                    case "start": await client.StartContainerAsync(id, ct).ConfigureAwait(false); break;
+                    case "start":
+                        if (OptionalService<Security.VaultService>() is { } vsStart)
+                            await vsStart.EnsureContainerMaterializedAsync(client, id, requestedHostId, ActorKind.Mcp, key.Name, ct).ConfigureAwait(false);
+                        await client.StartContainerAsync(id, ct).ConfigureAwait(false);
+                        break;
                     case "stop": await client.StopContainerAsync(id, 10, ct).ConfigureAwait(false); break;
-                    case "restart": await client.RestartContainerAsync(id, 10, ct).ConfigureAwait(false); break;
+                    case "restart":
+                        if (OptionalService<Security.VaultService>() is { } vsRestart)
+                            await vsRestart.EnsureContainerMaterializedAsync(client, id, requestedHostId, ActorKind.Mcp, key.Name, ct).ConfigureAwait(false);
+                        await client.RestartContainerAsync(id, 10, ct).ConfigureAwait(false);
+                        break;
                     case "remove": await client.RemoveContainerAsync(id, true, true, ct).ConfigureAwait(false); break;
                     case "pause": await client.PauseContainerAsync(id, ct).ConfigureAwait(false); break;
                     case "unpause": await client.UnpauseContainerAsync(id, ct).ConfigureAwait(false); break;
@@ -2160,7 +2168,7 @@ public sealed class McpServer
                 var yaml = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
                 var isNewStack = !_compose.ListStackNames().Contains(name, StringComparer.OrdinalIgnoreCase)
                     && await _store.GetStackAsync(name, ct).ConfigureAwait(false) is null;
-                await _compose.SaveAsync(name, yaml, ct).ConfigureAwait(false);
+                await _compose.SaveAsync(name, yaml, ct, ActorKind.Mcp, key.Name, "import", url).ConfigureAwait(false);
                 if (isNewStack)
                 {
                     await _store.UpsertStackAsync(new StackMeta

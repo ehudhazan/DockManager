@@ -242,6 +242,10 @@
     "POST /api/vault/v1/auth/unwrap": "Container runtime Tier-2 one-time wrapped token exchange (authenticated by wrapped token, not MCP).",
     "GET /api/vault/v1/secrets/bundle": "Container runtime Tier-2 mTLS/lease bundle pull (container identity only, excluded from MCP).",
     "GET /api/vault/v1/bundle": "Container runtime Tier-2 mTLS/lease bundle pull alias (container identity only, excluded from MCP).",
-    "GET /api/vault/v1/secrets/{name}": "Container runtime Tier-2 mTLS/lease secret fetch (container identity only, excluded from MCP)."
+    "GET /api/vault/v1/secrets/{name}": "Container runtime Tier-2 mTLS/lease secret fetch (container identity only, excluded from MCP).",
+    "GET /api/stacks/{name}/yaml-history": "Interactive browser Stack YAML change history timeline and diff inspector (excluded from MCP).",
+    "POST /api/stacks/{name}/yaml-history/{id:long}/restore": "Interactive browser Stack YAML revision restore in Stacks editor (excluded from MCP; MCP uses save_stack).",
+    "DELETE /api/stacks/{name}/yaml-history/{id:long}": "Stack YAML history item deletion is intentionally excluded from MCP by security policy (browser admin UI only).",
+    "DELETE /api/stacks/{name}/yaml-history": "Stack YAML history purge is intentionally excluded from MCP by security policy (browser admin UI with TOTP step-up)."
   }
 }

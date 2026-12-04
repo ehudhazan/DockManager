@@ -864,7 +864,7 @@ public sealed class VaultBinding
     public VaultDeliveryTier DeliveryTier { get; set; } = VaultDeliveryTier.Mount;
     public string TargetPath { get; set; } = string.Empty;
     public string? EnvVarName { get; set; }
-    public string FileMode { get; set; } = "0400";
+    public string FileMode { get; set; } = "0444";
     public string? Uid { get; set; }
     public string? Gid { get; set; }
     public VaultRotationHook RotationHook { get; set; } = VaultRotationHook.None;
@@ -1042,7 +1042,8 @@ public sealed record VaultStatusDto(
     int VaultPort,
     eh.DockManager.Server.Security.ServerCertificateInfo VaultTlsCertificate,
     VaultCaRotationStatusDto CaStatus,
-    VaultSettingsDto Settings);
+    VaultSettingsDto Settings,
+    bool SecretsDirHostMapped = true);
 
 public sealed record VaultSyncResult(
     bool Success,
@@ -1051,3 +1052,20 @@ public sealed record VaultSyncResult(
     int SyncedBindings,
     List<string> HooksExecuted,
     List<string> Warnings);
+
+/// <summary>Stored Compose YAML revision snapshot for stack change history and restore.</summary>
+public sealed class StackYamlRevision
+{
+    public long Id { get; set; }
+    public string StackName { get; set; } = string.Empty;
+    public int Version { get; set; }
+    public string YamlContent { get; set; } = string.Empty;
+    public string ContentHash { get; set; } = string.Empty;
+    public int ServiceCount { get; set; }
+    public int ByteLength { get; set; }
+    public ActorKind Actor { get; set; } = ActorKind.WebUi;
+    public string? ActorDetail { get; set; }
+    public string Source { get; set; } = "save"; // save | import | vault-migrate | restore | baseline | external
+    public string? ChangeNote { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+}

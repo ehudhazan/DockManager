@@ -13,6 +13,27 @@ using YamlDotNet.Serialization.NamingConventions;
 
 namespace eh.DockManager.Server.Stacks;
 
+/// <summary>Top-level compose <c>secrets:</c> entry.</summary>
+public sealed class ComposeTopLevelSecret
+{
+    public string Name { get; set; } = string.Empty;
+    public string? VaultRef { get; set; }
+    public string? File { get; set; }
+    public bool External { get; set; }
+    public string? ExternalName { get; set; }
+}
+
+/// <summary>Service-level compose <c>secrets:</c> reference.</summary>
+public sealed class ComposeServiceSecret
+{
+    public string Source { get; set; } = string.Empty;
+    public string? Target { get; set; }
+    public string? Uid { get; set; }
+    public string? Gid { get; set; }
+    public string? Mode { get; set; }
+    public string? EnvVarName { get; set; }
+}
+
 /// <summary>A single compose service definition.</summary>
 public sealed class ComposeService
 {
@@ -41,6 +62,13 @@ public sealed class ComposeService
     public Dictionary<string, string> Labels { get; set; } = new();
     public List<string> CapAdd { get; set; } = new();
     public List<string> CapDrop { get; set; } = new();
+    public List<ComposeServiceSecret> Secrets { get; set; } = new();
+    public string? VaultEnvBridge { get; set; }
+    public string? VaultPullAuth { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public List<string> ExtraSecretBinds { get; set; } = new();
+    [System.Text.Json.Serialization.JsonIgnore] public List<string>? OverrideEntrypoint { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public List<string>? OverrideCommand { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public Dictionary<string, string>? ExtraEnv { get; set; }
     public List<string> UnsupportedKeys { get; set; } = new();
     public string? HealthcheckTest { get; set; }
     public int? HealthcheckIntervalSeconds { get; set; }
@@ -56,12 +84,18 @@ public sealed class ComposeDocument
     public Dictionary<string, ComposeService> Services { get; set; } = new();
     public List<string> Networks { get; set; } = new();
     public List<string> Volumes { get; set; } = new();
+    public Dictionary<string, ComposeTopLevelSecret> Secrets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string RawYaml { get; set; } = string.Empty;
 
     public string ComputeHash()
     {
         using var sha = SHA256.Create();
         var canonical = new StringBuilder();
+        foreach (var sec in Secrets.Values.OrderBy(s => s.Name, StringComparer.Ordinal))
+        {
+            canonical.Append("SEC:").Append(sec.Name).Append('=').Append(sec.VaultRef ?? sec.File ?? sec.ExternalName)
+                .Append(':').Append(sec.External ? '1' : '0').Append('\n');
+        }
         foreach (var svc in Services.Values.OrderBy(s => s.Name, StringComparer.Ordinal))
         {
             canonical.Append(svc.Name).Append('|').Append(svc.Image).Append('|')
@@ -76,6 +110,9 @@ public sealed class ComposeDocument
                 .Append(svc.User).Append('|').Append(svc.WorkingDir).Append('|')
                 .Append(string.Join(',', svc.Environment.OrderBy(e => e.Key, StringComparer.Ordinal)
                     .Select(e => e.Key + "=" + e.Value))).Append('|')
+                .Append(string.Join(',', svc.Secrets.OrderBy(s => s.Source, StringComparer.Ordinal)
+                    .Select(s => $"{s.Source}:{s.Target}:{s.Mode}:{s.Uid}:{s.Gid}:{s.EnvVarName}"))).Append('|')
+                .Append(svc.VaultEnvBridge).Append('|').Append(svc.VaultPullAuth).Append('|')
                 .Append(svc.EntrypointArgs is not null ? string.Join('\0', svc.EntrypointArgs) : svc.Entrypoint).Append('|')
                 .Append(svc.CommandArgs is not null ? string.Join('\0', svc.CommandArgs) : svc.Command).Append('\n');
         }
@@ -128,7 +165,31 @@ public sealed class ComposeParser
 
         doc.Networks = TopLevelKeys(root, "networks");
         doc.Volumes = TopLevelKeys(root, "volumes");
+        doc.Secrets = ParseTopLevelSecrets(root);
         return doc;
+    }
+
+    private static Dictionary<string, ComposeTopLevelSecret> ParseTopLevelSecrets(Dictionary<object, object> root)
+    {
+        var result = new Dictionary<string, ComposeTopLevelSecret>(StringComparer.OrdinalIgnoreCase);
+        if (!root.TryGetValue("secrets", out var raw) || raw is not IDictionary<object, object> map)
+            return result;
+
+        foreach (var kv in map)
+        {
+            var name = kv.Key?.ToString()?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(name)) continue;
+            var entry = new ComposeTopLevelSecret { Name = name };
+            if (kv.Value is IDictionary<object, object> props)
+            {
+                if (props.TryGetValue("x-vault", out var xv)) entry.VaultRef = xv?.ToString()?.Trim();
+                if (props.TryGetValue("file", out var fp)) entry.File = fp?.ToString()?.Trim();
+                if (props.TryGetValue("external", out var ext)) entry.External = ParseBool(ext) ?? false;
+                if (props.TryGetValue("name", out var nm)) entry.ExternalName = nm?.ToString()?.Trim();
+            }
+            result[name] = entry;
+        }
+        return result;
     }
 
     private static List<string> TopLevelKeys(Dictionary<object, object> root, string key)
@@ -165,13 +226,51 @@ public sealed class ComposeParser
         return result;
     }
 
+    private static List<ComposeServiceSecret> ParseServiceSecrets(object? value)
+    {
+        var list = new List<ComposeServiceSecret>();
+        if (value is null) return list;
+        if (value is string single && !string.IsNullOrWhiteSpace(single))
+        {
+            list.Add(new ComposeServiceSecret { Source = single.Trim() });
+            return list;
+        }
+        if (value is not IEnumerable<object> items) return list;
+
+        foreach (var item in items)
+        {
+            if (item is IDictionary<object, object> m)
+            {
+                var src = m.TryGetValue("source", out var sVal) ? sVal?.ToString()?.Trim() : null;
+                if (string.IsNullOrWhiteSpace(src)) continue;
+                list.Add(new ComposeServiceSecret
+                {
+                    Source = src,
+                    Target = m.TryGetValue("target", out var tVal) ? tVal?.ToString()?.Trim() : null,
+                    Uid = m.TryGetValue("uid", out var uVal) ? uVal?.ToString()?.Trim() : null,
+                    Gid = m.TryGetValue("gid", out var gVal) ? gVal?.ToString()?.Trim() : null,
+                    Mode = m.TryGetValue("mode", out var mVal) ? mVal?.ToString()?.Trim() : null,
+                    EnvVarName = m.TryGetValue("x-vault-env", out var evVal) ? evVal?.ToString()?.Trim() : null
+                });
+            }
+            else
+            {
+                var str = item?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(str))
+                    list.Add(new ComposeServiceSecret { Source = str });
+            }
+        }
+        return list;
+    }
+
     /// <summary>Service keys actively applied by DockManager's compose deploy engine.</summary>
     public static readonly HashSet<string> AppliedServiceKeys = new(StringComparer.Ordinal)
     {
         "image", "build", "container_name", "restart", "network_mode", "platform",
         "user", "working_dir", "privileged", "entrypoint", "command",
         "ports", "volumes", "devices", "device_cgroup_rules", "networks",
-        "depends_on", "env_file", "cap_add", "cap_drop", "environment", "labels", "healthcheck"
+        "depends_on", "env_file", "cap_add", "cap_drop", "environment", "labels", "healthcheck",
+        "secrets"
     };
 
     private static ComposeService MapService(string name, Dictionary<object, object> map)
@@ -229,6 +328,9 @@ public sealed class ComposeParser
         svc.CapDrop = StringList(Get("cap_drop"));
         svc.Environment = KeyValues(Get("environment"));
         svc.Labels = KeyValues(Get("labels"));
+        svc.Secrets = ParseServiceSecrets(Get("secrets"));
+        svc.VaultEnvBridge = Get("x-vault-env-bridge")?.ToString()?.Trim();
+        svc.VaultPullAuth = Get("x-vault-pull")?.ToString()?.Trim();
 
         foreach (var k in map.Keys)
         {
@@ -372,11 +474,42 @@ public sealed class ComposeParser
             if (svc.DependsOn.Count > 0) map["depends_on"] = svc.DependsOn;
             if (!string.IsNullOrEmpty(svc.Command)) map["command"] = svc.Command!;
             if (svc.Privileged == true) map["privileged"] = true;
+            if (svc.Secrets.Count > 0)
+            {
+                map["secrets"] = svc.Secrets.Select(s =>
+                    string.IsNullOrWhiteSpace(s.Target) && string.IsNullOrWhiteSpace(s.Mode)
+                        && string.IsNullOrWhiteSpace(s.Uid) && string.IsNullOrWhiteSpace(s.Gid)
+                        && string.IsNullOrWhiteSpace(s.EnvVarName)
+                    ? (object)s.Source
+                    : new Dictionary<string, object>
+                    {
+                        ["source"] = s.Source,
+                        ["target"] = s.Target ?? s.Source
+                    }).ToList();
+            }
+            if (!string.IsNullOrWhiteSpace(svc.VaultEnvBridge))
+                map["x-vault-env-bridge"] = svc.VaultEnvBridge!;
+            if (!string.IsNullOrWhiteSpace(svc.VaultPullAuth))
+                map["x-vault-pull"] = svc.VaultPullAuth!;
             services[svc.Name] = map;
         }
         var root = new Dictionary<string, object> { ["name"] = doc.Name, ["services"] = services };
         if (doc.Networks.Count > 0)
             root["networks"] = doc.Networks.ToDictionary(n => n, _ => (object)new Dictionary<string, object>());
+        if (doc.Secrets.Count > 0)
+        {
+            root["secrets"] = doc.Secrets.ToDictionary(
+                kv => kv.Key,
+                kv =>
+                {
+                    var m = new Dictionary<string, object>();
+                    if (!string.IsNullOrWhiteSpace(kv.Value.VaultRef)) m["x-vault"] = kv.Value.VaultRef!;
+                    else if (!string.IsNullOrWhiteSpace(kv.Value.File)) m["file"] = kv.Value.File!;
+                    else if (kv.Value.External) m["external"] = true;
+                    if (!string.IsNullOrWhiteSpace(kv.Value.ExternalName)) m["name"] = kv.Value.ExternalName!;
+                    return (object)m;
+                });
+        }
         return new SerializerBuilder().WithNamingConvention(NullNamingConvention.Instance).Build().Serialize(root);
     }
 }
@@ -431,18 +564,22 @@ public sealed class ComposeStackService
     private readonly CryptoVault _vault;
     private readonly ComposeParser _parser;
     private readonly ILogger<ComposeStackService> _log;
+    private readonly VaultService? _vaultService;
     private readonly string _stacksDir;
 
     public ComposeStackService(SqliteWalStore store, DockerClientFactory docker, CryptoVault vault,
-        ComposeParser parser, ILogger<ComposeStackService> log)
+        ComposeParser parser, ILogger<ComposeStackService> log, VaultService? vaultService = null)
     {
         _store = store;
         _docker = docker;
         _vault = vault;
         _parser = parser;
         _log = log;
+        _vaultService = vaultService;
         _stacksDir = EhConstants.StacksDir;
         Directory.CreateDirectory(_stacksDir);
+        _vaultService?.RegisterStackRecreateHandler((stack, actor, detail, hostId, ct) =>
+            DeployAsync(stack, actor, detail, forceRecreate: true, hostId: hostId, ct: ct));
     }
 
     private static readonly Regex SafeStackNameRegex = new("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", RegexOptions.Compiled);
@@ -513,6 +650,11 @@ public sealed class ComposeStackService
     public async Task DeleteAsync(string name, CancellationToken ct = default)
     {
         name = ValidateStackName(name);
+        if (_vaultService is not null)
+        {
+            await _vaultService.CleanupStackRuntimeAsync(name, null, ct).ConfigureAwait(false);
+            await _store.DeleteVaultBindingsForStackAsync(name, ct).ConfigureAwait(false);
+        }
         var dir = StackDirectory(name);
         if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         await _store.DeleteStackAsync(name, ct).ConfigureAwait(false);
@@ -554,20 +696,44 @@ public sealed class ComposeStackService
         return trimmed;
     }
 
-    public Task SetSecretAsync(string secretName, string plaintext, CancellationToken ct = default)
-        => _store.SetConfigAsync("secret:" + ValidateSecretName(secretName), _vault.EncryptString(plaintext), ct);
+    public async Task SetSecretAsync(string secretName, string plaintext, CancellationToken ct = default)
+    {
+        var clean = ValidateSecretName(secretName);
+        if (_vaultService is not null)
+        {
+            await _vaultService.SetSimpleSecretAsync(clean, plaintext, null, ct: ct).ConfigureAwait(false);
+            return;
+        }
+        await _store.SetConfigAsync("secret:" + clean, _vault.EncryptString(plaintext), ct).ConfigureAwait(false);
+    }
 
     /// <summary>Stores a secret scoped to one stack so target-limited keys cannot overwrite another stack's secrets.</summary>
-    public Task SetStackSecretAsync(string stackName, string secretName, string plaintext, CancellationToken ct = default)
+    public async Task SetStackSecretAsync(string stackName, string secretName, string plaintext, CancellationToken ct = default)
     {
         var valid = ValidateStackName(stackName);
-        return _store.SetConfigAsync($"secret:{valid}:{ValidateSecretName(secretName)}", _vault.EncryptString(plaintext), ct);
+        var clean = ValidateSecretName(secretName);
+        if (_vaultService is not null)
+        {
+            await _vaultService.SetSimpleSecretAsync(clean, plaintext, valid, ct: ct).ConfigureAwait(false);
+            return;
+        }
+        await _store.SetConfigAsync($"secret:{valid}:{clean}", _vault.EncryptString(plaintext), ct).ConfigureAwait(false);
     }
 
     /// <summary>Lists secret names and scopes (global vs stack-scoped) without reading or decrypting values.</summary>
     public async Task<List<StackSecretMeta>> ListSecretMetadataAsync(string? stackName = null, CancellationToken ct = default)
     {
         var filterStack = string.IsNullOrWhiteSpace(stackName) ? null : ValidateStackName(stackName);
+        if (_vaultService is not null)
+        {
+            var all = await _vaultService.ListSecretsAsync(ct: ct).ConfigureAwait(false);
+            return all
+                .Where(s => s.Scope == "global" || filterStack is null || string.Equals(s.StackName, filterStack, StringComparison.OrdinalIgnoreCase))
+                .Select(s => new StackSecretMeta(s.Name, s.Scope, s.StackName))
+                .OrderBy(s => s.Scope == "stack" ? 0 : 1)
+                .ThenBy(s => s.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
         var keys = await _store.ListConfigKeysByPrefixAsync("secret:", ct).ConfigureAwait(false);
         var list = new List<StackSecretMeta>();
         foreach (var key in keys)
@@ -595,6 +761,11 @@ public sealed class ComposeStackService
     public async Task<bool> DeleteSecretAsync(string secretName, string? stackName = null, CancellationToken ct = default)
     {
         var cleanName = ValidateSecretName(secretName);
+        if (_vaultService is not null)
+        {
+            var validStack = string.IsNullOrWhiteSpace(stackName) ? null : ValidateStackName(stackName);
+            return await _vaultService.DeleteSimpleSecretAsync(cleanName, validStack, ct: ct).ConfigureAwait(false);
+        }
         var key = !string.IsNullOrWhiteSpace(stackName)
             ? $"secret:{ValidateStackName(stackName)}:{cleanName}"
             : $"secret:{cleanName}";
@@ -605,6 +776,11 @@ public sealed class ComposeStackService
 
     public async Task<string?> GetSecretAsync(string secretName, CancellationToken ct = default, string? stackName = null)
     {
+        if (_vaultService is not null)
+        {
+            var validStack = string.IsNullOrWhiteSpace(stackName) ? null : ValidateStackName(stackName);
+            return await _vaultService.ResolvePlaintextByNameAsync(secretName, validStack, ct).ConfigureAwait(false);
+        }
         if (!string.IsNullOrWhiteSpace(stackName))
         {
             var scoped = await _store.GetConfigAsync($"secret:{ValidateStackName(stackName)}:{secretName}", ct)
@@ -810,15 +986,19 @@ public sealed class ComposeStackService
                 var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
 
                 string? imageId = null;
+                List<string>? imageEntrypoint = null;
+                List<string>? imageCmd = null;
                 if (!string.IsNullOrEmpty(service.Image))
                 {
                     var registry = await _store.GetRegistryForHostAsync(RegistryHost(service.Image), ct)
                         .ConfigureAwait(false);
                     await PullImageAsync(client, service.Image, registry, ct).ConfigureAwait(false);
                     using var inspected = await client.InspectImageAsync(service.Image, ct).ConfigureAwait(false);
-                    imageId = inspected.RootElement.ValueKind == JsonValueKind.Object
-                        ? inspected.RootElement.GetProperty("Id").GetString()
-                        : null;
+                    if (inspected.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        imageId = inspected.RootElement.TryGetProperty("Id", out var iidEl) ? iidEl.GetString() : null;
+                        (imageEntrypoint, imageCmd) = ExtractImageDefaults(inspected.RootElement);
+                    }
                 }
 
                 var matchingContainers = MatchServiceContainers(stackContainers, name, service);
@@ -870,6 +1050,8 @@ public sealed class ComposeStackService
                     }
                     else
                     {
+                        await PrepareServiceVaultSecretsAsync(doc, service, containerName, hostId,
+                            imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: false, ct).ConfigureAwait(false);
                         await client.StartContainerAsync(containerName, ct).ConfigureAwait(false);
                         started.Add(containerName);
                         continue;
@@ -894,6 +1076,9 @@ public sealed class ComposeStackService
                     await RemoveContainersCleanlyAsync(client, matchingContainers, ct).ConfigureAwait(false);
                     recreated.Add(containerName);
                 }
+
+                await PrepareServiceVaultSecretsAsync(doc, service, containerName, hostId,
+                    imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: true, ct).ConfigureAwait(false);
 
                 var createConfig = BuildCreateConfig(name, service, environment, configHash, actor, actorDetail);
                 await client.CreateContainerAsync(containerName, createConfig, ct).ConfigureAwait(false);
@@ -1008,6 +1193,11 @@ public sealed class ComposeStackService
             if (volume.StartsWith('.')) binds.Add(Path.GetFullPath(volume));
             else binds.Add(volume);
         }
+        foreach (var secretBind in service.ExtraSecretBinds)
+        {
+            if (!binds.Contains(secretBind, StringComparer.Ordinal))
+                binds.Add(secretBind);
+        }
 
         var devices = new List<Dictionary<string, string>>();
         foreach (var devSpec in service.Devices)
@@ -1033,21 +1223,32 @@ public sealed class ComposeStackService
         if (devices.Count > 0) hostConfig["Devices"] = devices;
         if (service.DeviceCgroupRules.Count > 0) hostConfig["DeviceCgroupRules"] = service.DeviceCgroupRules;
 
+        var mergedEnv = new Dictionary<string, string>(environment, StringComparer.Ordinal);
+        if (service.ExtraEnv is not null)
+        {
+            foreach (var kv in service.ExtraEnv)
+                mergedEnv[kv.Key] = kv.Value;
+        }
+
         var config = new Dictionary<string, object?>
         {
             ["Image"] = service.Image,
-            ["Env"] = environment.Select(kv => kv.Key + "=" + kv.Value).ToArray(),
+            ["Env"] = mergedEnv.Select(kv => kv.Key + "=" + kv.Value).ToArray(),
             ["Labels"] = labels,
             ["ExposedPorts"] = exposedPorts,
             ["Volumes"] = volumes,
             ["HostConfig"] = hostConfig
         };
-        if (service.CommandArgs is { Count: > 0 })
+        if (service.OverrideCommand is { Count: > 0 })
+            config["Cmd"] = service.OverrideCommand.ToArray();
+        else if (service.CommandArgs is { Count: > 0 })
             config["Cmd"] = service.CommandArgs.ToArray();
         else if (!string.IsNullOrEmpty(service.Command))
             config["Cmd"] = ShellSplit(service.Command).ToArray();
 
-        if (service.EntrypointArgs is { Count: > 0 })
+        if (service.OverrideEntrypoint is { Count: > 0 })
+            config["Entrypoint"] = service.OverrideEntrypoint.ToArray();
+        else if (service.EntrypointArgs is { Count: > 0 })
             config["Entrypoint"] = service.EntrypointArgs.ToArray();
         else if (!string.IsNullOrEmpty(service.Entrypoint))
             config["Entrypoint"] = ShellSplit(service.Entrypoint).ToArray();
@@ -1134,6 +1335,260 @@ public sealed class ComposeStackService
         return result;
     }
 
+    private static (List<string>? Entrypoint, List<string>? Cmd) ExtractImageDefaults(JsonElement imageRoot)
+    {
+        if (imageRoot.ValueKind != JsonValueKind.Object || !imageRoot.TryGetProperty("Config", out var cfg)
+            || cfg.ValueKind != JsonValueKind.Object)
+            return (null, null);
+
+        List<string>? ReadArray(string prop)
+        {
+            if (!cfg.TryGetProperty(prop, out var el) || el.ValueKind != JsonValueKind.Array) return null;
+            var items = new List<string>();
+            foreach (var item in el.EnumerateArray())
+            {
+                var s = item.GetString();
+                if (!string.IsNullOrEmpty(s)) items.Add(s);
+            }
+            return items.Count > 0 ? items : null;
+        }
+        return (ReadArray("Entrypoint"), ReadArray("Cmd"));
+    }
+
+    private async Task PrepareServiceVaultSecretsAsync(
+        ComposeDocument doc,
+        ComposeService service,
+        string containerName,
+        long? hostId,
+        List<string>? imageEntrypoint,
+        List<string>? imageCmd,
+        ActorKind actor,
+        string? actorDetail,
+        bool issuePullCredentials,
+        CancellationToken ct)
+    {
+        service.ExtraSecretBinds.Clear();
+        service.ExtraEnv = null;
+        service.OverrideEntrypoint = null;
+        service.OverrideCommand = null;
+
+        if (_vaultService is null) return;
+
+        var bridgePairs = ParseEnvBridgeMappings(service.VaultEnvBridge, service.Secrets);
+        if (service.Secrets.Count == 0 && bridgePairs.Count == 0 && string.IsNullOrWhiteSpace(service.VaultPullAuth))
+        {
+            await _store.DeleteVaultBindingsForServiceAsync(doc.Name, service.Name, ct).ConfigureAwait(false);
+            _vaultService.Materializer.WipeService(doc.Name, service.Name);
+            return;
+        }
+
+        if (_vaultService.IsSealed)
+            throw new VaultSealedException("Vault is sealed. Unseal the Vault before deploying services that consume Vault secrets.");
+
+        var effectiveSecrets = service.Secrets.Select(s => s).ToList();
+        foreach (var (_, secName) in bridgePairs)
+        {
+            if (!effectiveSecrets.Any(s => string.Equals(s.Source, secName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(s.Target, secName, StringComparison.OrdinalIgnoreCase)))
+            {
+                effectiveSecrets.Add(new ComposeServiceSecret { Source = secName });
+            }
+        }
+
+        var entries = new List<(VaultSecret Secret, VaultBinding Binding)>();
+        var allowedSecretIds = new List<long>();
+        var envBridge = new List<EnvBridgeMapping>();
+
+        await _store.DeleteVaultBindingsForServiceAsync(doc.Name, service.Name, ct).ConfigureAwait(false);
+
+        foreach (var sec in effectiveSecrets)
+        {
+            doc.Secrets.TryGetValue(sec.Source, out var topDef);
+            var lookupName = !string.IsNullOrWhiteSpace(topDef?.VaultRef) ? topDef!.VaultRef!
+                : !string.IsNullOrWhiteSpace(topDef?.ExternalName) ? topDef!.ExternalName!
+                : sec.Source;
+
+            var resolved = await _vaultService.ResolveSecretWithMetaAsync(lookupName, doc.Name, ct).ConfigureAwait(false);
+            if (resolved is null)
+            {
+                if (!string.IsNullOrWhiteSpace(topDef?.File))
+                {
+                    var stackRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(StackDirectory(doc.Name)));
+                    var hostFile = Path.GetFullPath(Path.Combine(stackRoot, topDef!.File!));
+                    if (hostFile.StartsWith(stackRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                        && File.Exists(hostFile))
+                    {
+                        var tgt = string.IsNullOrWhiteSpace(sec.Target)
+                            ? "/run/secrets/" + sec.Source
+                            : sec.Target!.StartsWith('/') ? VaultTmpfsMaterializer.ValidateCustomContainerPath(sec.Target!)
+                            : "/run/secrets/" + sec.Target!;
+                        service.ExtraSecretBinds.Add($"{hostFile}:{tgt}:ro");
+                        continue;
+                    }
+                }
+                throw new InvalidOperationException(
+                    $"Vault secret '{lookupName}' referenced by service '{service.Name}' in stack '{doc.Name}' was not found.");
+            }
+
+            var (secret, _, _) = resolved.Value;
+            allowedSecretIds.Add(secret.Id);
+
+            string targetPath;
+            if (string.IsNullOrWhiteSpace(sec.Target))
+                targetPath = "/run/secrets/" + sec.Source;
+            else if (sec.Target!.StartsWith('/'))
+                targetPath = VaultTmpfsMaterializer.ValidateCustomContainerPath(sec.Target!);
+            else
+                targetPath = "/run/secrets/" + sec.Target!;
+
+            var targetFileName = targetPath.StartsWith("/run/secrets/", StringComparison.Ordinal)
+                ? targetPath["/run/secrets/".Length..]
+                : Path.GetFileName(targetPath);
+
+            var explicitBridgeEnv = !string.IsNullOrWhiteSpace(sec.EnvVarName)
+                ? sec.EnvVarName
+                : bridgePairs.FirstOrDefault(p =>
+                    string.Equals(p.SecretName, sec.Source, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.SecretName, lookupName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.SecretName, targetFileName, StringComparison.OrdinalIgnoreCase)).EnvVar;
+
+            var tier = !string.IsNullOrWhiteSpace(explicitBridgeEnv) ? VaultDeliveryTier.EnvBridge
+                : !string.IsNullOrWhiteSpace(service.VaultPullAuth) ? VaultDeliveryTier.PullApi
+                : VaultDeliveryTier.Mount;
+
+            if (!string.IsNullOrWhiteSpace(explicitBridgeEnv))
+                envBridge.Add(new EnvBridgeMapping(explicitBridgeEnv!, targetFileName));
+
+            var binding = new VaultBinding
+            {
+                SecretId = secret.Id,
+                StackName = doc.Name,
+                ServiceName = service.Name,
+                DeliveryTier = tier,
+                TargetPath = targetPath,
+                EnvVarName = explicitBridgeEnv,
+                FileMode = string.IsNullOrWhiteSpace(sec.Mode) ? "0400" : sec.Mode!,
+                Uid = sec.Uid,
+                Gid = sec.Gid,
+                RotationHook = secret.DefaultHook
+            };
+            binding.Id = await _store.UpsertVaultBindingAsync(binding, ct).ConfigureAwait(false);
+            entries.Add((secret, binding));
+        }
+
+        MaterializedTlsBundle? tlsBundle = null;
+        if (!string.IsNullOrWhiteSpace(service.VaultPullAuth))
+        {
+            var vaultPort = int.TryParse(Environment.GetEnvironmentVariable("EHDM_VAULT_PORT"), out var vp) ? vp : 8444;
+            var vaultHost = Environment.GetEnvironmentVariable("EHDM_VAULT_HOST") is { Length: > 0 } vh
+                ? vh.Trim() : "vault.ehdm.internal";
+            var vaultUrl = $"https://{vaultHost}:{vaultPort}";
+
+            var authMode = service.VaultPullAuth!.Trim();
+            var useWrapped = authMode.Equals("wrapped-token", StringComparison.OrdinalIgnoreCase)
+                || authMode.Equals("wrapped", StringComparison.OrdinalIgnoreCase)
+                || authMode.Equals("token", StringComparison.OrdinalIgnoreCase);
+
+            if (issuePullCredentials)
+            {
+                service.ExtraEnv ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                service.ExtraEnv["VAULT_URL"] = vaultUrl;
+                service.ExtraEnv["VAULT_ADDR"] = vaultUrl;
+                if (useWrapped)
+                {
+                    var (_, wrappedToken) = await _vaultService.IssueWrappedTokenAsync(
+                        doc.Name, service.Name, containerName, allowedSecretIds, 30, ct).ConfigureAwait(false);
+                    service.ExtraEnv["VAULT_WRAPPED_TOKEN"] = wrappedToken;
+                }
+                else
+                {
+                    var (_, certPem, keyPem, caBundlePem) = await _vaultService.IssueMtlsLeaseAsync(
+                        doc.Name, service.Name, containerName, allowedSecretIds, 24, ct).ConfigureAwait(false);
+                    tlsBundle = new MaterializedTlsBundle(caBundlePem, certPem, keyPem);
+                    service.ExtraEnv["VAULT_CA_CERT"] = "/run/secrets/.tls/ca-bundle.pem";
+                    service.ExtraEnv["VAULT_CLIENT_CERT"] = "/run/secrets/.tls/client.crt";
+                    service.ExtraEnv["VAULT_CLIENT_KEY"] = "/run/secrets/.tls/client.key";
+                }
+            }
+            else if (!useWrapped)
+            {
+                var leases = await _store.GetVaultLeasesAsync(includeInactive: false, ct: ct).ConfigureAwait(false);
+                var activeMtls = leases.FirstOrDefault(l =>
+                    l.AuthType == VaultLeaseAuthType.MtlsCert
+                    && string.Equals(l.StackName, doc.Name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(l.ServiceName, service.Name, StringComparison.OrdinalIgnoreCase));
+                if (activeMtls is not null)
+                {
+                    var (_, certPem, keyPem, caBundlePem) = await _vaultService.IssueMtlsLeaseAsync(
+                        doc.Name, service.Name, containerName, allowedSecretIds, 24, ct).ConfigureAwait(false);
+                    tlsBundle = new MaterializedTlsBundle(caBundlePem, certPem, keyPem);
+                }
+            }
+        }
+
+        if (entries.Count > 0 || envBridge.Count > 0 || tlsBundle is not null)
+        {
+            var mat = await _vaultService.MaterializeServiceForDeployAsync(
+                doc.Name, service.Name, entries, envBridge, tlsBundle, hostId, actor, actorDetail, ct).ConfigureAwait(false);
+            if (mat is not null)
+            {
+                foreach (var b in mat.BindSpecs)
+                {
+                    if (!service.ExtraSecretBinds.Contains(b, StringComparer.Ordinal))
+                        service.ExtraSecretBinds.Add(b);
+                }
+            }
+        }
+
+        if (envBridge.Count > 0)
+        {
+            var origEntry = service.EntrypointArgs is { Count: > 0 } ? service.EntrypointArgs
+                : !string.IsNullOrWhiteSpace(service.Entrypoint) ? ShellSplit(service.Entrypoint)
+                : imageEntrypoint;
+            var origCmd = service.CommandArgs is { Count: > 0 } ? service.CommandArgs
+                : !string.IsNullOrWhiteSpace(service.Command) ? ShellSplit(service.Command)
+                : imageCmd;
+            var combined = new List<string>();
+            if (origEntry is not null) combined.AddRange(origEntry);
+            if (origCmd is not null) combined.AddRange(origCmd);
+            service.OverrideEntrypoint = new List<string> { "/bin/sh", "/run/secrets/.vault-exec.sh" };
+            service.OverrideCommand = combined.Count > 0 ? combined : null;
+        }
+    }
+
+    private static List<(string EnvVar, string SecretName)> ParseEnvBridgeMappings(
+        string? spec, List<ComposeServiceSecret> secrets)
+    {
+        var result = new List<(string EnvVar, string SecretName)>();
+        if (string.IsNullOrWhiteSpace(spec)) return result;
+        var trimmed = spec.Trim();
+        if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var s in secrets)
+            {
+                var baseName = string.IsNullOrWhiteSpace(s.Target) ? s.Source : Path.GetFileName(s.Target);
+                var env = Regex.Replace(baseName, "[^A-Za-z0-9_]", "_").ToUpperInvariant();
+                if (!string.IsNullOrEmpty(env))
+                    result.Add((env, s.Source));
+            }
+            return result;
+        }
+
+        foreach (var rawToken in trimmed.Split(new[] { ',', ';', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var token = rawToken.Trim();
+            if (token.Length == 0) continue;
+            var eq = token.IndexOf('=');
+            if (eq > 0 && eq < token.Length - 1)
+                result.Add((token[..eq].Trim(), token[(eq + 1)..].Trim()));
+            else
+                result.Add((Regex.Replace(token, "[^A-Za-z0-9_]", "_").ToUpperInvariant(), token));
+        }
+        return result;
+    }
+
     // ── Stack lifecycle ───────────────────────────────────────────────────
 
     private Task<DockerSocketClient> ResolveDockerAsync(long? hostId, CancellationToken ct)
@@ -1188,6 +1643,8 @@ public sealed class ComposeStackService
             try { await client.RemoveContainerAsync(containerName, true, true, ct).ConfigureAwait(false); }
             catch (DockerApiException ex) { _log.LogWarning(ex, "Could not remove {Container}.", containerName); }
         }
+        if (_vaultService is not null)
+            await _vaultService.CleanupStackRuntimeAsync(name, hostId, ct).ConfigureAwait(false);
         await UpdateStateAsync(name, StackState.Stopped, ct).ConfigureAwait(false);
     }
 
@@ -1604,6 +2061,17 @@ public sealed class ComposeStackService
                 if (service is null) continue;
 
                 service.Image = snapshot.PreviousImageId;
+                List<string>? imageEntrypoint = null;
+                List<string>? imageCmd = null;
+                if (!string.IsNullOrEmpty(service.Image))
+                {
+                    try
+                    {
+                        using var inspected = await client.InspectImageAsync(service.Image, ct).ConfigureAwait(false);
+                        (imageEntrypoint, imageCmd) = ExtractImageDefaults(inspected.RootElement);
+                    }
+                    catch { }
+                }
                 var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
                 var existingMatches = MatchServiceContainers(stackContainers, name, service);
                 if (existingMatches.Count > 0)
@@ -1613,6 +2081,9 @@ public sealed class ComposeStackService
                     try { await client.RemoveContainerAsync(snapshot.ContainerName, true, false, ct).ConfigureAwait(false); }
                     catch { }
                 }
+
+                await PrepareServiceVaultSecretsAsync(doc, service, snapshot.ContainerName, hostId,
+                    imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: true, ct).ConfigureAwait(false);
 
                 var config = BuildCreateConfig(name, service, environment,
                     doc.ComputeHash() + "-rollback", actor, actorDetail);
@@ -1811,6 +2282,30 @@ public sealed class K8sConverter
     public string ToYaml(ComposeDocument doc, string @namespace = "default")
     {
         var manifests = new List<Dictionary<string, object>>();
+        var referencedSecrets = new HashSet<string>(doc.Secrets.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (var service in doc.Services.Values)
+        {
+            foreach (var sec in service.Secrets)
+                referencedSecrets.Add(sec.Source);
+        }
+        if (referencedSecrets.Count > 0)
+        {
+            var stringData = referencedSecrets
+                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(s => s, s => $"<VAULT:{s}>");
+            manifests.Add(new Dictionary<string, object>
+            {
+                ["apiVersion"] = "v1",
+                ["kind"] = "Secret",
+                ["metadata"] = new Dictionary<string, object>
+                {
+                    ["name"] = $"{Sanitize(doc.Name)}-secrets",
+                    ["namespace"] = @namespace
+                },
+                ["type"] = "Opaque",
+                ["stringData"] = stringData
+            });
+        }
         foreach (var service in doc.Services.Values)
         {
             if (string.IsNullOrEmpty(service.Image)) continue;
@@ -1849,24 +2344,47 @@ public sealed class K8sConverter
         if (env.Count > 0) container["env"] = env;
         if (!string.IsNullOrEmpty(service.Command))
             container["command"] = ComposeStackService.ShellSplit(service.Command);
-        if (service.Volumes.Count > 0)
-            container["volumeMounts"] = service.Volumes
-                .Select((v, i) => new Dictionary<string, object>
-                {
-                    ["name"] = $"vol-{i}",
-                    ["mountPath"] = v.Contains(':') ? v.Split(':')[1] : v
-                }).ToList();
+        var volumeMounts = service.Volumes
+            .Select((v, i) => new Dictionary<string, object>
+            {
+                ["name"] = $"vol-{i}",
+                ["mountPath"] = v.Contains(':') ? v.Split(':')[1] : v
+            }).ToList();
+        if (service.Secrets.Count > 0)
+        {
+            volumeMounts.Add(new Dictionary<string, object>
+            {
+                ["name"] = "vault-secrets",
+                ["mountPath"] = "/run/secrets",
+                ["readOnly"] = true
+            });
+        }
+        if (volumeMounts.Count > 0)
+            container["volumeMounts"] = volumeMounts;
 
         var podSpec = new Dictionary<string, object>
         {
             ["containers"] = new List<object> { container }
         };
-        if (service.Volumes.Count > 0)
-            podSpec["volumes"] = service.Volumes.Select((v, i) => new Dictionary<string, object>
+        var podVolumes = service.Volumes.Select((v, i) => new Dictionary<string, object>
+        {
+            ["name"] = $"vol-{i}",
+            ["emptyDir"] = new Dictionary<string, object>()
+        }).ToList();
+        if (service.Secrets.Count > 0)
+        {
+            podVolumes.Add(new Dictionary<string, object>
             {
-                ["name"] = $"vol-{i}",
-                ["emptyDir"] = new Dictionary<string, object>()
-            }).ToList();
+                ["name"] = "vault-secrets",
+                ["secret"] = new Dictionary<string, object>
+                {
+                    ["secretName"] = $"{Sanitize(stack)}-secrets",
+                    ["defaultMode"] = 256
+                }
+            });
+        }
+        if (podVolumes.Count > 0)
+            podSpec["volumes"] = podVolumes;
 
         return new Dictionary<string, object>
         {
@@ -2209,17 +2727,34 @@ public sealed class StackRebootStartWorker : BackgroundService
 {
     private readonly SqliteWalStore _store;
     private readonly ComposeStackService _compose;
+    private readonly VaultService? _vaultService;
     private readonly ILogger<StackRebootStartWorker> _log;
 
-    public StackRebootStartWorker(SqliteWalStore store, ComposeStackService compose, ILogger<StackRebootStartWorker> log)
+    public StackRebootStartWorker(SqliteWalStore store, ComposeStackService compose, ILogger<StackRebootStartWorker> log,
+        VaultService? vaultService = null)
     {
         _store = store;
         _compose = compose;
         _log = log;
+        _vaultService = vaultService;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (_vaultService is not null && !_vaultService.IsSealed)
+        {
+            try
+            {
+                var synced = await _vaultService.RematerializeAllActiveStacksAsync(stoppingToken).ConfigureAwait(false);
+                if (synced > 0)
+                    _log.LogInformation("Boot-materialized RAM Vault secrets for {Count} stack(s).", synced);
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                _log.LogWarning(ex, "StackRebootStartWorker failed to boot-materialize Vault secrets.");
+            }
+        }
+
         List<StackMeta> stacks;
         try
         {

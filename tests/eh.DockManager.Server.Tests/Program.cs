@@ -697,7 +697,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 155, $"Expected 155 MCP tools after security policy + P8.13 + Rev5, got {tools.Count}");
+        Assert(tools.Count == 157, $"Expected 157 MCP tools after security policy + P8.13 + Rev5 + Vault, got {tools.Count}");
         foreach (var t in tools)
         {
             var name = t?["name"]?.GetValue<string>();
@@ -971,7 +971,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 155, $"Expected 155 MCP tools, got {tools.Count}");
+        Assert(tools.Count == 157, $"Expected 157 MCP tools, got {tools.Count}");
         var byName = tools.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!["description"]!.GetValue<string>());
         Assert(byName["get_settings"].Contains("get_system_settings", StringComparison.Ordinal), "get_settings description must clarify difference from get_system_settings");
         Assert(byName["get_system_settings"].Contains("get_settings", StringComparison.Ordinal), "get_system_settings description must clarify difference from get_settings");
@@ -1458,7 +1458,7 @@ try
             var listRes = await mcpP8.HandleAsync(listDoc.RootElement, callerKey, CancellationToken.None);
             var toolsArr = listRes!["result"]!["tools"]!.AsArray();
             var toolNames = toolsArr.Select(t => t!["name"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
-            Assert(toolsArr.Count == 155, $"Expected 155 MCP tools, got {toolsArr.Count}");
+            Assert(toolsArr.Count == 157, $"Expected 157 MCP tools, got {toolsArr.Count}");
             foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key", "clear_portal_app_logs" })
                 Assert(!toolNames.Contains(forbidden), $"Forbidden tool '{forbidden}' must not be exposed via MCP");
         }
@@ -1909,7 +1909,7 @@ try
             Kind = LlmProviderKind.Bedrock,
             Region = "us-east-1",
             AccessKeyId = "AKIAEXAMPLEKEY1234",
-            Model = "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            Model = "global.anthropic.claude-sonnet-5-5",
             EncryptedApiKey = vault.ProtectSecret("super-secret-api-key"),
             EncryptedSecretKey = vault.ProtectSecret("super-secret-aws-secret"),
             Enabled = true,
@@ -2237,6 +2237,364 @@ try
             $"Expected per-user daily budget rejection, got ok={budgetResp.Ok}, err={budgetResp.Error}");
 
         await aiSvc43.SaveGuardrailsAsync(new AiGuardrailsConfig());
+    });
+
+    // 44. AI live model parsing (all 7 providers), URL normalization, GET SigV4 signing & vault scope intersection
+    await TestAsync("44. AI model parsing (all 7 providers), URL normalization, GET SigV4 signing & vault scope intersection", async () =>
+    {
+        using var getReq = new HttpRequestMessage(HttpMethod.Get, "https://bedrock.us-east-1.amazonaws.com/foundation-models?byOutputModality=TEXT");
+        AwsSigV4Signer.SignRequest(
+            getReq,
+            Array.Empty<byte>(),
+            "us-east-1",
+            "bedrock",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            utcNowOverride: new DateTimeOffset(2026, 12, 4, 15, 0, 0, TimeSpan.Zero));
+        var getAuth = getReq.Headers.TryGetValues("Authorization", out var getVals) ? string.Join(", ", getVals) : "";
+        Assert(getAuth.Contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date", StringComparison.Ordinal)
+               && !getAuth.Contains("content-type", StringComparison.OrdinalIgnoreCase),
+            $"GET SigV4 request without content must omit content-type from SignedHeaders, got: {getAuth}");
+
+        Assert(LlmAssistantService.NormalizeAnthropicRootUrl("https://api.anthropic.com/v1/") == "https://api.anthropic.com",
+            "NormalizeAnthropicRootUrl must strip trailing /v1 so /v1/messages never duplicates");
+        Assert(LlmAssistantService.NormalizeGeminiRootUrl("https://generativelanguage.googleapis.com/v1beta/") == "https://generativelanguage.googleapis.com",
+            "NormalizeGeminiRootUrl must strip trailing /v1beta so /v1beta/models never duplicates");
+        Assert(LlmAssistantService.NormalizeOpenAiBaseUrl(LlmProviderKind.Ollama, "http://10.10.1.5:11434") == "http://10.10.1.5:11434/v1",
+            "NormalizeOpenAiBaseUrl for Ollama must append /v1 for chat completions");
+        Assert(LlmAssistantService.NormalizeOllamaRootUrl("http://10.10.1.5:11434/v1/") == "http://10.10.1.5:11434",
+            "NormalizeOllamaRootUrl must strip /v1 for native /api/tags");
+        Assert(LlmAssistantService.NormalizeBedrockControlBaseUrl("eu-west-1", "https://bedrock-runtime.eu-west-1.amazonaws.com") == "https://bedrock.eu-west-1.amazonaws.com",
+            "NormalizeBedrockControlBaseUrl must map bedrock-runtime.* to bedrock.*");
+
+        var openAiModels = LlmAssistantService.ParseModelList(LlmProviderKind.OpenAI,
+            """{"data":[{"id":"gpt-6.2-sol","owned_by":"openai"},{"id":"gpt-6.2-astra","owned_by":"openai"},{"id":"GPT-6.2-SOL","owned_by":"openai"}]}""");
+        Assert(openAiModels.Count == 2 && openAiModels.Any(m => m.Id == "gpt-6.2-sol" && m.OwnedBy == "openai"),
+            $"Expected deduplicated OpenAI models, got {openAiModels.Count}");
+
+        var anthropicModels = LlmAssistantService.ParseModelList(LlmProviderKind.Anthropic,
+            """{"data":[{"id":"claude-sonnet-5-5","display_name":"Claude Sonnet 5.5","created_at":"2026-09-10T00:00:00Z"}]}""");
+        Assert(anthropicModels.Count == 1 && anthropicModels[0].DisplayName == "Claude Sonnet 5.5" && anthropicModels[0].Details == "2026-09-10",
+            $"Unexpected Anthropic model parse: {JsonSerializer.Serialize(anthropicModels)}");
+
+        var geminiModels = LlmAssistantService.ParseModelList(LlmProviderKind.Gemini,
+            """{"models":[{"name":"models/gemini-3.8-flash","displayName":"Gemini 3.8 Flash","inputTokenLimit":1048576,"outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]},{"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]}]}""");
+        Assert(geminiModels.Count == 1 && geminiModels[0].Id == "gemini-3.8-flash" && geminiModels[0].ContextLength == 1048576,
+            $"Gemini parse must strip models/ prefix and filter non-generateContent models: {JsonSerializer.Serialize(geminiModels)}");
+
+        var openRouterModels = LlmAssistantService.ParseModelList(LlmProviderKind.OpenRouter,
+            """{"data":[{"id":"anthropic/claude-sonnet-5-5","name":"Anthropic: Claude Sonnet 5.5","context_length":1000000}]}""");
+        Assert(openRouterModels.Count == 1 && openRouterModels[0].ContextLength == 1000000 && openRouterModels[0].OwnedBy == "anthropic",
+            $"Unexpected OpenRouter model parse: {JsonSerializer.Serialize(openRouterModels)}");
+
+        var ollamaModels = LlmAssistantService.ParseModelList(LlmProviderKind.Ollama,
+            """{"models":[{"name":"llama3.2:latest","details":{"family":"llama","parameter_size":"3B","quantization_level":"Q4_K_M"}}]}""");
+        Assert(ollamaModels.Count == 1 && ollamaModels[0].Id == "llama3.2:latest" && (ollamaModels[0].Details?.Contains("3B") ?? false),
+            $"Unexpected Ollama model parse: {JsonSerializer.Serialize(ollamaModels)}");
+
+        var bedrockProfiles = LlmAssistantService.ParseModelList(LlmProviderKind.Bedrock,
+            """{"inferenceProfileSummaries":[{"inferenceProfileId":"global.anthropic.claude-sonnet-5-5","inferenceProfileName":"Global Claude Sonnet 5.5","type":"SYSTEM_DEFINED","status":"ACTIVE"},{"inferenceProfileId":"old.profile","status":"INACTIVE"}]}""",
+            isBedrockInferenceProfiles: true);
+        Assert(bedrockProfiles.Count == 1 && bedrockProfiles[0].Id == "global.anthropic.claude-sonnet-5-5",
+            $"Unexpected Bedrock inference profiles parse: {JsonSerializer.Serialize(bedrockProfiles)}");
+
+        var bedrockFm = LlmAssistantService.ParseModelList(LlmProviderKind.Bedrock,
+            """{"modelSummaries":[{"modelId":"anthropic.claude-sonnet-5-5","modelName":"Claude Sonnet 5.5","providerName":"Anthropic","inferenceTypesSupported":["ON_DEMAND"],"modelLifecycle":{"status":"ACTIVE"}},{"modelId":"anthropic.legacy","modelLifecycle":{"status":"LEGACY"}}]}""");
+        Assert(bedrockFm.Count == 1 && bedrockFm[0].Id == "anthropic.claude-sonnet-5-5" && bedrockFm[0].OwnedBy == "Anthropic",
+            $"Unexpected Bedrock foundation model parse: {JsonSerializer.Serialize(bedrockFm)}");
+
+        var httpFactory44 = new ServiceCollection().AddHttpClient().BuildServiceProvider().GetRequiredService<IHttpClientFactory>();
+        var proxyProvider44 = new DynamicProxyConfigProvider();
+        var portalCfg44 = new PortalProxyConfigurator(store, proxyProvider44, new ConfigurationBuilder().Build(),
+            loggerFactory.CreateLogger<PortalProxyConfigurator>(), dockerFactory);
+        var kube44 = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var notifier44 = new WebhookNotifier(store, httpFactory44, vault, loggerFactory.CreateLogger<WebhookNotifier>());
+        var wol44 = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp44 = new McpServer(compose, parser, new ComposeSchemaValidator(), dockerFactory,
+            kube44, store, portalCfg44, null!, certs, vault, notifier44, wol44, loggerFactory.CreateLogger<McpServer>());
+        var rbac44 = new RbacService(store);
+        var hostMetrics44 = new HostMetricsCollector(dockerFactory, store, notifier44, loggerFactory.CreateLogger<HostMetricsCollector>());
+        var selfUpdate44 = new SelfUpdateService(dockerFactory, store, loggerFactory.CreateLogger<SelfUpdateService>());
+        var rec44 = new RecommendationsEngine(store, compose, dockerFactory, hostMetrics44, selfUpdate44, certs);
+        var aiSvc44 = new LlmAssistantService(store, vault, httpFactory44, mcp44, rbac44, rec44, compose, hostMetrics44, selfUpdate44,
+            loggerFactory.CreateLogger<LlmAssistantService>());
+
+        var ssrfBlocked = await aiSvc44.ListModelsAsync(new AiProviderDraftSpec(
+            null, LlmProviderKind.LiteLLM, "http://169.254.169.254/latest", null, null, null, "key", null, null),
+            CancellationToken.None);
+        Assert(!ssrfBlocked.Ok && (ssrfBlocked.Error?.Contains("blocked", StringComparison.OrdinalIgnoreCase) ?? false),
+            $"ListModelsAsync must enforce SSRF guard, got: {ssrfBlocked.Error}");
+
+        var missingAntKey = await aiSvc44.ListModelsAsync(new AiProviderDraftSpec(
+            null, LlmProviderKind.Anthropic, null, null, null, null, null, null, null),
+            CancellationToken.None);
+        Assert(!missingAntKey.Ok && (missingAntKey.Error?.Contains("API Key", StringComparison.OrdinalIgnoreCase) ?? false),
+            $"Anthropic ListModelsAsync without API key must return actionable hint, got: {missingAntKey.Error}");
+
+        var missingBedrockCreds = await aiSvc44.ListModelsAsync(new AiProviderDraftSpec(
+            null, LlmProviderKind.Bedrock, null, null, "us-east-1", null, null, null, null),
+            CancellationToken.None);
+        Assert(!missingBedrockCreds.Ok && (missingBedrockCreds.Error?.Contains("Access Key", StringComparison.OrdinalIgnoreCase) ?? false),
+            $"Bedrock ListModelsAsync without creds must return actionable hint, got: {missingBedrockCreds.Error}");
+
+        var toolsCatalog = await aiSvc44.ListAvailableToolsAsync(CancellationToken.None);
+        Assert(toolsCatalog.Count >= 140 && toolsCatalog.Any(t => t.Name == "list_stacks" && !t.IsDestructive)
+               && toolsCatalog.Any(t => t.Name == "exec_command" && t.IsDestructive),
+            $"ListAvailableToolsAsync must expose full tool catalog with destructive flag, got {toolsCatalog.Count}");
+
+        var intersected = McpScopes.IntersectScopes(
+            McpScopes.Parse("vault:list+read+reveal+write;stack:write"),
+            McpScopes.Parse("vault:list+read+reveal;stack:read"));
+        Assert(intersected.Contains("vault:list+read+reveal", StringComparison.Ordinal)
+               && intersected.Contains("stack:list+read", StringComparison.Ordinal),
+            $"McpScopes.IntersectScopes must preserve vault reveal/backup actions, got: {intersected}");
+    });
+
+    // 45. Vault envelope crypto: DEK/KEK, KEK rotation, seal/unseal, passphrase blobs
+    await TestAsync("45. Vault envelope crypto, KEK rotation, seal/unseal and passphrase blob", async () =>
+    {
+        var v45 = new CryptoVault(Path.Combine(tempRoot, "v45.key"));
+        var vc = new VaultCryptoService(v45);
+        var (env, created) = vc.Initialize(null);
+        Assert(created && !vc.IsSealed && env.Algorithm == "AES-256-GCM", "Vault must initialize unsealed with AES-256-GCM");
+        var (wd, ev, sha, len) = vc.EncryptSecret("s3cr3t-value");
+        Assert(!ev.Contains("s3cr3t") && len == 12, "Ciphertext must not contain plaintext");
+        Assert(vc.DecryptSecret(wd, ev) == "s3cr3t-value", "Round trip decrypt failed");
+
+        var versions = new List<VaultSecretVersion> { new() { Id = 1, SecretId = 1, Version = 1, WrappedDek = wd, EncryptedValue = ev, ValueSha256 = sha } };
+        var (newEnv, newKek, updates) = vc.PrepareKekRotation(versions);
+        Assert(newEnv.KekId != env.KekId && updates.Count == 1, "Rotation must mint a new KEK id and re-wrap DEKs");
+        vc.CommitKekRotation(newEnv, newKek);
+        Assert(vc.DecryptSecret(updates[0].NewWrappedDek, ev) == "s3cr3t-value", "Secret must decrypt after KEK rotation without re-encryption");
+
+        vc.Seal();
+        Assert(vc.IsSealed, "Seal must clear KEK");
+        AssertThrows<VaultSealedException>(() => vc.DecryptSecret(wd, ev), "Sealed vault must refuse decrypt");
+        Assert(vc.Unseal(null) && !vc.IsSealed, "AutoUnseal mode must unseal without passphrase");
+
+        var blob = VaultCryptoService.EncryptWithPassphrase(Encoding.UTF8.GetBytes("payload"), "correct horse battery");
+        Assert(blob.Iterations >= 600_000, "PBKDF2 iterations must be >= 600k");
+        Assert(Encoding.UTF8.GetString(VaultCryptoService.DecryptWithPassphrase(blob, "correct horse battery")) == "payload", "Passphrase round trip failed");
+        AssertThrows<CryptographicException>(() => VaultCryptoService.DecryptWithPassphrase(blob, "wrong passphrase"), "Wrong passphrase must fail");
+
+        // Cross-host: a different master key cannot unwrap the original envelope.
+        var other = new VaultCryptoService(new CryptoVault(Path.Combine(tempRoot, "v45b.key")));
+        AssertThrows<CryptographicException>(() => other.Initialize(env), "Foreign master key must not unwrap envelope");
+        await Task.CompletedTask;
+    });
+
+    // 46. Vault RBAC: read/write never imply reveal/delete/backup; MCP hard-block; built-in roles
+    await TestAsync("46. vault:read/write never imply reveal/delete/backup, MCP hard-block and AI scope strip", async () =>
+    {
+        var s = McpScopes.Parse("vault:list+read+write");
+        Assert(s.AllowsResourceAction("vault", "write") && s.AllowsResourceAction("vault", "read"), "write/read must be granted");
+        Assert(!s.AllowsResourceAction("vault", "reveal") && !s.AllowsResourceAction("vault", "delete") && !s.AllowsResourceAction("vault", "backup"),
+            "reveal/delete/backup must never be implied");
+        var star = McpScopes.Parse("*:read");
+        Assert(!star.AllowsResourceAction("vault", "reveal"), "*:read must not grant reveal");
+        Assert(McpServer.IsVaultActionBlockedForMcp("vault", "reveal") && McpServer.IsVaultActionBlockedForMcp("vault", "backup")
+               && !McpServer.IsVaultActionBlockedForMcp("vault", "list"), "MCP block predicate wrong");
+        var stripped = LlmAssistantService.StripVaultPrivilegedActions("vault:list+read+reveal+backup;stack:read");
+        Assert(stripped == "vault:list+read;stack:read", $"AI strip wrong: {stripped}");
+        Assert(LlmAssistantService.RedactSecrets("tok ehv_wrap_abcdefghijklmnop1234").Contains("[REDACTED]"), "ehv_wrap_ token must be redacted");
+
+        var roleStore = new SqliteWalStore(Path.Combine(tempRoot, "v46.db"));
+        await roleStore.InitializeAsync();
+        var roles = await roleStore.GetCustomRolesAsync();
+        foreach (var n in new[] { "Vault Auditor", "Vault Viewer", "Vault Editor", "Vault Administrator" })
+            Assert(roles.Any(r => r.Name == n && r.IsBuiltIn), $"Missing built-in role {n}");
+        Assert(AuditLogEnricher.CategorizeAction("vault.secret.reveal") == "Vault & Secrets"
+               && AuditLogEnricher.CategorizeAction("stack.secret.save") == "Vault & Secrets", "Audit category wrong");
+    });
+
+    // 47. Tier-1 tmpfs materializer, compose secrets hash, K8s parity
+    await TestAsync("47. Tmpfs materializer atomic swap, traversal guard, compose secrets and K8s Secret parity", async () =>
+    {
+        var mat = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+        var stack = "t47" + Guid.NewGuid().ToString("N")[..6];
+        var r1 = mat.MaterializeService(stack, "app", new[] { new MaterializedSecretFile("db_pw", "v1-value") });
+        Assert(File.ReadAllText(Path.Combine(r1.ServiceDir, "db_pw")) == "v1-value", "Secret file must be readable via ..data symlink");
+        var r2 = mat.MaterializeService(stack, "app", new[] { new MaterializedSecretFile("db_pw", "v2-value") });
+        Assert(File.ReadAllText(Path.Combine(r2.ServiceDir, "db_pw")) == "v2-value", "Rotation must swap atomically");
+        AssertThrows<ArgumentException>(() => mat.MaterializeService(stack, "app", new[] { new MaterializedSecretFile("../escape", "x") }), "Traversal must be rejected");
+        mat.WipeStack(stack);
+        Assert(!Directory.Exists(Path.Combine(mat.SecretsRoot, stack)), "Wipe must remove the stack tree");
+
+        var p47 = new ComposeParser();
+        var yaml = "services:\n  app:\n    image: nginx\n    secrets:\n      - db_pw\nsecrets:\n  db_pw:\n    x-vault: db_password\n";
+        var doc = p47.Parse(yaml, "s47");
+        Assert(doc.Services["app"].Secrets.Count == 1 && doc.Secrets.ContainsKey("db_pw"), "Compose secrets must parse");
+        var yaml2 = yaml.Replace("x-vault: db_password", "x-vault: other");
+        Assert(doc.ComputeHash() != p47.Parse(yaml2, "s47").ComputeHash(), "Secret ref must affect config hash");
+        var val = new ComposeSchemaValidator().Validate(yaml.Replace("- db_pw", "- source: db_pw\n        target: ../x"));
+        Assert(val.Issues.Any(i => i.Severity == "error" && i.Message.Contains("traversal")), "Validator must reject traversal target");
+        var k8s = new K8sConverter().ToYaml(doc);
+        Assert(k8s.Contains("kind: Secret") && k8s.Contains("<VAULT:db_pw>") && k8s.Contains("defaultMode: 256") && k8s.Contains("/run/secrets"), "K8s secret parity missing");
+        await Task.CompletedTask;
+    });
+
+    // 48. Stack secret analyzer helpers and migrator rewrite
+    await TestAsync("48. Env-to-Vault analyzer heuristics and YAML/.env rewrite", async () =>
+    {
+        Assert(StackSecretAnalyzer.DetectFileEnvKey("postgres:16", "POSTGRES_PASSWORD") == "POSTGRES_PASSWORD_FILE", "postgres *_FILE mapping");
+        Assert(StackSecretAnalyzer.DetectFileEnvKey("grafana/grafana", "GF_SECURITY_ADMIN_PASSWORD") == "GF_SECURITY_ADMIN_PASSWORD__FILE", "grafana __FILE mapping");
+        Assert(StackSecretAnalyzer.DetectFileEnvKey("nginx", "FOO") is null, "unknown image has no mapping");
+        var env = StackSecretAnalyzer.ParseEnvContent("# c\nA=1\nexport B=\"two\"\n");
+        Assert(env["A"] == "1" && env["B"] == "two", "env parse");
+        var yaml = "# keep me\nservices:\n  db:\n    image: postgres:16\n    environment:\n      POSTGRES_PASSWORD: hunter2\n      TZ: UTC\n";
+        var warns = new List<string>();
+        var rewritten = StackSecretMigrator.RewriteComposeYaml(yaml, new List<StackMigrateItemRequest>
+        {
+            new() { ServiceName = "db", Key = "POSTGRES_PASSWORD", Mode = "file_env", SecretName = "pg_pw", FileEnvKey = "POSTGRES_PASSWORD_FILE" }
+        }, warns);
+        Assert(!rewritten.Contains("hunter2") && rewritten.Contains("# keep me") && rewritten.Contains("POSTGRES_PASSWORD_FILE: /run/secrets/pg_pw")
+               && rewritten.Contains("TZ: UTC") && rewritten.Contains("secrets:"), $"Rewrite wrong:\n{rewritten}");
+        var stripped = StackSecretMigrator.StripEnvKeys("A=1\nB=2\n", new HashSet<string> { "A" });
+        Assert(!stripped.Contains("A=1") && stripped.Contains("B=2"), ".env strip wrong");
+        await Task.CompletedTask;
+    });
+
+    // 49. Portal cert regeneration never touches the isolated Vault TLS cert; Dual-CA rotation
+    await TestAsync("49. Vault TLS isolation from portal cert and Dual-CA grace rotation", async () =>
+    {
+        var cm = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(tempRoot, "v49-certs"), null, new CryptoVault(Path.Combine(tempRoot, "v49.key")));
+        var before = cm.VaultServerCertificate!.Thumbprint;
+        cm.RegenerateServerCertificate(null, null);
+        Assert(cm.VaultServerCertificate!.Thumbprint == before, "Portal regeneration must not alter Vault TLS cert");
+        var (cert, _, _, _, _) = cm.IssueVaultServiceClientCertificate("s", "svc", 1);
+        Assert(cm.ValidateClientCertificate(cert), "Service client cert must validate under current CA");
+        var st = cm.RotateRootCa(7);
+        Assert(st.DualCaActive && cm.CaBundlePem.Split("BEGIN CERTIFICATE").Length - 1 == 2, "Dual-CA bundle must hold both CAs");
+        Assert(cm.ValidateClientCertificate(cert), "Old-CA client cert must still validate during grace");
+        var st2 = cm.RetirePreviousCa();
+        Assert(!st2.DualCaActive && !cm.ValidateClientCertificate(cert), "Retiring old CA must reject old-CA certs");
+        await Task.CompletedTask;
+    });
+
+    // 50. Full system backup embeds passphrase-wrapped master key; validation detects it
+    await TestAsync("50. System backup 'All' mode embeds wrapped master key and validates", async () =>
+    {
+        var bStore = new SqliteWalStore(Path.Combine(tempRoot, "v50.db"));
+        await bStore.InitializeAsync();
+        var bVault = new CryptoVault(Path.Combine(tempRoot, "v50.key"));
+        var zip = Path.Combine(tempRoot, "v50.zip");
+        await SystemBackupService.CreateBackupZipAsync(bStore, zip, CancellationToken.None, bVault, null, "backup-passphrase-1");
+        var val = await SystemBackupService.ValidateBackupZipAsync(zip, CancellationToken.None);
+        Assert(val.Valid && val.HasMasterKeyEnvelope, "Backup must contain vault/master-key.enc");
+        var plainZip = Path.Combine(tempRoot, "v50-plain.zip");
+        await SystemBackupService.CreateBackupZipAsync(bStore, plainZip, CancellationToken.None);
+        var val2 = await SystemBackupService.ValidateBackupZipAsync(plainZip, CancellationToken.None);
+        Assert(val2.Valid && !val2.HasMasterKeyEnvelope, "Unprotected backup must not embed key material");
+        using var arc = ZipFile.OpenRead(zip);
+        Assert(!arc.Entries.Any(e => e.FullName.EndsWith(".master.key")), "Raw master key must never be in the archive");
+    });
+
+    // 51. End-to-end Vault flows: legacy migration, Tier 2 unwrap + replay burn, zero-plaintext audit, cross-host .ehvault & system restore
+    await TestAsync("51. Vault legacy migration, Tier 2 unwrap/fetch, zero-plaintext audit and cross-host restores", async () =>
+    {
+        var dir51 = Path.Combine(tempRoot, "v51");
+        Directory.CreateDirectory(dir51);
+        var store51 = new SqliteWalStore(Path.Combine(dir51, "src.db"));
+        await store51.InitializeAsync();
+        var cryptoVault51 = new CryptoVault(Path.Combine(dir51, "src.key"));
+        var vaultCrypto51 = new VaultCryptoService(cryptoVault51);
+        var certs51 = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(dir51, "certs"), null, cryptoVault51);
+        var mat51 = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+        var docker51 = new DockerClientFactory(store51, cryptoVault51, certs51, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var notifier51 = new WebhookNotifier(store51, null!, cryptoVault51, NullLogger<WebhookNotifier>.Instance);
+        var vaultSvc51 = new VaultService(store51, vaultCrypto51, certs51, mat51, docker51, notifier51, loggerFactory.CreateLogger<VaultService>());
+        var vaultBackup51 = new VaultBackupService(store51, vaultCrypto51, vaultSvc51, notifier51, loggerFactory.CreateLogger<VaultBackupService>());
+
+        // 1. Legacy Config secret:* migration
+        await store51.SetConfigAsync("secret:LEGACY_GLOBAL", cryptoVault51.EncryptString("legacy-global-val"));
+        await store51.SetConfigAsync("secret:demo:LEGACY_STACK", cryptoVault51.EncryptString("legacy-stack-val"));
+        await vaultSvc51.InitializeAsync();
+        var list51 = await vaultSvc51.ListSecretsAsync();
+        var legGlobal = list51.FirstOrDefault(s => s.Scope == "global" && s.Name == "LEGACY_GLOBAL");
+        var legStack = list51.FirstOrDefault(s => s.Scope == "stack" && s.StackName == "demo" && s.Name == "LEGACY_STACK");
+        Assert(legGlobal is not null && legStack is not null, "Legacy secret:* keys must auto-migrate on InitializeAsync");
+        Assert((await vaultSvc51.RevealSecretAsync(legGlobal!.Id, null, "tester", "127.0.0.1", "cookie")).Value == "legacy-global-val",
+            "Migrated global legacy secret plaintext mismatch");
+        Assert((await vaultSvc51.RevealSecretAsync(legStack!.Id, null, "tester", "127.0.0.1", "cookie")).Value == "legacy-stack-val",
+            "Migrated stack legacy secret plaintext mismatch");
+
+        // 2. Tier 2 wrapped token unwrap + replay burn + container fetch + zero-plaintext audit check
+        const string sentinel = "vault-sentinel-9f8e7d6c5b";
+        var created = await vaultSvc51.CreateSecretAsync(
+            "stack", "demo", "API_TOKEN", VaultSecretKind.Text, sentinel,
+            description: "API token", actor: ActorKind.WebUi, actorDetail: "alice");
+        var (_, wrappedToken) = await vaultSvc51.IssueWrappedTokenAsync("demo", "api", "cid123", new[] { created.Id }, ttlSeconds: 30);
+        var unwrap1 = await vaultSvc51.UnwrapTokenAsync(wrappedToken, "127.0.0.1");
+        Assert(unwrap1 is not null && unwrap1.Value.LeaseToken.StartsWith("ehv_lease_", StringComparison.Ordinal),
+            "First wrapped token unwrap must succeed with ehv_lease_ token");
+        var unwrap2 = await vaultSvc51.UnwrapTokenAsync(wrappedToken, "127.0.0.1");
+        Assert(unwrap2 is null, "Replaying wrapped token must return null and emit fetch_denied");
+        var lease = await vaultSvc51.AuthenticateContainerPullAsync(null, unwrap1!.Value.LeaseToken, "127.0.0.1");
+        Assert(lease is not null, "Valid ehv_lease_ token must authenticate");
+        var fetched = await vaultSvc51.FetchSecretForLeaseAsync(lease!, "API_TOKEN", "127.0.0.1");
+        Assert(fetched is not null && fetched.Value == sentinel, "Container fetch must return secret plaintext");
+        var revealed = await vaultSvc51.RevealSecretAsync(created.Id, null, "alice", "127.0.0.1", "cookie");
+        Assert(revealed.Value == sentinel, "RevealSecretAsync must return exact secret plaintext");
+
+        var auditRows = await store51.GetAuditLogsAsync(500);
+        Assert(!auditRows.Any(a =>
+            (a.Action?.Contains(sentinel, StringComparison.Ordinal) ?? false)
+            || (a.Target?.Contains(sentinel, StringComparison.Ordinal) ?? false)
+            || (a.Detail?.Contains(sentinel, StringComparison.Ordinal) ?? false)
+            || (a.ActorDetail?.Contains(sentinel, StringComparison.Ordinal) ?? false)),
+            "AuditLogs must never contain plaintext secret values");
+        Assert(auditRows.Any(a => a.Action == "vault.secret.reveal" && a.Success), "Audit must contain vault.secret.reveal");
+        Assert(auditRows.Any(a => a.Action == "vault.lease.unwrap" && a.Success), "Audit must contain vault.lease.unwrap");
+        Assert(auditRows.Any(a => a.Action == "vault.container.fetch" && a.Success), "Audit must contain vault.container.fetch");
+        Assert(auditRows.Any(a => a.Action == "vault.container.fetch_denied" && !a.Success), "Audit must contain failed vault.container.fetch_denied");
+
+        // 3. Cross-host .ehvault export -> preview -> restore onto a brand-new master key
+        var exported = await vaultBackup51.ExportAsync("cross-host-passphrase-1", includeHistory: true, includeBindings: true, actorDetail: "alice");
+        var store51T = new SqliteWalStore(Path.Combine(dir51, "v51-target.db"));
+        await store51T.InitializeAsync();
+        var cryptoVault51T = new CryptoVault(Path.Combine(dir51, "v51-target.key"));
+        var vaultCrypto51T = new VaultCryptoService(cryptoVault51T);
+        var certs51T = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(dir51, "certs-t"), null, cryptoVault51T);
+        var docker51T = new DockerClientFactory(store51T, cryptoVault51T, certs51T, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var notifier51T = new WebhookNotifier(store51T, null!, cryptoVault51T, NullLogger<WebhookNotifier>.Instance);
+        var vaultSvc51T = new VaultService(store51T, vaultCrypto51T, certs51T, mat51, docker51T, notifier51T, loggerFactory.CreateLogger<VaultService>());
+        await vaultSvc51T.InitializeAsync();
+        var vaultBackup51T = new VaultBackupService(store51T, vaultCrypto51T, vaultSvc51T, notifier51T, loggerFactory.CreateLogger<VaultBackupService>());
+
+        var preview = await vaultBackup51T.PreviewRestoreAsync(exported.ArchiveBytes, "cross-host-passphrase-1", VaultBackupConflictMode.OverwriteAsNewVersion);
+        Assert(preview.Valid && preview.SecretCount >= 3, $"Preview must report valid bundle with >= 3 secrets, got valid={preview.Valid}, count={preview.SecretCount}");
+        var restoreRes = await vaultBackup51T.RestoreAsync(exported.ArchiveBytes, "cross-host-passphrase-1", VaultBackupConflictMode.OverwriteAsNewVersion, syncStacks: false, actorDetail: "alice");
+        Assert(restoreRes.CreatedCount >= 3, $"Cross-host restore must create >= 3 secrets, got {restoreRes.CreatedCount}");
+        var restoredList = await vaultSvc51T.ListSecretsAsync();
+        var restoredApi = restoredList.FirstOrDefault(s => s.Scope == "stack" && s.StackName == "demo" && s.Name == "API_TOKEN");
+        Assert(restoredApi is not null, "Restored API_TOKEN missing on target host");
+        Assert((await vaultSvc51T.RevealSecretAsync(restoredApi!.Id, null, "alice", "127.0.0.1", "cookie")).Value == sentinel,
+            "Cross-host .ehvault restore must re-wrap DEKs cleanly under target host key");
+
+        // 4. Cross-host Full System .zip backup & restore ("all" mode) onto a fresh host
+        var sysZip = Path.Combine(dir51, "v51-sys.zip");
+        await SystemBackupService.CreateBackupZipAsync(store51, sysZip, CancellationToken.None, cryptoVault51, vaultBackup51, "sys-backup-passphrase-1");
+        var sysTargetStore = new SqliteWalStore(Path.Combine(dir51, "v51-sys-target.db"));
+        await sysTargetStore.InitializeAsync();
+        var sysTargetCrypto = new CryptoVault(Path.Combine(dir51, "v51-sys-target.key"));
+        var sysTargetVaultCrypto = new VaultCryptoService(sysTargetCrypto);
+        var sysTargetCerts = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(dir51, "certs-sys-t"), null, sysTargetCrypto);
+        var sysTargetDocker = new DockerClientFactory(sysTargetStore, sysTargetCrypto, sysTargetCerts, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+        var sysTargetNotifier = new WebhookNotifier(sysTargetStore, null!, sysTargetCrypto, NullLogger<WebhookNotifier>.Instance);
+        var sysTargetVaultSvc = new VaultService(sysTargetStore, sysTargetVaultCrypto, sysTargetCerts, mat51, sysTargetDocker, sysTargetNotifier, loggerFactory.CreateLogger<VaultService>());
+        await sysTargetVaultSvc.InitializeAsync();
+        var sysTargetVaultBackup = new VaultBackupService(sysTargetStore, sysTargetVaultCrypto, sysTargetVaultSvc, sysTargetNotifier, loggerFactory.CreateLogger<VaultBackupService>());
+
+        var sysRestore = await SystemBackupService.RestoreBackupZipAsync(
+            sysTargetStore, sysZip, CancellationToken.None,
+            sysTargetCrypto, sysTargetVaultBackup, sysTargetVaultSvc,
+            "sys-backup-passphrase-1", "all", "admin");
+        Assert(sysRestore.VaultRestored, "Full system restore with passphrase must restore Vault");
+        var sysSecrets = await sysTargetVaultSvc.ListSecretsAsync();
+        var sysApi = sysSecrets.FirstOrDefault(s => s.Scope == "stack" && s.StackName == "demo" && s.Name == "API_TOKEN");
+        Assert(sysApi is not null, "System restore must preserve VaultSecrets");
+        Assert((await sysTargetVaultSvc.RevealSecretAsync(sysApi!.Id, null, "admin", "127.0.0.1", "cookie")).Value == sentinel,
+            "Restored system backup secrets must decrypt cleanly on fresh host");
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

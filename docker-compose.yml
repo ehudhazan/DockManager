@@ -42,7 +42,12 @@ services:
       - "80:80"
       - "443:443"
       - "8443:8443"
+      - "${EHDM_VAULT_PORT:-8444}:8444"
     volumes:
+      # Shared RAM tmpfs for Tier-1 /run/secrets mounts (optional for remote agents; keep path identical inside & on host).
+      # To share host-visible paths when DockManager runs in Docker, mount:
+      #   - /run/ehdm-secrets:/run/ehdm-secrets:rshared
+      - ${EHDM_SECRETS_DIR:-/run/ehdm-secrets}:${EHDM_SECRETS_DIR:-/run/ehdm-secrets}:rw
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./data:/data
       # Read-only host root for the Monitor page (mounts, network, identity,
@@ -70,6 +75,9 @@ services:
       - EHDM_HTTP_PORT=80
       - EHDM_PORTAL_PORT=443
       - EHDM_ADMIN_PORT=8443
+      - EHDM_VAULT_PORT=${EHDM_VAULT_PORT:-8444}
+      - EHDM_SECRETS_DIR=${EHDM_SECRETS_DIR:-/run/ehdm-secrets}
+      - EHDM_HOST_SECRETS_DIR=${EHDM_HOST_SECRETS_DIR:-/run/ehdm-secrets}
       - EHDM_PORTAL_DOMAIN=${EHDM_PORTAL_DOMAIN:-dock.lan}
       - EHDM_LAN_IP=${EHDM_LAN_IP:-10.10.1.1}
       # First-run bootstrap administrator (only used when the users table is empty).

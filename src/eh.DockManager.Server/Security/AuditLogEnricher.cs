@@ -47,10 +47,12 @@ public static class AuditLogEnricher
 {
     public sealed record CategoryDefinition(string Name, string[] ActionPrefixes);
 
-    // Order matters: Updates & Rollbacks must match stack.update / system.self_update before generic stack. / system.
+    // Order matters: Updates & Rollbacks must match stack.update / system.self_update before generic stack. / system.,
+    // and Vault & Secrets must match stack.secret. / vault. before generic stack. / system.
     public static readonly CategoryDefinition[] CategoryDefinitions =
     {
         new("Updates & Rollbacks", new[] { "stack.update.", "system.self_update.", "stack.image.prune", "container.recreate" }),
+        new("Vault & Secrets", new[] { "vault.", "stack.secret." }),
         new("Stacks", new[] { "stack." }),
         new("Containers", new[] { "container.", "terminal." }),
         new("Images", new[] { "image." }),
@@ -144,7 +146,7 @@ public static class AuditLogEnricher
         ["ai.provider.test"] = ("AI provider connection tested", "Tested connectivity to configured LLM endpoint"),
         ["ai.tool_call"] = ("AI assistant MCP tool executed", "Executed MCP control-plane tool requested by AI assistant"),
         ["ai.guardrails.update"] = ("AI guardrails & limitations updated", "Updated organization AI safety guardrails, tool restrictions, and prompt limits"),
-        ["ai.budget_exceeded"] = ("AI token budget limit reached", "Blocked an AI Copilot request because the configured daily or monthly token budget was exceeded"),
+        ["ai.budget_exceeded"] = ("AI token budget limit reached", "Blocked an AI Assistant request because the configured daily or monthly token budget was exceeded"),
         ["security.oidc.save"] = ("OIDC provider updated", "Updated OAuth2/OIDC enterprise SSO configuration"),
         ["security.saml.sp.save"] = ("SAML SP config updated", "Updated SAML 2.0 Service Provider settings and certificates"),
         ["security.saml.idp.save"] = ("SAML IdP config updated", "Updated built-in SAML 2.0 Identity Provider SP allowlist"),
@@ -181,7 +183,37 @@ public static class AuditLogEnricher
         ["cluster.statefulset.restart"] = ("Kubernetes StatefulSet restarted", "Triggered rolling restart of Kubernetes StatefulSet"),
         ["webhook.save"] = ("Webhook notifier saved", "Created or updated outbound notification webhook"),
         ["webhook.delete"] = ("Webhook notifier deleted", "Removed outbound notification webhook"),
-        ["webhook.test"] = ("Webhook test sent", "Dispatched test notification to webhook endpoint")
+        ["webhook.test"] = ("Webhook test sent", "Dispatched test notification to webhook endpoint"),
+
+        ["vault.secret.create"] = ("Vault secret created", "Created encrypted Vault secret"),
+        ["vault.secret.update"] = ("Vault secret metadata updated", "Updated Vault secret policy or metadata"),
+        ["vault.secret.rotate"] = ("Vault secret rotated", "Created new encrypted secret version"),
+        ["vault.secret.rollback"] = ("Vault secret rolled back", "Promoted prior Vault secret version as active"),
+        ["vault.secret.delete"] = ("Vault secret deleted", "Deleted Vault secret and cleared bindings"),
+        ["vault.secret.version_prune"] = ("Vault versions pruned", "Removed older historical Vault secret versions"),
+        ["vault.secret.reveal"] = ("Vault secret revealed", "Decrypted and revealed plaintext secret value"),
+        ["vault.secret.reveal_denied"] = ("Vault reveal denied", "Denied attempt to reveal plaintext secret"),
+        ["vault.secret.copy"] = ("Vault secret copied", "Copied revealed Vault secret value to clipboard"),
+        ["vault.stack.analyze"] = ("Stack secrets analyzed", "Scanned compose YAML and .env for plaintext credentials"),
+        ["vault.stack.migrate"] = ("Stack env migrated to Vault", "Moved environment variables into encrypted Vault secrets"),
+        ["vault.stack.sync"] = ("Stack secrets synced", "Synchronized RAM /run/secrets mounts and hooks"),
+        ["vault.binding.save"] = ("Vault binding updated", "Bound Vault secret to service delivery path"),
+        ["vault.binding.delete"] = ("Vault binding removed", "Removed Vault secret service binding"),
+        ["vault.container.materialize"] = ("Container secrets materialized", "Wrote encrypted secret files into RAM tmpfs"),
+        ["vault.container.fetch"] = ("Container fetched Vault secret", "Container read secret via Tier 2 Pull API"),
+        ["vault.container.fetch_denied"] = ("Container Vault fetch denied", "Denied container runtime secret fetch or unwrap"),
+        ["vault.lease.issue"] = ("Container lease issued", "Issued Tier 2 mTLS certificate or wrapped token lease"),
+        ["vault.lease.unwrap"] = ("Container unwrapped token", "Exchanged one-time wrapped token for runtime lease"),
+        ["vault.lease.revoke"] = ("Container lease revoked", "Revoked active Tier 2 container certificate or token lease"),
+        ["vault.seal"] = ("Vault sealed", "Cleared Vault KEK from memory"),
+        ["vault.unseal"] = ("Vault unsealed", "Unlocked Vault KEK in memory"),
+        ["vault.kek.rotate"] = ("Vault master KEK rotated", "Re-wrapped all secret DEKs under fresh master KEK"),
+        ["vault.ca.rotate"] = ("Root CA rotated (dual-CA)", "Rotated internal Root CA with dual-CA grace window"),
+        ["vault.ca.retire"] = ("Previous CA retired", "Retired legacy CA from Dual-CA trust bundle"),
+        ["vault.backup.export"] = ("Vault backup exported", "Exported passphrase-encrypted .ehvault backup archive"),
+        ["vault.backup.restore"] = ("Vault backup restored", "Restored Vault secrets from encrypted .ehvault archive"),
+        ["vault.backup.restore_denied"] = ("Vault backup restore denied", "Rejected invalid or wrong-passphrase .ehvault restore"),
+        ["vault.settings.update"] = ("Vault settings updated", "Updated Vault security, webhook, or coalescing policy")
     };
 
     public static IReadOnlyList<string>? ActionPrefixesForCategory(string? category)
@@ -307,6 +339,7 @@ public static class AuditLogEnricher
             ActorKind.Cli => "External Docker CLI",
             ActorKind.Updater => "Auto-Updater",
             ActorKind.System => "System",
+            ActorKind.Container => "Container",
             _ => actor.ToString()
         };
         return string.IsNullOrWhiteSpace(detail) ? baseLabel : $"{baseLabel} ({detail})";
@@ -317,7 +350,9 @@ public static class AuditLogEnricher
         if (!success) return "critical";
         var lower = action.ToLowerInvariant();
         if (lower.Contains(".delete") || lower.Contains(".remove") || lower.Contains(".rollback")
-            || lower.Contains(".prune") || lower == "system.restore" || lower.Contains(".revoke"))
+            || lower.Contains(".prune") || lower == "system.restore" || lower.Contains(".revoke")
+            || lower.Contains("_denied") || lower is "vault.kek.rotate" or "vault.ca.rotate"
+                or "vault.backup.export" or "vault.backup.restore" or "vault.seal")
             return "warning";
         return "info";
     }

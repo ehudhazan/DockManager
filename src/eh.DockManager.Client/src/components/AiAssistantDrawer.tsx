@@ -201,7 +201,7 @@ export function AiAssistantDrawer({
               <Icon name="bot" className="h-4 w-4" />
             </span>
             <div className="min-w-0">
-              <div className="truncate text-sm font-semibold">DockManager AI Copilot</div>
+              <div className="truncate text-sm font-semibold">DockManager AI Assistant</div>
               <div className="truncate text-[11px] text-slate-400">
                 Contextual · Read tools auto-run · Writes require approval
               </div>

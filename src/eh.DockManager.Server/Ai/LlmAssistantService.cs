@@ -68,6 +68,37 @@ public sealed record AiChatResponse(
 
 public sealed record AiProviderTestResult(bool Ok, long LatencyMs, string? Model, string Message);
 
+public sealed record AiModelOption(
+    string Id,
+    string? DisplayName = null,
+    string? OwnedBy = null,
+    int? ContextLength = null,
+    string? Details = null);
+
+public sealed record AiModelListResult(
+    bool Ok,
+    List<AiModelOption> Models,
+    string? Error = null,
+    string? Source = null);
+
+public sealed record AiProviderDraftSpec(
+    long? ProviderId,
+    LlmProviderKind Kind,
+    string? BaseUrl,
+    string? Model,
+    string? Region,
+    string? AccessKeyId,
+    string? ApiKey,
+    string? SecretKey,
+    string? SessionToken);
+
+public sealed record AiToolDescriptor(
+    string Name,
+    string Resource,
+    string Action,
+    bool IsDestructive,
+    string Description);
+
 /// <summary>
 /// Pure C# AWS Signature Version 4 request signer for Amazon Bedrock Runtime (<c>bedrock</c> service).
 /// Requires zero external AWS SDK NuGet packages.
@@ -107,11 +138,13 @@ public static class AwsSigV4Signer
 
         var headers = new SortedDictionary<string, string>(StringComparer.Ordinal)
         {
-            ["content-type"] = request.Content?.Headers.ContentType?.ToString() ?? "application/json",
             ["host"] = hostHeader,
             ["x-amz-content-sha256"] = payloadHash,
             ["x-amz-date"] = amzDate
         };
+        var contentType = request.Content?.Headers.ContentType?.ToString();
+        if (!string.IsNullOrWhiteSpace(contentType))
+            headers["content-type"] = contentType;
         if (!string.IsNullOrWhiteSpace(sessionToken))
             headers["x-amz-security-token"] = sessionToken.Trim();
 
@@ -212,7 +245,7 @@ public sealed class LlmAssistantService
 
     private const string GuardrailsSettingKey = "ai.guardrails";
     private static readonly Regex SecretTokenRegex = new(
-        @"(?<tok>ehdm_[A-Za-z0-9_\-]{12,}|sk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}|AKIA[0-9A-Z]{16})",
+        @"(?<tok>ehdm_[A-Za-z0-9_\-]{12,}|ehv_wrap_[A-Za-z0-9_\-]{12,}|ehv_lease_[A-Za-z0-9_\-]{12,}|sk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}|AKIA[0-9A-Z]{16})",
         RegexOptions.Compiled);
     private static readonly Regex BearerTokenRegex = new(
         @"Bearer\s+[A-Za-z0-9\._\-]{16,}",
@@ -313,6 +346,580 @@ public sealed class LlmAssistantService
         if (ip.AddressFamily == AddressFamily.InterNetworkV6 && ip.IsIPv6LinkLocal) return true;
         if (ip.ToString().Equals("fd00:ec2::254", StringComparison.OrdinalIgnoreCase)) return true;
         return false;
+    }
+
+    public static string NormalizeOpenAiBaseUrl(LlmProviderKind kind, string? rawBaseUrl)
+    {
+        var defaultBase = kind switch
+        {
+            LlmProviderKind.OpenRouter => "https://openrouter.ai/api/v1",
+            LlmProviderKind.Ollama => "http://localhost:11434/v1",
+            LlmProviderKind.LiteLLM => "http://localhost:4000/v1",
+            _ => "https://api.openai.com/v1"
+        };
+        if (string.IsNullOrWhiteSpace(rawBaseUrl)) return defaultBase;
+        var url = rawBaseUrl.Trim().TrimEnd('/');
+        if (url.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            url = url[..^"/chat/completions".Length].TrimEnd('/');
+        if (url.EndsWith("/models", StringComparison.OrdinalIgnoreCase))
+            url = url[..^"/models".Length].TrimEnd('/');
+        if (kind == LlmProviderKind.Ollama)
+        {
+            if (url.EndsWith("/api/tags", StringComparison.OrdinalIgnoreCase))
+                url = url[..^"/api/tags".Length].TrimEnd('/');
+            if (!url.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) &&
+                !url.Contains("/v1/", StringComparison.OrdinalIgnoreCase))
+                url += "/v1";
+        }
+        return string.IsNullOrWhiteSpace(url) ? defaultBase : url;
+    }
+
+    public static string NormalizeOllamaRootUrl(string? rawBaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawBaseUrl)) return "http://localhost:11434";
+        var url = rawBaseUrl.Trim().TrimEnd('/');
+        foreach (var suffix in new[] { "/chat/completions", "/models", "/api/tags", "/v1" })
+        {
+            if (url.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                url = url[..^suffix.Length].TrimEnd('/');
+        }
+        return string.IsNullOrWhiteSpace(url) ? "http://localhost:11434" : url;
+    }
+
+    public static string NormalizeAnthropicRootUrl(string? rawBaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawBaseUrl)) return "https://api.anthropic.com";
+        var url = rawBaseUrl.Trim().TrimEnd('/');
+        foreach (var suffix in new[] { "/v1/messages", "/v1/models", "/v1" })
+        {
+            if (url.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                url = url[..^suffix.Length].TrimEnd('/');
+        }
+        return string.IsNullOrWhiteSpace(url) ? "https://api.anthropic.com" : url;
+    }
+
+    public static string NormalizeGeminiRootUrl(string? rawBaseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawBaseUrl)) return "https://generativelanguage.googleapis.com";
+        var url = rawBaseUrl.Trim().TrimEnd('/');
+        foreach (var suffix in new[] { "/v1beta/models", "/v1beta", "/v1/models", "/v1" })
+        {
+            if (url.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                url = url[..^suffix.Length].TrimEnd('/');
+        }
+        return string.IsNullOrWhiteSpace(url) ? "https://generativelanguage.googleapis.com" : url;
+    }
+
+    public static string NormalizeBedrockControlBaseUrl(string region, string? rawBaseUrl)
+    {
+        var cleanRegion = string.IsNullOrWhiteSpace(region) ? "us-east-1" : region.Trim();
+        if (string.IsNullOrWhiteSpace(rawBaseUrl))
+            return $"https://bedrock.{cleanRegion}.amazonaws.com";
+        var url = rawBaseUrl.Trim().TrimEnd('/');
+        if (url.Contains("bedrock-runtime.", StringComparison.OrdinalIgnoreCase))
+            url = Regex.Replace(url, @"bedrock-runtime\.", "bedrock.", RegexOptions.IgnoreCase);
+        return url;
+    }
+
+    private async Task<(LlmProviderConfig Config, string? PlainApiKey, string? PlainSecretKey, string? PlainSessionToken)> ResolveDraftProviderAsync(
+        AiProviderDraftSpec spec,
+        CancellationToken ct)
+    {
+        var existing = spec.ProviderId is > 0
+            ? await _store.GetLlmProviderByIdAsync(spec.ProviderId.Value, ct).ConfigureAwait(false)
+            : null;
+
+        var plainApiKey = !string.IsNullOrWhiteSpace(spec.ApiKey)
+            ? spec.ApiKey.Trim()
+            : _vault.UnprotectSecret(existing?.EncryptedApiKey, tryLegacyCiphertext: true);
+        var plainSecretKey = !string.IsNullOrWhiteSpace(spec.SecretKey)
+            ? spec.SecretKey.Trim()
+            : _vault.UnprotectSecret(existing?.EncryptedSecretKey, tryLegacyCiphertext: true);
+        var plainSessionToken = !string.IsNullOrWhiteSpace(spec.SessionToken)
+            ? spec.SessionToken.Trim()
+            : _vault.UnprotectSecret(existing?.EncryptedSessionToken, tryLegacyCiphertext: true);
+        var accessKeyId = !string.IsNullOrWhiteSpace(spec.AccessKeyId)
+            ? spec.AccessKeyId.Trim()
+            : existing?.AccessKeyId;
+        var region = string.IsNullOrWhiteSpace(spec.Region)
+            ? (existing?.Region ?? "us-east-1")
+            : spec.Region.Trim();
+
+        var cfg = new LlmProviderConfig
+        {
+            Id = existing?.Id ?? (spec.ProviderId ?? 0),
+            Name = existing?.Name ?? spec.Kind.ToString(),
+            Kind = spec.Kind,
+            BaseUrl = string.IsNullOrWhiteSpace(spec.BaseUrl) ? null : spec.BaseUrl.Trim(),
+            Model = spec.Model?.Trim() ?? existing?.Model ?? string.Empty,
+            Region = spec.Kind == LlmProviderKind.Bedrock ? region : null,
+            AccessKeyId = spec.Kind == LlmProviderKind.Bedrock ? accessKeyId : null,
+            EncryptedApiKey = string.IsNullOrWhiteSpace(plainApiKey) ? null : _vault.ProtectSecret(plainApiKey),
+            EncryptedSecretKey = string.IsNullOrWhiteSpace(plainSecretKey) ? null : _vault.ProtectSecret(plainSecretKey),
+            EncryptedSessionToken = string.IsNullOrWhiteSpace(plainSessionToken) ? null : _vault.ProtectSecret(plainSessionToken),
+            Enabled = true
+        };
+
+        return (cfg, plainApiKey, plainSecretKey, plainSessionToken);
+    }
+
+    public static List<AiModelOption> ParseModelList(
+        LlmProviderKind kind,
+        string rawJson,
+        bool isBedrockInferenceProfiles = false)
+    {
+        var results = new List<AiModelOption>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(rawJson)) return results;
+
+        using var doc = JsonDocument.Parse(rawJson);
+        var root = doc.RootElement;
+
+        static string? Str(JsonElement obj, string prop)
+            => obj.ValueKind == JsonValueKind.Object
+               && obj.TryGetProperty(prop, out var el)
+               && el.ValueKind == JsonValueKind.String
+                ? el.GetString()?.Trim()
+                : null;
+
+        static int? IntOpt(JsonElement obj, string prop)
+        {
+            if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(prop, out var el) || el.ValueKind != JsonValueKind.Number)
+                return null;
+            return el.TryGetInt32(out var v) && v > 0 ? v : null;
+        }
+
+        void AddOption(AiModelOption opt)
+        {
+            if (string.IsNullOrWhiteSpace(opt.Id) || !seen.Add(opt.Id)) return;
+            results.Add(opt);
+        }
+
+        if (kind == LlmProviderKind.Anthropic)
+        {
+            if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in data.EnumerateArray())
+                {
+                    var id = Str(item, "id");
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    var display = Str(item, "display_name");
+                    var created = Str(item, "created_at");
+                    string? details = null;
+                    if (!string.IsNullOrWhiteSpace(created) && DateTimeOffset.TryParse(created, out var dt))
+                        details = dt.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    AddOption(new AiModelOption(id, string.IsNullOrWhiteSpace(display) ? null : display, "Anthropic", null, details));
+                }
+            }
+            return results;
+        }
+
+        if (kind == LlmProviderKind.Gemini)
+        {
+            if (root.TryGetProperty("models", out var models) && models.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in models.EnumerateArray())
+                {
+                    if (item.TryGetProperty("supportedGenerationMethods", out var methods) && methods.ValueKind == JsonValueKind.Array)
+                    {
+                        var supportsGen = false;
+                        foreach (var m in methods.EnumerateArray())
+                        {
+                            if (string.Equals(m.GetString(), "generateContent", StringComparison.OrdinalIgnoreCase))
+                            {
+                                supportsGen = true;
+                                break;
+                            }
+                        }
+                        if (!supportsGen) continue;
+                    }
+                    var name = Str(item, "name");
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    var id = name.StartsWith("models/", StringComparison.OrdinalIgnoreCase) ? name["models/".Length..] : name;
+                    var display = Str(item, "displayName");
+                    var ctxLen = IntOpt(item, "inputTokenLimit");
+                    var outLen = IntOpt(item, "outputTokenLimit");
+                    var ver = Str(item, "version");
+                    var detailParts = new List<string>();
+                    if (!string.IsNullOrWhiteSpace(ver)) detailParts.Add($"v{ver}");
+                    if (outLen.HasValue) detailParts.Add($"out {outLen.Value:N0}");
+                    AddOption(new AiModelOption(
+                        id,
+                        string.IsNullOrWhiteSpace(display) ? null : display,
+                        "Google",
+                        ctxLen,
+                        detailParts.Count > 0 ? string.Join(" · ", detailParts) : null));
+                }
+            }
+            return results.OrderByDescending(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        if (kind == LlmProviderKind.Ollama)
+        {
+            if (root.TryGetProperty("models", out var models) && models.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in models.EnumerateArray())
+                {
+                    var id = Str(item, "name") ?? Str(item, "model");
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    string? family = null;
+                    var detailParts = new List<string>();
+                    if (item.TryGetProperty("details", out var det) && det.ValueKind == JsonValueKind.Object)
+                    {
+                        family = Str(det, "family");
+                        var paramSize = Str(det, "parameter_size");
+                        var quant = Str(det, "quantization_level");
+                        if (!string.IsNullOrWhiteSpace(paramSize)) detailParts.Add(paramSize);
+                        if (!string.IsNullOrWhiteSpace(quant)) detailParts.Add(quant);
+                    }
+                    AddOption(new AiModelOption(
+                        id,
+                        null,
+                        string.IsNullOrWhiteSpace(family) ? "Ollama" : family,
+                        null,
+                        detailParts.Count > 0 ? string.Join(" · ", detailParts) : null));
+                }
+                return results.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+        }
+
+        if (kind == LlmProviderKind.Bedrock)
+        {
+            if (isBedrockInferenceProfiles)
+            {
+                if (root.TryGetProperty("inferenceProfileSummaries", out var profiles) && profiles.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in profiles.EnumerateArray())
+                    {
+                        var status = Str(item, "status");
+                        if (!string.IsNullOrWhiteSpace(status) && !string.Equals(status, "ACTIVE", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        var id = Str(item, "inferenceProfileId");
+                        if (string.IsNullOrWhiteSpace(id)) continue;
+                        var display = Str(item, "inferenceProfileName");
+                        var type = Str(item, "type");
+                        var detail = string.IsNullOrWhiteSpace(type) ? "Inference Profile" : $"Inference Profile · {type}";
+                        AddOption(new AiModelOption(id, display, "Bedrock", null, detail));
+                    }
+                }
+                return results.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
+            if (root.TryGetProperty("modelSummaries", out var summaries) && summaries.ValueKind == JsonValueKind.Array)
+            {
+                var candidates = new List<(AiModelOption Opt, string? Status)>();
+                foreach (var item in summaries.EnumerateArray())
+                {
+                    var id = Str(item, "modelId");
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    var display = Str(item, "modelName");
+                    var providerName = Str(item, "providerName");
+                    string? status = null;
+                    if (item.TryGetProperty("modelLifecycle", out var lc) && lc.ValueKind == JsonValueKind.Object)
+                        status = Str(lc, "status");
+                    var infTypes = new List<string>();
+                    if (item.TryGetProperty("inferenceTypesSupported", out var inf) && inf.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var t in inf.EnumerateArray())
+                        {
+                            var s = t.GetString();
+                            if (!string.IsNullOrWhiteSpace(s)) infTypes.Add(s);
+                        }
+                    }
+                    candidates.Add((new AiModelOption(
+                        id,
+                        string.IsNullOrWhiteSpace(display) ? null : display,
+                        string.IsNullOrWhiteSpace(providerName) ? "Bedrock" : providerName,
+                        null,
+                        infTypes.Count > 0 ? string.Join(", ", infTypes) : null), status));
+                }
+                var hasActive = candidates.Any(c => string.Equals(c.Status, "ACTIVE", StringComparison.OrdinalIgnoreCase));
+                foreach (var c in candidates)
+                {
+                    if (hasActive && (string.Equals(c.Status, "LEGACY", StringComparison.OrdinalIgnoreCase)
+                                      || string.Equals(c.Status, "EOL", StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    if (string.Equals(c.Status, "EOL", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    AddOption(c.Opt);
+                }
+            }
+            return results.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        // OpenAI / OpenRouter / LiteLLM / OpenAI-compatible Ollama fallback
+        JsonElement listEl = default;
+        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var dArr) && dArr.ValueKind == JsonValueKind.Array)
+            listEl = dArr;
+        else if (root.ValueKind == JsonValueKind.Array)
+            listEl = root;
+
+        if (listEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in listEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var id = Str(item, "id");
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                var display = Str(item, "name");
+                var ownedBy = Str(item, "owned_by");
+                var ctxLen = IntOpt(item, "context_length") ?? IntOpt(item, "max_context_length");
+                if (string.IsNullOrWhiteSpace(ownedBy) && id.Contains('/'))
+                    ownedBy = id.Split('/', 2)[0];
+                AddOption(new AiModelOption(
+                    id,
+                    string.IsNullOrWhiteSpace(display) || string.Equals(display, id, StringComparison.OrdinalIgnoreCase) ? null : display,
+                    string.IsNullOrWhiteSpace(ownedBy) ? null : ownedBy,
+                    ctxLen,
+                    null));
+            }
+        }
+        return results.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public async Task<AiModelListResult> ListModelsAsync(AiProviderDraftSpec spec, CancellationToken ct)
+    {
+        var (cfg, plainApiKey, plainSecretKey, plainSessionToken) = await ResolveDraftProviderAsync(spec, ct).ConfigureAwait(false);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linkedCts.CancelAfter(TimeSpan.FromSeconds(25));
+        var token = linkedCts.Token;
+
+        try
+        {
+            var client = _httpFactory.CreateClient("llm");
+
+            if (cfg.Kind == LlmProviderKind.Anthropic)
+            {
+                if (string.IsNullOrWhiteSpace(plainApiKey))
+                    return new AiModelListResult(false, new List<AiModelOption>(),
+                        "Enter your Anthropic API Key above first so DockManager can fetch live models.");
+                var rootUrl = NormalizeAnthropicRootUrl(cfg.BaseUrl);
+                var (okUrl, urlErr) = await ValidateProviderUrlAsync(rootUrl, token).ConfigureAwait(false);
+                if (!okUrl) return new AiModelListResult(false, new List<AiModelOption>(), urlErr ?? "Blocked URL.");
+                var endpoint = $"{rootUrl}/v1/models?limit=100";
+                using var req = new HttpRequestMessage(HttpMethod.Get, endpoint);
+                req.Headers.TryAddWithoutValidation("x-api-key", plainApiKey);
+                req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                using var resp = await client.SendAsync(req, token).ConfigureAwait(false);
+                var raw = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                    return new AiModelListResult(false, new List<AiModelOption>(),
+                        $"Anthropic HTTP {(int)resp.StatusCode}: {Truncate(raw, 300)}", endpoint);
+                return new AiModelListResult(true, ParseModelList(cfg.Kind, raw), null, endpoint);
+            }
+
+            if (cfg.Kind == LlmProviderKind.Gemini)
+            {
+                if (string.IsNullOrWhiteSpace(plainApiKey))
+                    return new AiModelListResult(false, new List<AiModelOption>(),
+                        "Enter your Google Gemini API Key above first so DockManager can fetch live models.");
+                var rootUrl = NormalizeGeminiRootUrl(cfg.BaseUrl);
+                var (okUrl, urlErr) = await ValidateProviderUrlAsync(rootUrl, token).ConfigureAwait(false);
+                if (!okUrl) return new AiModelListResult(false, new List<AiModelOption>(), urlErr ?? "Blocked URL.");
+                var endpoint = $"{rootUrl}/v1beta/models?pageSize=1000";
+                using var req = new HttpRequestMessage(HttpMethod.Get, endpoint);
+                req.Headers.TryAddWithoutValidation("x-goog-api-key", plainApiKey);
+                using var resp = await client.SendAsync(req, token).ConfigureAwait(false);
+                var raw = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                    return new AiModelListResult(false, new List<AiModelOption>(),
+                        $"Gemini HTTP {(int)resp.StatusCode}: {Truncate(raw, 300)}", endpoint);
+                return new AiModelListResult(true, ParseModelList(cfg.Kind, raw), null, endpoint);
+            }
+
+            if (cfg.Kind == LlmProviderKind.Ollama)
+            {
+                var rootUrl = NormalizeOllamaRootUrl(cfg.BaseUrl);
+                var (okUrl, urlErr) = await ValidateProviderUrlAsync(rootUrl, token).ConfigureAwait(false);
+                if (!okUrl) return new AiModelListResult(false, new List<AiModelOption>(), urlErr ?? "Blocked URL.");
+                var tagsEndpoint = $"{rootUrl}/api/tags";
+                using (var req = new HttpRequestMessage(HttpMethod.Get, tagsEndpoint))
+                {
+                    if (!string.IsNullOrWhiteSpace(plainApiKey))
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", plainApiKey);
+                    using var resp = await client.SendAsync(req, token).ConfigureAwait(false);
+                    var raw = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                        return new AiModelListResult(true, ParseModelList(LlmProviderKind.Ollama, raw), null, tagsEndpoint);
+                }
+
+                var v1Endpoint = $"{NormalizeOpenAiBaseUrl(LlmProviderKind.Ollama, cfg.BaseUrl)}/models";
+                using var v1Req = new HttpRequestMessage(HttpMethod.Get, v1Endpoint);
+                if (!string.IsNullOrWhiteSpace(plainApiKey))
+                    v1Req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", plainApiKey);
+                using var v1Resp = await client.SendAsync(v1Req, token).ConfigureAwait(false);
+                var v1Raw = await v1Resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                if (!v1Resp.IsSuccessStatusCode)
+                    return new AiModelListResult(false, new List<AiModelOption>(),
+                        $"Ollama HTTP {(int)v1Resp.StatusCode}: {Truncate(v1Raw, 300)}", v1Endpoint);
+                return new AiModelListResult(true, ParseModelList(LlmProviderKind.OpenAI, v1Raw), null, v1Endpoint);
+            }
+
+            if (cfg.Kind == LlmProviderKind.Bedrock)
+            {
+                var useSigV4 = !string.IsNullOrWhiteSpace(cfg.AccessKeyId) && !string.IsNullOrWhiteSpace(plainSecretKey);
+                var useBearer = !string.IsNullOrWhiteSpace(plainApiKey);
+                if (!useSigV4 && !useBearer)
+                    return new AiModelListResult(false, new List<AiModelOption>(),
+                        "Enter AWS Access Key + Secret Key (or a Bedrock API Key) above first to list Bedrock models.");
+
+                var region = string.IsNullOrWhiteSpace(cfg.Region) ? "us-east-1" : cfg.Region.Trim();
+                var controlBase = NormalizeBedrockControlBaseUrl(region, cfg.BaseUrl);
+                var (okUrl, urlErr) = await ValidateProviderUrlAsync(controlBase, token).ConfigureAwait(false);
+                if (!okUrl) return new AiModelListResult(false, new List<AiModelOption>(), urlErr ?? "Blocked URL.");
+
+                var merged = new List<AiModelOption>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string? lastError = null;
+                var anySucceeded = false;
+
+                async Task QueryBedrockAsync(string url, bool isProfiles)
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    if (useSigV4)
+                    {
+                        AwsSigV4Signer.SignRequest(req, Array.Empty<byte>(), region, "bedrock",
+                            cfg.AccessKeyId!.Trim(), plainSecretKey!.Trim(), plainSessionToken);
+                    }
+                    else
+                    {
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", plainApiKey!.Trim());
+                    }
+                    using var resp = await client.SendAsync(req, token).ConfigureAwait(false);
+                    var raw = await resp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        anySucceeded = true;
+                        foreach (var opt in ParseModelList(LlmProviderKind.Bedrock, raw, isProfiles))
+                        {
+                            if (seen.Add(opt.Id)) merged.Add(opt);
+                        }
+                    }
+                    else
+                    {
+                        lastError = $"Bedrock HTTP {(int)resp.StatusCode} ({(isProfiles ? "inference-profiles" : "foundation-models")}): {Truncate(raw, 280)}";
+                    }
+                }
+
+                await QueryBedrockAsync($"{controlBase}/inference-profiles?maxResults=200", isProfiles: true).ConfigureAwait(false);
+                await QueryBedrockAsync($"{controlBase}/foundation-models?byOutputModality=TEXT", isProfiles: false).ConfigureAwait(false);
+
+                if (!anySucceeded)
+                    return new AiModelListResult(false, new List<AiModelOption>(),
+                        lastError ?? "Failed to query Amazon Bedrock models.", controlBase);
+
+                return new AiModelListResult(true, merged, null, controlBase);
+            }
+
+            // OpenAI / OpenRouter / LiteLLM
+            var openAiBase = NormalizeOpenAiBaseUrl(cfg.Kind, cfg.BaseUrl);
+            var (okOpenAiUrl, openAiErr) = await ValidateProviderUrlAsync(openAiBase, token).ConfigureAwait(false);
+            if (!okOpenAiUrl) return new AiModelListResult(false, new List<AiModelOption>(), openAiErr ?? "Blocked URL.");
+            var modelsEndpoint = $"{openAiBase}/models";
+            using var openAiReq = new HttpRequestMessage(HttpMethod.Get, modelsEndpoint);
+            if (!string.IsNullOrWhiteSpace(plainApiKey))
+                openAiReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", plainApiKey);
+            if (cfg.Kind == LlmProviderKind.OpenRouter)
+            {
+                openAiReq.Headers.TryAddWithoutValidation("HTTP-Referer", "https://dockmanager.local");
+                openAiReq.Headers.TryAddWithoutValidation("X-Title", "eh.DockManager");
+            }
+            using var openAiResp = await client.SendAsync(openAiReq, token).ConfigureAwait(false);
+            var openAiRaw = await openAiResp.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            if (!openAiResp.IsSuccessStatusCode)
+            {
+                var hint = string.IsNullOrWhiteSpace(plainApiKey) && (int)openAiResp.StatusCode is 401 or 403
+                    ? "Enter a valid API Key above first, then retry Load Models."
+                    : $"{cfg.Kind} HTTP {(int)openAiResp.StatusCode}: {Truncate(openAiRaw, 300)}";
+                return new AiModelListResult(false, new List<AiModelOption>(), hint, modelsEndpoint);
+            }
+            return new AiModelListResult(true, ParseModelList(cfg.Kind, openAiRaw), null, modelsEndpoint);
+        }
+        catch (Exception ex)
+        {
+            return new AiModelListResult(false, new List<AiModelOption>(), Truncate(ex.Message, 300));
+        }
+    }
+
+    public async Task<AiProviderTestResult> TestDraftProviderAsync(
+        AiProviderDraftSpec spec,
+        CancellationToken ct,
+        long userId = 0,
+        string? username = null)
+    {
+        if (string.IsNullOrWhiteSpace(spec.Model))
+            return new AiProviderTestResult(false, 0, null, "Select or enter a Model ID first.");
+
+        var (cfg, _, _, _) = await ResolveDraftProviderAsync(spec, ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(cfg.BaseUrl))
+        {
+            var (okUrl, urlErr) = await ValidateProviderUrlAsync(cfg.BaseUrl, ct).ConfigureAwait(false);
+            if (!okUrl) return new AiProviderTestResult(false, 0, cfg.Model, urlErr ?? "Blocked Base URL.");
+        }
+
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            var history = new List<ConversationTurn> { new("user", "Reply with exactly: OK") };
+            var turn = await InvokeLlmAsync(cfg, "You are a connectivity test probe.", history, new JsonArray(), 256, ct)
+                .ConfigureAwait(false);
+            sw.Stop();
+            await TryRecordUsageAsync(new AiTokenUsageRecord
+            {
+                UserId = userId,
+                Username = string.IsNullOrWhiteSpace(username) ? "system" : username,
+                ProviderId = cfg.Id > 0 ? cfg.Id : null,
+                ProviderName = cfg.Name,
+                ProviderKind = cfg.Kind,
+                Model = cfg.Model,
+                Operation = "test",
+                View = "ai",
+                PromptTokens = turn.Usage.PromptTokens,
+                CompletionTokens = turn.Usage.CompletionTokens,
+                CachedTokens = turn.Usage.CachedTokens,
+                TotalTokens = turn.Usage.TotalTokens,
+                IsEstimated = turn.Usage.IsEstimated,
+                LlmCalls = 1,
+                ToolCalls = 0,
+                LatencyMs = sw.ElapsedMilliseconds,
+                Success = true,
+                Timestamp = DateTimeOffset.UtcNow
+            }, ct).ConfigureAwait(false);
+            var preview = turn.Text.Trim();
+            if (preview.Length > 120) preview = preview[..120] + "...";
+            return new AiProviderTestResult(true, sw.ElapsedMilliseconds, cfg.Model,
+                string.IsNullOrWhiteSpace(preview) ? "Connected successfully." : $"Connected ({preview})");
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return new AiProviderTestResult(false, sw.ElapsedMilliseconds, cfg.Model, ex.Message);
+        }
+    }
+
+    public async Task<List<AiToolDescriptor>> ListAvailableToolsAsync(CancellationToken ct = default)
+    {
+        var allKey = new McpApiKey { Id = 0, Name = "guardrails-catalog", Scopes = "*:*", Enabled = true };
+        using var req = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+        var resp = await _mcp.HandleAsync(req.RootElement, allKey, ct).ConfigureAwait(false);
+        var allTools = resp?["result"]?["tools"] as JsonArray ?? new JsonArray();
+        var list = new List<AiToolDescriptor>();
+        using var emptyArgs = JsonDocument.Parse("{}");
+        foreach (var node in allTools)
+        {
+            if (node is not JsonObject obj) continue;
+            var name = obj["name"]?.GetValue<string>() ?? "";
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var desc = obj["description"]?.GetValue<string>() ?? "";
+            var hasPolicy = McpServer.TryGetToolPolicy(name, emptyArgs.RootElement, out var resource, out var action);
+            var res = hasPolicy ? resource : "*";
+            var act = hasPolicy ? action : "write";
+            var destructive = IsDestructiveToolCall(name, act, null);
+            list.Add(new AiToolDescriptor(name, res, act, destructive, Truncate(desc, 160)));
+        }
+        return list.OrderBy(t => t.Resource, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     public async Task<AiProviderTestResult> TestProviderAsync(
@@ -510,12 +1117,12 @@ public sealed class LlmAssistantService
         if (!guardrails.Enabled)
         {
             return new AiChatResponse(false, null, null, null, new List<AiToolTraceItem>(),
-                Error: "AI Copilot is currently disabled by administrator guardrails (AI & Guardrails -> Master Switch).");
+                Error: "AI Assistant is currently disabled by administrator guardrails (AI & Guardrails -> Master Switch).");
         }
         if (!guardrails.AllowNonAdminUsers && user.Role != UserRole.Admin)
         {
             return new AiChatResponse(false, null, null, null, new List<AiToolTraceItem>(),
-                Error: "AI Copilot access is restricted to Administrators by current guardrails.");
+                Error: "AI Assistant access is restricted to Administrators by current guardrails.");
         }
         foreach (var msg in messages)
         {
@@ -540,6 +1147,7 @@ public sealed class LlmAssistantService
         if (guardrails.ReadOnlyMode)
             capScopes = McpScopes.Parse(McpScopes.IntersectScopes(capScopes, McpScopes.Parse("*:read")));
         var effectiveScopeStr = McpScopes.IntersectScopes(rbacInfo.Scopes, capScopes);
+        effectiveScopeStr = StripVaultPrivilegedActions(effectiveScopeStr);
         var syntheticKey = new McpApiKey
         {
             Id = 0,
@@ -582,7 +1190,7 @@ public sealed class LlmAssistantService
 
         var guardrails = await GetGuardrailsAsync(ct).ConfigureAwait(false);
         if (!guardrails.Enabled)
-            return new AiChatResponse(false, null, null, null, pending.Trace, Error: "AI Copilot is currently disabled by guardrails.");
+            return new AiChatResponse(false, null, null, null, pending.Trace, Error: "AI Assistant is currently disabled by guardrails.");
 
         var provider = await _store.GetLlmProviderByIdAsync(pending.ProviderId, ct).ConfigureAwait(false);
         if (provider is null || !provider.Enabled)
@@ -856,6 +1464,29 @@ public sealed class LlmAssistantService
         return enabled.FirstOrDefault(p => p.IsDefault) ?? enabled[0];
     }
 
+    public static string StripVaultPrivilegedActions(string scopes)
+    {
+        if (string.IsNullOrWhiteSpace(scopes)) return scopes;
+        var tokens = scopes.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var kept = new List<string>(tokens.Length);
+        foreach (var tok in tokens)
+        {
+            var parts = tok.Split(':', 3);
+            if (parts.Length >= 2 && string.Equals(parts[0], "vault", StringComparison.OrdinalIgnoreCase))
+            {
+                var acts = parts[1].Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(a => !string.Equals(a, "reveal", StringComparison.OrdinalIgnoreCase)
+                             && !string.Equals(a, "backup", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                if (acts.Length == 0) continue;
+                kept.Add(parts.Length == 3 ? $"vault:{string.Join('+', acts)}:{parts[2]}" : $"vault:{string.Join('+', acts)}");
+                continue;
+            }
+            kept.Add(tok);
+        }
+        return string.Join(';', kept);
+    }
+
     private async Task<JsonArray> GetContextToolsAsync(
         McpApiKey syntheticKey,
         AiPageContext ctx,
@@ -1127,20 +1758,11 @@ public sealed class LlmAssistantService
         int maxOutputTokens,
         CancellationToken ct)
     {
-        var defaultBase = provider.Kind switch
-        {
-            LlmProviderKind.OpenRouter => "https://openrouter.ai/api/v1",
-            LlmProviderKind.Ollama => "http://localhost:11434/v1",
-            LlmProviderKind.LiteLLM => "http://localhost:4000/v1",
-            _ => "https://api.openai.com/v1"
-        };
-        var baseUrl = string.IsNullOrWhiteSpace(provider.BaseUrl) ? defaultBase : provider.BaseUrl.Trim().TrimEnd('/');
+        var baseUrl = NormalizeOpenAiBaseUrl(provider.Kind, provider.BaseUrl);
         var (okUrl, urlErr) = await ValidateProviderUrlAsync(baseUrl, ct).ConfigureAwait(false);
         if (!okUrl) throw new InvalidOperationException(urlErr ?? "Invalid provider URL.");
 
-        var endpoint = baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
-            ? baseUrl
-            : baseUrl + "/chat/completions";
+        var endpoint = baseUrl + "/chat/completions";
 
         var msgs = new JsonArray
         {
@@ -1250,13 +1872,11 @@ public sealed class LlmAssistantService
         int maxOutputTokens,
         CancellationToken ct)
     {
-        var baseUrl = string.IsNullOrWhiteSpace(provider.BaseUrl) ? "https://api.anthropic.com" : provider.BaseUrl.Trim().TrimEnd('/');
+        var baseUrl = NormalizeAnthropicRootUrl(provider.BaseUrl);
         var (okUrl, urlErr) = await ValidateProviderUrlAsync(baseUrl, ct).ConfigureAwait(false);
         if (!okUrl) throw new InvalidOperationException(urlErr ?? "Invalid Anthropic URL.");
 
-        var endpoint = baseUrl.EndsWith("/v1/messages", StringComparison.OrdinalIgnoreCase)
-            ? baseUrl
-            : baseUrl + "/v1/messages";
+        var endpoint = baseUrl + "/v1/messages";
 
         var msgs = new JsonArray();
         foreach (var h in history)
@@ -1366,7 +1986,7 @@ public sealed class LlmAssistantService
         int maxOutputTokens,
         CancellationToken ct)
     {
-        var baseUrl = string.IsNullOrWhiteSpace(provider.BaseUrl) ? "https://generativelanguage.googleapis.com" : provider.BaseUrl.Trim().TrimEnd('/');
+        var baseUrl = NormalizeGeminiRootUrl(provider.BaseUrl);
         var (okUrl, urlErr) = await ValidateProviderUrlAsync(baseUrl, ct).ConfigureAwait(false);
         if (!okUrl) throw new InvalidOperationException(urlErr ?? "Invalid Gemini URL.");
 

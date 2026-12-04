@@ -229,6 +229,9 @@ public sealed class DockerSocketClient : IDisposable
     public Task<string> PostRawAsync(string path, string? jsonBody, CancellationToken ct = default)
         => PostAsync(path, jsonBody, ct);
 
+    public Task<string> DeleteRawAsync(string path, CancellationToken ct = default)
+        => DeleteAsync(path, ct);
+
     private async Task<JsonDocument> GetJsonOrNullAsync(string path, CancellationToken ct)
     {
         using var resp = await _http.GetAsync(Url(path), ct).ConfigureAwait(false);

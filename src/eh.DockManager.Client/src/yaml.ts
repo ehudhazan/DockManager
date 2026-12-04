@@ -71,6 +71,23 @@ const SERVICE: SchemaNode = map(
     expose: sequence('Ports exposed to linked services only.', scalar('Container port', undefined, '8080')),
     ports: sequence('Published ports: [host:]container[/tcp|udp|sctp].', scalar('Port mapping', undefined, '"8080:80"')),
     volumes: sequence('Bind mounts and named volumes: source:target[:mode].', scalar('Volume mount', undefined, './data:/data')),
+    secrets: sequence(
+      'Mount encrypted Vault secrets into /run/secrets.',
+      map(
+        'Secret reference or mount specification.',
+        {
+          source: scalar('Top-level secret name declared under secrets:.'),
+          target: scalar('Target filename under /run/secrets or absolute path.'),
+          uid: scalar('Numeric owner UID.', undefined, '0'),
+          gid: scalar('Numeric group GID.', undefined, '0'),
+          mode: scalar('Octal file mode (default 0400).', ['0400', '0440', '0600']),
+          'x-vault-env': scalar('Expose secret value to entrypoint via Tier-3 env-bridge under this env var name.')
+        },
+        scalar('Secret name')
+      )
+    ),
+    'x-vault-env-bridge': scalar('Inject mounted secrets into process environment via Tier-3 bridge.', undefined, 'true'),
+    'x-vault-pull': scalar('Provision Tier-2 runtime Pull API credentials.', ['mtls', 'wrapped-token']),
     networks: sequence('Networks this service joins.', scalar('Network name')),
     depends_on: sequence('Services started before this one.', scalar('Service name')),
     restart: scalar('Restart policy.', ['no', 'always', 'unless-stopped', 'on-failure']),
@@ -143,7 +160,16 @@ export const COMPOSE_SCHEMA: SchemaNode = map('A docker-compose document.', {
     labels: sequence('Volume labels.', scalar('Label'))
   })),
   configs: map('Configs mounted into services.', {}, scalar('Config definition')),
-  secrets: map('Secrets mounted into services.', {}, scalar('Secret definition'))
+  secrets: map(
+    'Named secrets sourced from DockManager Vault or files.',
+    {},
+    map('Secret definition.', {
+      'x-vault': scalar('DockManager Vault secret name (or global:name / stack:name).'),
+      file: scalar('Host secret file path relative to the stack folder.'),
+      external: scalar('Reference an existing Vault or external secret.', ['true', 'false']),
+      name: scalar('Override external/Vault secret name.')
+    })
+  )
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -309,7 +335,15 @@ function lineStarts(lines: string[]): number[] {
  * (Returning a line-relative offset here once made applying a completion wipe everything
  * before the caret.)
  */
-export function suggest(text: string, caret: number): SuggestionState {
+export function suggest(text: string, caret: number, options?: { vaultSecretNames?: string[] }): SuggestionState {
+  const vaultSecretNames = options?.vaultSecretNames ?? [];
+  const vaultSecretCompletions = (prefix: string): Completion[] => {
+    const lower = prefix.toLowerCase();
+    return vaultSecretNames
+      .filter((n) => n.toLowerCase().startsWith(lower))
+      .slice(0, 20)
+      .map((n) => ({ label: n, detail: 'Vault secret', insertText: n }));
+  };
   const lines = splitLines(text);
   const starts = lineStarts(lines);
   // The caret belongs to the last line whose start is at or before it.
@@ -344,6 +378,15 @@ export function suggest(text: string, caret: number): SuggestionState {
     const prefix = line.slice(valueStart + leading.length, column);
     const node = resolveSchema([...path, key]);
     let items = valueCompletions(node, prefix);
+    if (
+      vaultSecretNames.length > 0 &&
+      ((key === 'source' && path[0] === 'services' && path[path.length - 1] === 'secrets') ||
+        (key === 'x-vault' && path[0] === 'secrets'))
+    ) {
+      const secretItems = vaultSecretCompletions(prefix);
+      const seen = new Set(secretItems.map((s) => s.label));
+      items = [...secretItems, ...items.filter((i) => !seen.has(i.label))];
+    }
     const empty = rawRest.trim().length === 0;
     if (empty && (node.kind === 'map' || node.kind === 'sequence')) {
       // Opening a mapping or a list: the child belongs on the next line, one level in.
@@ -367,12 +410,17 @@ export function suggest(text: string, caret: number): SuggestionState {
   if (dash && afterDash.trim().length === 0) {
     const item = parent.kind === 'sequence' ? parent.item : undefined;
     const replaceFrom = lineStart + indent + dash.length;
+    const baseItems = item ? itemCompletions(item, '') : [];
+    const secretItems =
+      vaultSecretNames.length > 0 && path[0] === 'services' && path[path.length - 1] === 'secrets'
+        ? vaultSecretCompletions('')
+        : [];
     return {
       kind: 'item',
       context: path.join(' → '),
       prefix: '',
       replaceFrom,
-      items: item ? itemCompletions(item, '') : [],
+      items: [...secretItems, ...baseItems],
       auto: true
     };
   }
@@ -381,12 +429,18 @@ export function suggest(text: string, caret: number): SuggestionState {
   const replaceFrom = lineStart + indent + dash.length;
   const prefix = line.slice(indent + dash.length, column);
   const node = parent.kind === 'sequence' ? parent.item ?? scalar('') : parent;
+  let items = keyCompletions(node, prefix);
+  if (dash && vaultSecretNames.length > 0 && path[0] === 'services' && path[path.length - 1] === 'secrets') {
+    const secretItems = vaultSecretCompletions(prefix);
+    const seen = new Set(secretItems.map((s) => s.label));
+    items = [...secretItems, ...items.filter((i) => !seen.has(i.label))];
+  }
   return {
     kind: 'key',
     context: path.join(' → ') || 'document',
     prefix,
     replaceFrom,
-    items: keyCompletions(node, prefix),
+    items,
     auto: true
   };
 }

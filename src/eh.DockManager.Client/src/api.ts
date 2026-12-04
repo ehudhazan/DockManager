@@ -46,6 +46,9 @@ import type {
   SelfRollbackImageInfo,
   SelfUpdateStatus,
   SessionUser,
+  StackAnalyzeResult,
+  StackMigrateRequest,
+  StackMigrateResult,
   StackSecretMeta,
   StackStats,
   StackSummary,
@@ -58,6 +61,22 @@ import type {
   UpdateHistoryEntry,
   UserInfo,
   UserSessionInfo,
+  VaultBackupConflictMode,
+  VaultBackupPreviewResult,
+  VaultBackupRestoreResult,
+  VaultCaRotationStatus,
+  VaultContentValidation,
+  VaultGenerateRequest,
+  VaultGenerateResult,
+  VaultLease,
+  VaultRevealResult,
+  VaultRotationHook,
+  VaultSecretDetail,
+  VaultSecretKind,
+  VaultSecretSummary,
+  VaultSettings,
+  VaultStatus,
+  VaultSyncResult,
   WebhookInfo
 } from './types';
 import type { YamlIssue } from './yaml';
@@ -96,6 +115,30 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
       throw new Error(typeof message === 'string' ? message : JSON.stringify(message));
     }
     return body as T;
+  }
+  throw new Error('TOTP step-up verification failed after multiple attempts.');
+}
+
+async function reqBlob(path: string, init: RequestInit = {}): Promise<Blob> {
+  let stepUpCode: string | null = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const headers = new Headers(init.headers);
+    if (!headers.has('X-Requested-With')) headers.set('X-Requested-With', 'eh-dockmanager');
+    if (stepUpCode) headers.set('X-EHDM-Totp', stepUpCode);
+    const response = await fetch(path, { credentials: 'same-origin', ...init, headers });
+    if (response.ok) return response.blob();
+    const text = await response.text().catch(() => '');
+    const body = text.length > 0 ? safeParse(text) : undefined;
+    if (response.status === 403 && body?.requiresStepUp === true && stepUpHandler) {
+      const action = typeof body.action === 'string' ? body.action : undefined;
+      const error = attempt > 0 && typeof body.error === 'string' ? body.error : undefined;
+      const code = await stepUpHandler({ action, error });
+      if (code === null) throw new Error('Action cancelled.');
+      stepUpCode = code;
+      continue;
+    }
+    const message = (body && (body.error || body.title)) || `${response.status} ${response.statusText}`;
+    throw new Error(typeof message === 'string' ? message : JSON.stringify(message));
   }
   throw new Error('TOTP step-up verification failed after multiple attempts.');
 }
@@ -677,6 +720,11 @@ export const api = {
   }) => post<LlmProviderInfo>('/api/ai/providers', payload),
   deleteAiProvider: (id: number) => del<{ deleted: boolean }>(`/api/ai/providers/${id}`),
   testAiProvider: (id: number) => post<AiProviderTestResult>(`/api/ai/providers/${id}/test`),
+  testAiProviderDraft: (payload: import('./types').AiProviderProbeRequest) =>
+    post<AiProviderTestResult>('/api/ai/providers/test', payload),
+  listAiModels: (payload: import('./types').AiProviderProbeRequest) =>
+    post<import('./types').AiModelListResult>('/api/ai/providers/models', payload),
+  aiTools: () => get<import('./types').AiToolDescriptor[]>('/api/ai/tools'),
   aiChat: (payload: { providerId?: number | null; messages: AiInputMessage[]; context?: AiPageContext }) =>
     post<AiChatResponse>('/api/ai/chat', payload),
   aiConfirm: (token: string, approved: boolean) =>
@@ -738,11 +786,133 @@ export const api = {
     }>(`/api/events/recent${suffix}`);
   },
   backupUrl: '/api/system/backup',
-  restoreBackup: (file: Blob, confirm: boolean) =>
-    req<{ dryRun?: boolean; restored?: boolean; entryCount?: number; entries?: string[]; preRestoreBackup?: string; restarting?: boolean }>(
-      `/api/system/restore?confirm=${confirm}`,
-      { method: 'POST', body: file }
-    ),
+  createSystemBackup: (opts?: { pin?: boolean; passphrase?: string; includePki?: boolean }) =>
+    reqBlob('/api/system/backup', {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify(opts ?? {})
+    }),
+  restoreBackup: (file: Blob, confirm: boolean, opts?: { mode?: 'all' | 'vault-only'; passphrase?: string }) => {
+    const qs = new URLSearchParams({ confirm: String(confirm) });
+    if (opts?.mode) qs.set('mode', opts.mode);
+    const headers: Record<string, string> = {};
+    if (opts?.passphrase) headers['X-Backup-Passphrase'] = opts.passphrase;
+    return req<{
+      dryRun?: boolean;
+      restored?: boolean;
+      mode?: string;
+      vaultRestored?: boolean;
+      hasDatabase?: boolean;
+      hasConfig?: boolean;
+      hasVaultBundle?: boolean;
+      hasMasterKeyEnvelope?: boolean;
+      hasPkiBundle?: boolean;
+      entryCount?: number;
+      entries?: string[];
+      preRestoreBackup?: string;
+      restarting?: boolean;
+    }>(`/api/system/restore?${qs.toString()}`, { method: 'POST', headers, body: file });
+  },
+
+  // ── Built-in Secret Vault ───────────────────────────────────────────────
+  vault: {
+    status: () => get<VaultStatus>('/api/vault/status'),
+    settings: () => get<VaultSettings>('/api/vault/settings'),
+    saveSettings: (payload: VaultSettings) => put<VaultSettings>('/api/vault/settings', payload),
+    list: (params?: { scope?: string; stack?: string; kind?: string; health?: string; query?: string }) => {
+      const qs = new URLSearchParams();
+      if (params?.scope) qs.set('scope', params.scope);
+      if (params?.stack) qs.set('stack', params.stack);
+      if (params?.kind) qs.set('kind', params.kind);
+      if (params?.health) qs.set('health', params.health);
+      if (params?.query) qs.set('query', params.query);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return get<VaultSecretSummary[]>(`/api/vault/secrets${suffix}`);
+    },
+    get: (id: number) => get<VaultSecretDetail>(`/api/vault/secrets/${id}`),
+    audit: (id: number) => get<AuditLogEntry[]>(`/api/vault/secrets/${id}/audit`),
+    create: (payload: {
+      scope: 'global' | 'stack';
+      stackName?: string | null;
+      name: string;
+      kind: VaultSecretKind | string;
+      value: string;
+      description?: string | null;
+      tags?: string[];
+      expiresAt?: string | null;
+      rotationIntervalDays?: number | null;
+      defaultHook?: VaultRotationHook | string;
+      changeNote?: string | null;
+    }) => post<VaultSecretSummary>('/api/vault/secrets', payload),
+    update: (
+      id: number,
+      payload: {
+        value?: string | null;
+        kind?: VaultSecretKind | string;
+        description?: string | null;
+        tags?: string[];
+        expiresAt?: string | null;
+        clearExpiresAt?: boolean;
+        rotationIntervalDays?: number | null;
+        defaultHook?: VaultRotationHook | string;
+        changeNote?: string | null;
+        syncNow?: boolean;
+      }
+    ) => put<{ detail: VaultSecretDetail; syncResults: VaultSyncResult[] }>(`/api/vault/secrets/${id}`, payload),
+    reveal: (id: number, version?: number) =>
+      post<VaultRevealResult>(`/api/vault/secrets/${id}/reveal`, version ? { version } : {}),
+    logCopy: (id: number) => post<{ logged: boolean }>(`/api/vault/secrets/${id}/copy`, {}),
+    rollback: (id: number, version: number, syncNow = true) =>
+      post<{ detail: VaultSecretDetail; syncResults: VaultSyncResult[] }>(`/api/vault/secrets/${id}/rollback`, {
+        version,
+        syncNow
+      }),
+    prune: (id: number, keepLatest = 5) =>
+      post<{ deleted: number }>(`/api/vault/secrets/${id}/prune`, { keepLatest }),
+    delete: (id: number, force = false) =>
+      del<{ deleted: boolean }>(`/api/vault/secrets/${id}?force=${force}`),
+    generate: (payload: VaultGenerateRequest) => post<VaultGenerateResult>('/api/vault/generate', payload),
+    validate: (kind: VaultSecretKind | string, value: string) =>
+      post<VaultContentValidation>('/api/vault/validate', { kind, value }),
+    analyzeStack: (payload: { stackName?: string; yaml: string; envContent?: string | null }) =>
+      post<StackAnalyzeResult>('/api/vault/analyze-stack', payload),
+    migrateStack: (payload: StackMigrateRequest) => post<StackMigrateResult>('/api/vault/migrate-stack', payload),
+    syncStack: (name: string, hostId?: number | null) =>
+      post<VaultSyncResult>(`/api/vault/stacks/${encodeURIComponent(name)}/sync${hostId ? `?hostId=${hostId}` : ''}`, {}),
+    leases: (includeInactive = false, stack?: string) => {
+      const qs = new URLSearchParams();
+      if (includeInactive) qs.set('includeInactive', '1');
+      if (stack) qs.set('stack', stack);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return get<VaultLease[]>(`/api/vault/leases${suffix}`);
+    },
+    revokeLease: (id: string) => del<{ revoked: boolean }>(`/api/vault/leases/${encodeURIComponent(id)}`),
+    seal: () => post<{ sealed: boolean }>('/api/vault/seal', {}),
+    unseal: (passphrase?: string) => post<{ unsealed: boolean }>('/api/vault/unseal', { passphrase }),
+    setSealMode: (enableSealedMode: boolean, passphrase?: string) =>
+      post<{ sealedMode: boolean; kekId: string }>('/api/vault/seal-mode', { enableSealedMode, passphrase }),
+    rotateMasterKek: (passphrase?: string) =>
+      post<{ rotated: boolean; kekId: string; rotatedAt?: string }>('/api/vault/keys/rotate-master', { passphrase }),
+    rotateCa: (graceDays = 7) =>
+      post<{ caStatus: VaultCaRotationStatus; resyncedStacks: number }>('/api/vault/ca/rotate', { graceDays }),
+    retireCa: () => post<VaultCaRotationStatus>('/api/vault/ca/retire', {}),
+    exportBackup: (payload: {
+      passphrase: string;
+      scopeFilter?: string;
+      stacks?: string[];
+      includeHistory?: boolean;
+      includeBindings?: boolean;
+    }) =>
+      reqBlob('/api/vault/backup/export', {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify(payload)
+      }),
+    previewBackup: (archiveBase64: string, passphrase: string, mode: VaultBackupConflictMode) =>
+      post<VaultBackupPreviewResult>('/api/vault/backup/preview', { archiveBase64, passphrase, mode }),
+    restoreBackup: (archiveBase64: string, passphrase: string, mode: VaultBackupConflictMode, syncStacks = true) =>
+      post<VaultBackupRestoreResult>('/api/vault/backup/restore', { archiveBase64, passphrase, mode, syncStacks })
+  },
 
   // ── Host Monitor (P5.5–P5.9) ────────────────────────────────────────────
   hostCapabilities: (id: number) => get<HostCapabilities>(`/api/hosts/${id}/capabilities`),

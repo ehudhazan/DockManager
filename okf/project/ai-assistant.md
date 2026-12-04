@@ -4,7 +4,7 @@ title: Contextual AI assistant and smart recommendations
 description: How the built-in contextual AI assistant connects to 7 BYOK LLM providers securely via CryptoVault and pure-C# AWS SigV4, generates contextual recommendations, and runs read-only or user-confirmed MCP tools.
 tags: [ai, llm, bedrock, sigv4, recommendations, mcp, security, ssrf]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T14:23:53Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T15:27:30Z }
 sources:
   - id: llm-service
     resource: ../../src/eh.DockManager.Server/Ai/LlmAssistantService.cs
@@ -22,39 +22,41 @@ sources:
 `LlmAssistantService` supports 7 bring-your-own-key (BYOK) provider backends without adding any
 external AI or AWS SDK NuGet packages:[^llm-service]
 
-| `LlmProviderKind` | Auth & transport | Notes |
-|-------------------|------------------|-------|
-| `OpenAI` | Bearer API key (`/v1/chat/completions`) | Default model `gpt-4o-mini` |
-| `Anthropic` | `x-api-key` (`/v1/messages`) | Default model `claude-3-5-sonnet-latest` |
-| `Gemini` | API key (`/v1beta/...:generateContent`) | Default model `gemini-2.5-flash` |
-| `OpenRouter` | Bearer API key (`/api/v1/chat/completions`) | Default model `openai/gpt-4o-mini` |
-| `LiteLLM` | Bearer API key (configurable base URL) | OpenAI-compatible gateway |
-| `Ollama` | Local or remote HTTP endpoint | Key optional for self-hosted Ollama |
-| `Bedrock` | Pure-C# `AwsSigV4Signer` (`AWS4-HMAC-SHA256`) or Bedrock API key | Signs `bedrock-runtime.<region>.amazonaws.com/model/.../converse` with zero AWS SDK NuGets |
+| `LlmProviderKind` | Auth & transport | Normalized endpoint & model discovery |
+|-------------------|------------------|---------------------------------------|
+| `OpenAI` | Bearer API key (`/v1/chat/completions`) | `GET /v1/models` live discovery |
+| `Anthropic` | `x-api-key` (`/v1/messages`) | `NormalizeAnthropicRootUrl` strips trailing `/v1`; `GET /v1/models?limit=100` |
+| `Gemini` | API key (`x-goog-api-key`, `/v1beta/...:generateContent`) | `NormalizeGeminiRootUrl` strips trailing `/v1beta`; `GET /v1beta/models?pageSize=1000` (`generateContent` filter) |
+| `OpenRouter` | Bearer API key (`/api/v1/chat/completions`) | `GET /api/v1/models` live discovery (works unauthenticated in `+ Add Provider`) |
+| `LiteLLM` | Bearer API key (configurable base URL) | `GET {base}/models` live discovery |
+| `Ollama` | Local or remote HTTP endpoint | Key optional; `GET /api/tags` with `/v1/models` fallback |
+| `Bedrock` | Pure-C# `AwsSigV4Signer` (`AWS4-HMAC-SHA256`) or Bedrock API key | `POST /model/.../converse`; `GET /inference-profiles` + `/foundation-models?byOutputModality=TEXT` via `NormalizeBedrockControlBaseUrl` (bodyless `GET` SigV4 omits `content-type` from `SignedHeaders`) |
 
 * **Encrypted credentials & redaction:** `EncryptedApiKey`, `EncryptedSecretKey`, and
   `EncryptedSessionToken` are encrypted at rest in SQLite via `CryptoVault.ProtectSecret` and tagged
   `[JsonIgnore]` so API responses never expose secret material.
+* **Live model discovery, pre-save probe & modal flow:** `LlmProvidersPanel.tsx` displays connected providers with a clean empty state and a `+ Add Provider` / `Edit` modal (`ProviderEditorModal`) with equal 7-provider cards and no pre-filled `OpenAI` default form or deprecated `claude-3-5-sonnet-*` suggestions. Step 2 (**Connection & Credentials**) precedes Step 3 (**Model Selection**), so **Load Models** (`POST /api/ai/providers/models`) and **Test Connection** (`POST /api/ai/providers/test`) execute using draft or stored encrypted credentials before saving, with searchable live model selection (multi-token search + keyboard navigation) and visual `ScopeMatrixEditor` (`mcpScopeCap`).
 * **SSRF protection:** `LlmAssistantService.ValidateProviderUrlAsync` blocks `169.254.169.254`,
   `metadata.google.internal`, non-`http(s)` schemes, and disallowed metadata targets while allowing
-  explicit private gateways (such as LAN Ollama or LiteLLM instances).
-* **Route separation from `/mcp`:** `/api/ai/providers*`, `/api/ai/guardrails`, `/api/ai/usage`, and `/api/ai/chat*`
+  explicit private gateways (such as LAN Ollama or LiteLLM instances) on both chat calls and model discovery.
+* **Route separation from `/mcp`:** `/api/ai/providers*`, `/api/ai/tools`, `/api/ai/guardrails`, `/api/ai/usage`, and `/api/ai/chat*`
   are excluded from the `/mcp` tool surface (`route-tool-allowlist.json`) so external MCP agents cannot
   alter configured LLM credentials, weaken organization safety guardrails, or drive nested model loops.
 
 # Dedicated AI & Guardrails menu and safety limits (`AiGuardrailsConfig`)
 
 A dedicated admin **AI & Guardrails** view (`#ai`, `Configure` group in `NAV`, rendered by
-`AiSettingsView.tsx`) exposes four tabs (**Guardrails & Limitations**, **Usage & Tokens**,
+`AiSettingsView.tsx` with a top `+ Add Provider` CTA) exposes four tabs (**Guardrails & Limitations**, **Usage & Tokens**,
 **LLM Providers (BYOK)**, and **External MCP & Audit**), persisted in SQLite (`ai.guardrails` via
-`GET`/`PUT /api/ai/guardrails`) and enforced server-side inside `LlmAssistantService`:[^llm-service]
+`GET`/`PUT /api/ai/guardrails`) and enforced server-side inside `LlmAssistantService` (branded **AI Assistant** across UI and error messages):[^llm-service]
 
-* **Master switch & RBAC gate:** `Enabled` toggles AI chat completions globally; `AllowNonAdminUsers`
+* **Master switch & RBAC gate:** `Enabled` toggles AI Assistant chat completions globally; `AllowNonAdminUsers`
   keeps non-admin accounts blocked unless explicitly permitted (bounded by `RbacService` scopes).
 * **Execution boundaries:** `ReadOnlyMode` locks all tool calls to `list`/`read`, `BlockDestructiveTools`
   hides and refuses deletes/`exec_command`/rollbacks/`restore_backup`/`regenerate_certificate`/`signal_host_process`,
   `RequireApprovalForWrites` pauses mutating tools for explicit confirmation, and
   `RequireTotpForDestructive` triggers TOTP step-up verification when 2FA is active.
+* **Searchable MCP tool blocklist:** `GET /api/ai/tools` (`ListAvailableToolsAsync`) supplies the live MCP tool catalog (`name`, `resource`, `action`, `isDestructive`, `description`) with **High-Impact** / **All Tools** / **Blocked** filters and search inside `AiSettingsView.tsx`.
 * **Egress scrubbing, output cap & token budgets:** `RedactSecretsInPrompts` scrubs `ehdm_…`, API keys (`sk-…`), `AKIA…`,
   `Bearer` headers, and PEM private-key blocks before sending prompts or tool outputs to any model;
   `MaxToolStepsCap` (`1–10`), `MaxPromptChars` (`500–32,000`), `MaxMessagesPerConversation` (`4–40`),

@@ -241,6 +241,31 @@ const enumValue = (state, label) => state.items.find((item) => item.label === la
   eq(merged[0].line, 1, 'merge: sorted by line');
 }
 
+// ── secrets: schema & live Vault secret completions ────────────────────────────
+
+{
+  const doc = 'services:\n  db:\n    secrets:\n      - ';
+  const r = suggest(doc, doc.length, { vaultSecretNames: ['db_password', 'api_key'] });
+  ok(r.items.some((i) => i.label === 'db_password' && i.detail === 'Vault secret'),
+    'service secrets list item suggests live Vault secret names');
+  ok(r.items.some((i) => i.label === 'source'),
+    'service secrets list item also suggests mapping keys (source, target, mode)');
+}
+
+{
+  const doc = 'services:\n  db:\n    x-vault-pull: ';
+  const r = suggest(doc, doc.length);
+  ok(r.items.some((i) => i.label === 'mtls') && r.items.some((i) => i.label === 'wrapped-token'),
+    'x-vault-pull suggests mtls and wrapped-token');
+}
+
+{
+  const doc = 'secrets:\n  db_pass:\n    x-vault: ';
+  const r = suggest(doc, doc.length, { vaultSecretNames: ['db_password'] });
+  ok(r.items.some((i) => i.label === 'db_password'),
+    'top-level secrets.<name>.x-vault suggests live Vault secret names');
+}
+
 // ── Report ─────────────────────────────────────────────────────────────────────
 
 if (failures.length > 0) {

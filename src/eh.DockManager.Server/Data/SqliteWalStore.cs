@@ -456,6 +456,95 @@ public sealed class SqliteWalStore
         CREATE INDEX IF NOT EXISTS IX_AiUsage_Timestamp ON AiUsageLogs(Timestamp DESC);
         CREATE INDEX IF NOT EXISTS IX_AiUsage_User_Timestamp ON AiUsageLogs(UserId, Timestamp DESC);
         CREATE INDEX IF NOT EXISTS IX_AiUsage_Provider_Model ON AiUsageLogs(ProviderName, Model, Timestamp DESC);
+
+        CREATE TABLE IF NOT EXISTS VaultKeyEnvelope (
+            Id                 INTEGER PRIMARY KEY CHECK (Id = 1),
+            KekId              TEXT NOT NULL,
+            Algorithm          TEXT NOT NULL DEFAULT 'AES-256-GCM',
+            SealedMode         INTEGER NOT NULL DEFAULT 0,
+            WrappedKek         TEXT NOT NULL,
+            PassphraseSalt     TEXT,
+            PassphraseVerifier TEXT,
+            CreatedAt          TEXT NOT NULL,
+            RotatedAt          TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS VaultSecrets (
+            Id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+            Scope                TEXT NOT NULL DEFAULT 'global',
+            StackName            TEXT NOT NULL DEFAULT '',
+            Name                 TEXT NOT NULL,
+            Kind                 INTEGER NOT NULL DEFAULT 0,
+            Description          TEXT,
+            TagsJson             TEXT NOT NULL DEFAULT '[]',
+            CurrentVersion       INTEGER NOT NULL DEFAULT 1,
+            ExpiresAt            TEXT,
+            RotationIntervalDays INTEGER,
+            LastRotatedAt        TEXT,
+            DefaultHook          INTEGER NOT NULL DEFAULT 0,
+            CreatedBy            TEXT,
+            CreatedAt            TEXT NOT NULL,
+            UpdatedAt            TEXT NOT NULL,
+            UNIQUE(Scope, StackName, Name)
+        );
+        CREATE INDEX IF NOT EXISTS IX_VaultSecrets_Stack ON VaultSecrets(Scope, StackName, Name);
+
+        CREATE TABLE IF NOT EXISTS VaultSecretVersions (
+            Id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            SecretId       INTEGER NOT NULL,
+            Version        INTEGER NOT NULL,
+            WrappedDek     TEXT NOT NULL,
+            EncryptedValue TEXT NOT NULL,
+            ValueSha256    TEXT NOT NULL,
+            ByteLength     INTEGER NOT NULL DEFAULT 0,
+            ChangeNote     TEXT,
+            CreatedBy      TEXT,
+            CreatedAt      TEXT NOT NULL,
+            UNIQUE(SecretId, Version),
+            FOREIGN KEY (SecretId) REFERENCES VaultSecrets(Id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS IX_VaultVersions_Secret ON VaultSecretVersions(SecretId, Version DESC);
+
+        CREATE TABLE IF NOT EXISTS VaultBindings (
+            Id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            SecretId      INTEGER NOT NULL,
+            StackName     TEXT NOT NULL,
+            ServiceName   TEXT NOT NULL,
+            DeliveryTier  INTEGER NOT NULL DEFAULT 0,
+            TargetPath    TEXT NOT NULL,
+            EnvVarName    TEXT,
+            FileMode      TEXT NOT NULL DEFAULT '0400',
+            Uid           TEXT,
+            Gid           TEXT,
+            RotationHook  INTEGER NOT NULL DEFAULT 0,
+            SyncedVersion INTEGER NOT NULL DEFAULT 0,
+            LastSyncedAt  TEXT,
+            LastHostId    INTEGER,
+            UNIQUE(SecretId, StackName, ServiceName, TargetPath),
+            FOREIGN KEY (SecretId) REFERENCES VaultSecrets(Id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS IX_VaultBindings_StackSvc ON VaultBindings(StackName, ServiceName);
+        CREATE INDEX IF NOT EXISTS IX_VaultBindings_Secret ON VaultBindings(SecretId);
+
+        CREATE TABLE IF NOT EXISTS VaultLeases (
+            Id                   TEXT PRIMARY KEY,
+            StackName            TEXT NOT NULL,
+            ServiceName          TEXT NOT NULL,
+            ContainerId          TEXT,
+            AuthType             INTEGER NOT NULL DEFAULT 0,
+            TokenHash            TEXT,
+            CertSerial           TEXT,
+            WrapConsumed         INTEGER NOT NULL DEFAULT 0,
+            AllowedSecretIdsJson TEXT NOT NULL DEFAULT '[]',
+            ExpiresAt            TEXT NOT NULL,
+            RevokedAt            TEXT,
+            CreatedAt            TEXT NOT NULL,
+            LastAccessedAt       TEXT,
+            AccessCount          INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS IX_VaultLeases_TokenHash ON VaultLeases(TokenHash);
+        CREATE INDEX IF NOT EXISTS IX_VaultLeases_CertSerial ON VaultLeases(CertSerial);
+        CREATE INDEX IF NOT EXISTS IX_VaultLeases_StackSvc ON VaultLeases(StackName, ServiceName);
         """;
 
     private static string Iso(DateTimeOffset v) => v.ToUniversalTime().ToString("O");
@@ -1528,16 +1617,33 @@ public sealed class SqliteWalStore
         await using var check = conn.CreateCommand();
         check.CommandText = "SELECT COUNT(*) FROM CustomRoles";
         var count = Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false));
-        if (count > 0) return;
-
         var now = Iso(DateTimeOffset.UtcNow);
-        var builtIns = new (string Name, string Desc, string Scopes)[]
+        if (count == 0)
         {
-            ("Operator", "Operate stacks, containers, images, volumes, networks, hosts and clusters without modifying security/users/settings.", "stack:write;container:write;exec:write;image:write;volume:write;network:write;host:read;cluster:write;portal:read;audit:read;convert:write"),
-            ("Auditor", "Read-only visibility across dashboard, monitor, stacks, containers, audit logs, update history and recommendations.", "*:read;audit:read"),
-            ("StackManager", "Deploy, validate, update and roll back Compose stacks and inspect their containers.", "stack:write;container:read;image:read;portal:read;audit:read;convert:write")
+            var initialBuiltIns = new (string Name, string Desc, string Scopes)[]
+            {
+                ("Operator", "Operate stacks, containers, images, volumes, networks, hosts and clusters without modifying security/users/settings.", "stack:write;container:write;exec:write;image:write;volume:write;network:write;host:read;cluster:write;portal:read;audit:read;convert:write"),
+                ("Auditor", "Read-only visibility across dashboard, monitor, stacks, containers, audit logs, update history and recommendations.", "*:read;audit:read"),
+                ("StackManager", "Deploy, validate, update and roll back Compose stacks and inspect their containers.", "stack:write;container:read;image:read;portal:read;audit:read;convert:write")
+            };
+            foreach (var (name, desc, scopes) in initialBuiltIns)
+            {
+                await using var cmd = await CmdAsync(conn,
+                    "INSERT OR IGNORE INTO CustomRoles(Name, Description, Scopes, IsBuiltIn, CreatedAt) VALUES($n,$d,$s,1,$c)",
+                    ct, ("$n", name), ("$d", desc), ("$s", scopes), ("$c", now)).ConfigureAwait(false);
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        // Always idempotently seed the 4 built-in Vault RBAC roles so existing DBs receive them on upgrade.
+        var vaultBuiltIns = new (string Name, string Desc, string Scopes)[]
+        {
+            ("Vault Auditor", "Inspect Secret Vault inventory, container bindings, drift, expiry, and per-secret audit logs without revealing plaintext.", "vault:list+read;audit:read"),
+            ("Vault Viewer", "Inspect Secret Vault metadata and reveal authorized plaintext secrets without creating, editing, or deleting.", "vault:list+read+reveal"),
+            ("Vault Editor", "Create, rotate, roll back, bind, and migrate stack secrets in Vault without deleting or exporting backups.", "vault:list+read+reveal+write;stack:read+write"),
+            ("Vault Administrator", "Full Secret Vault administration including reveal, delete, KEK/CA rotation, and encrypted backup/restore.", "vault:list+read+reveal+write+delete+backup;stack:read+write;audit:read")
         };
-        foreach (var (name, desc, scopes) in builtIns)
+        foreach (var (name, desc, scopes) in vaultBuiltIns)
         {
             await using var cmd = await CmdAsync(conn,
                 "INSERT OR IGNORE INTO CustomRoles(Name, Description, Scopes, IsBuiltIn, CreatedAt) VALUES($n,$d,$s,1,$c)",
@@ -2150,6 +2256,403 @@ public sealed class SqliteWalStore
         await ExecAsync("DELETE FROM host_samples_10s WHERE Timestamp < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddHours(-24)))).ConfigureAwait(false);
         await ExecAsync("DELETE FROM host_samples_1m WHERE Timestamp < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddDays(-31)))).ConfigureAwait(false);
     }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Built-in Secret Vault
+    // ──────────────────────────────────────────────────────────────────────
+
+    private static VaultKeyEnvelope MapVaultKeyEnvelope(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        KekId = S(r, "KekId") ?? string.Empty,
+        Algorithm = S(r, "Algorithm") ?? "AES-256-GCM",
+        SealedMode = B(r, "SealedMode"),
+        WrappedKek = S(r, "WrappedKek") ?? string.Empty,
+        PassphraseSalt = S(r, "PassphraseSalt"),
+        PassphraseVerifier = S(r, "PassphraseVerifier"),
+        CreatedAt = ParseIso(S(r, "CreatedAt")),
+        RotatedAt = ParseIsoNull(S(r, "RotatedAt"))
+    };
+
+    public Task<VaultKeyEnvelope?> GetVaultKeyEnvelopeAsync(CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM VaultKeyEnvelope WHERE Id = 1", MapVaultKeyEnvelope, ct);
+
+    public Task UpsertVaultKeyEnvelopeAsync(VaultKeyEnvelope env, CancellationToken ct = default)
+        => ExecAsync(
+            "INSERT INTO VaultKeyEnvelope(Id, KekId, Algorithm, SealedMode, WrappedKek, PassphraseSalt, PassphraseVerifier, CreatedAt, RotatedAt) " +
+            "VALUES(1, $kid, $alg, $sm, $wk, $ps, $pv, $ca, $ra) " +
+            "ON CONFLICT(Id) DO UPDATE SET KekId=excluded.KekId, Algorithm=excluded.Algorithm, SealedMode=excluded.SealedMode, " +
+            "WrappedKek=excluded.WrappedKek, PassphraseSalt=excluded.PassphraseSalt, PassphraseVerifier=excluded.PassphraseVerifier, " +
+            "RotatedAt=excluded.RotatedAt",
+            ct,
+            ("$kid", env.KekId),
+            ("$alg", env.Algorithm),
+            ("$sm", env.SealedMode ? 1 : 0),
+            ("$wk", env.WrappedKek),
+            ("$ps", env.PassphraseSalt),
+            ("$pv", env.PassphraseVerifier),
+            ("$ca", Iso(env.CreatedAt)),
+            ("$ra", env.RotatedAt.HasValue ? Iso(env.RotatedAt.Value) : null));
+
+    private static VaultSecret MapVaultSecret(SqliteDataReader r)
+    {
+        var rawStack = S(r, "StackName");
+        return new VaultSecret
+        {
+            Id = I64(r, "Id"),
+            Scope = S(r, "Scope") ?? "global",
+            StackName = string.IsNullOrEmpty(rawStack) ? null : rawStack,
+            Name = S(r, "Name") ?? string.Empty,
+            Kind = (VaultSecretKind)I32(r, "Kind"),
+            Description = S(r, "Description"),
+            TagsJson = S(r, "TagsJson") ?? "[]",
+            CurrentVersion = I32Or(r, "CurrentVersion", 1),
+            ExpiresAt = ParseIsoNull(S(r, "ExpiresAt")),
+            RotationIntervalDays = I32Null(r, "RotationIntervalDays"),
+            LastRotatedAt = ParseIsoNull(S(r, "LastRotatedAt")),
+            DefaultHook = (VaultRotationHook)I32(r, "DefaultHook"),
+            CreatedBy = S(r, "CreatedBy"),
+            CreatedAt = ParseIso(S(r, "CreatedAt")),
+            UpdatedAt = ParseIso(S(r, "UpdatedAt"))
+        };
+    }
+
+    private static int? I32Null(SqliteDataReader r, string name)
+    {
+        var i = r.GetOrdinal(name);
+        return r.IsDBNull(i) ? null : r.GetInt32(i);
+    }
+
+    public Task<List<VaultSecret>> GetVaultSecretsAsync(string? scope = null, string? stackName = null, CancellationToken ct = default)
+    {
+        if (!string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(stackName))
+        {
+            return QueryAsync(
+                "SELECT * FROM VaultSecrets WHERE Scope=$sc AND LOWER(StackName)=LOWER($st) ORDER BY Scope, StackName, Name",
+                MapVaultSecret, ct, ("$sc", scope), ("$st", stackName));
+        }
+        if (!string.IsNullOrWhiteSpace(scope))
+        {
+            return QueryAsync(
+                "SELECT * FROM VaultSecrets WHERE Scope=$sc ORDER BY Scope, StackName, Name",
+                MapVaultSecret, ct, ("$sc", scope));
+        }
+        if (!string.IsNullOrWhiteSpace(stackName))
+        {
+            return QueryAsync(
+                "SELECT * FROM VaultSecrets WHERE LOWER(StackName)=LOWER($st) ORDER BY Scope, StackName, Name",
+                MapVaultSecret, ct, ("$st", stackName));
+        }
+        return QueryAsync("SELECT * FROM VaultSecrets ORDER BY Scope, StackName, Name", MapVaultSecret, ct);
+    }
+
+    public Task<VaultSecret?> GetVaultSecretByIdAsync(long id, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM VaultSecrets WHERE Id=$id", MapVaultSecret, ct, ("$id", id));
+
+    public Task<VaultSecret?> GetVaultSecretByNameAsync(string scope, string? stackName, string name, CancellationToken ct = default)
+        => QuerySingleAsync(
+            "SELECT * FROM VaultSecrets WHERE Scope=$sc AND LOWER(StackName)=LOWER($st) AND Name=$n COLLATE NOCASE",
+            MapVaultSecret, ct,
+            ("$sc", scope),
+            ("$st", string.IsNullOrWhiteSpace(stackName) ? string.Empty : stackName.Trim()),
+            ("$n", name.Trim()));
+
+    public async Task<long> UpsertVaultSecretAsync(VaultSecret s, CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var normStack = s.Scope == "stack" ? (s.StackName ?? string.Empty).Trim() : string.Empty;
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            if (s.Id == 0)
+            {
+                await using var cmd = await CmdAsync(conn,
+                    "INSERT INTO VaultSecrets(Scope, StackName, Name, Kind, Description, TagsJson, CurrentVersion, " +
+                    "ExpiresAt, RotationIntervalDays, LastRotatedAt, DefaultHook, CreatedBy, CreatedAt, UpdatedAt) " +
+                    "VALUES($sc,$st,$nm,$kd,$ds,$tg,$cv,$ex,$ri,$lr,$hk,$cb,$ca,$ua); SELECT last_insert_rowid();",
+                    ct,
+                    ("$sc", s.Scope), ("$st", normStack), ("$nm", s.Name), ("$kd", (int)s.Kind),
+                    ("$ds", s.Description), ("$tg", s.TagsJson), ("$cv", s.CurrentVersion),
+                    ("$ex", s.ExpiresAt.HasValue ? Iso(s.ExpiresAt.Value) : null),
+                    ("$ri", s.RotationIntervalDays),
+                    ("$lr", s.LastRotatedAt.HasValue ? Iso(s.LastRotatedAt.Value) : null),
+                    ("$hk", (int)s.DefaultHook), ("$cb", s.CreatedBy),
+                    ("$ca", Iso(s.CreatedAt)), ("$ua", Iso(s.UpdatedAt))).ConfigureAwait(false);
+                s.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+                return s.Id;
+            }
+
+            await using var upd = await CmdAsync(conn,
+                "UPDATE VaultSecrets SET Scope=$sc, StackName=$st, Name=$nm, Kind=$kd, Description=$ds, " +
+                "TagsJson=$tg, CurrentVersion=$cv, ExpiresAt=$ex, RotationIntervalDays=$ri, " +
+                "LastRotatedAt=$lr, DefaultHook=$hk, UpdatedAt=$ua WHERE Id=$id",
+                ct,
+                ("$sc", s.Scope), ("$st", normStack), ("$nm", s.Name), ("$kd", (int)s.Kind),
+                ("$ds", s.Description), ("$tg", s.TagsJson), ("$cv", s.CurrentVersion),
+                ("$ex", s.ExpiresAt.HasValue ? Iso(s.ExpiresAt.Value) : null),
+                ("$ri", s.RotationIntervalDays),
+                ("$lr", s.LastRotatedAt.HasValue ? Iso(s.LastRotatedAt.Value) : null),
+                ("$hk", (int)s.DefaultHook), ("$ua", Iso(s.UpdatedAt)), ("$id", s.Id)).ConfigureAwait(false);
+            await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return s.Id;
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public Task<int> DeleteVaultSecretAsync(long id, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM VaultSecrets WHERE Id=$id", ct, ("$id", id));
+
+    private static VaultSecretVersion MapVaultSecretVersion(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        SecretId = I64(r, "SecretId"),
+        Version = I32(r, "Version"),
+        WrappedDek = S(r, "WrappedDek") ?? string.Empty,
+        EncryptedValue = S(r, "EncryptedValue") ?? string.Empty,
+        ValueSha256 = S(r, "ValueSha256") ?? string.Empty,
+        ByteLength = I32(r, "ByteLength"),
+        ChangeNote = S(r, "ChangeNote"),
+        CreatedBy = S(r, "CreatedBy"),
+        CreatedAt = ParseIso(S(r, "CreatedAt"))
+    };
+
+    public Task<List<VaultSecretVersion>> GetVaultSecretVersionsAsync(long secretId, CancellationToken ct = default)
+        => QueryAsync("SELECT * FROM VaultSecretVersions WHERE SecretId=$sid ORDER BY Version DESC",
+            MapVaultSecretVersion, ct, ("$sid", secretId));
+
+    public Task<List<VaultSecretVersion>> GetAllVaultSecretVersionsAsync(CancellationToken ct = default)
+        => QueryAsync("SELECT * FROM VaultSecretVersions ORDER BY SecretId, Version DESC",
+            MapVaultSecretVersion, ct);
+
+    public Task<VaultSecretVersion?> GetVaultSecretVersionAsync(long secretId, int version, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM VaultSecretVersions WHERE SecretId=$sid AND Version=$v",
+            MapVaultSecretVersion, ct, ("$sid", secretId), ("$v", version));
+
+    public async Task<long> AddVaultSecretVersionAsync(VaultSecretVersion v, CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = await CmdAsync(conn,
+                "INSERT INTO VaultSecretVersions(SecretId, Version, WrappedDek, EncryptedValue, ValueSha256, ByteLength, ChangeNote, CreatedBy, CreatedAt) " +
+                "VALUES($sid,$v,$wd,$ev,$sh,$bl,$cn,$cb,$ca); SELECT last_insert_rowid();",
+                ct,
+                ("$sid", v.SecretId), ("$v", v.Version), ("$wd", v.WrappedDek), ("$ev", v.EncryptedValue),
+                ("$sh", v.ValueSha256), ("$bl", v.ByteLength), ("$cn", v.ChangeNote),
+                ("$cb", v.CreatedBy), ("$ca", Iso(v.CreatedAt))).ConfigureAwait(false);
+            v.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            return v.Id;
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public Task<int> PruneVaultSecretVersionsAsync(long secretId, int keepLatest, CancellationToken ct = default)
+    {
+        var keep = Math.Clamp(keepLatest, 1, 100);
+        return ExecAsync(
+            "DELETE FROM VaultSecretVersions WHERE SecretId=$sid " +
+            "AND Version <> COALESCE((SELECT CurrentVersion FROM VaultSecrets WHERE Id=$sid), Version) " +
+            "AND Id NOT IN (SELECT Id FROM VaultSecretVersions WHERE SecretId=$sid ORDER BY Version DESC LIMIT $k)",
+            ct, ("$sid", secretId), ("$k", keep));
+    }
+
+    /// <summary>Atomically updates VaultKeyEnvelope and re-wraps all VaultSecretVersions DEKs inside one SQLite transaction.</summary>
+    public async Task RewrapAllVaultDeksAsync(VaultKeyEnvelope newEnvelope, IReadOnlyList<(long VersionId, string NewWrappedDek)> updates,
+        CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using (var envCmd = conn.CreateCommand())
+            {
+                envCmd.Transaction = tx;
+                envCmd.CommandText =
+                    "INSERT INTO VaultKeyEnvelope(Id, KekId, Algorithm, SealedMode, WrappedKek, PassphraseSalt, PassphraseVerifier, CreatedAt, RotatedAt) " +
+                    "VALUES(1, $kid, $alg, $sm, $wk, $ps, $pv, $ca, $ra) " +
+                    "ON CONFLICT(Id) DO UPDATE SET KekId=excluded.KekId, Algorithm=excluded.Algorithm, SealedMode=excluded.SealedMode, " +
+                    "WrappedKek=excluded.WrappedKek, PassphraseSalt=excluded.PassphraseSalt, PassphraseVerifier=excluded.PassphraseVerifier, RotatedAt=excluded.RotatedAt";
+                envCmd.Parameters.AddWithValue("$kid", newEnvelope.KekId);
+                envCmd.Parameters.AddWithValue("$alg", newEnvelope.Algorithm);
+                envCmd.Parameters.AddWithValue("$sm", newEnvelope.SealedMode ? 1 : 0);
+                envCmd.Parameters.AddWithValue("$wk", newEnvelope.WrappedKek);
+                envCmd.Parameters.AddWithValue("$ps", (object?)newEnvelope.PassphraseSalt ?? DBNull.Value);
+                envCmd.Parameters.AddWithValue("$pv", (object?)newEnvelope.PassphraseVerifier ?? DBNull.Value);
+                envCmd.Parameters.AddWithValue("$ca", Iso(newEnvelope.CreatedAt));
+                envCmd.Parameters.AddWithValue("$ra", newEnvelope.RotatedAt.HasValue ? Iso(newEnvelope.RotatedAt.Value) : DBNull.Value);
+                await envCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            foreach (var (versionId, newWrappedDek) in updates)
+            {
+                await using var uCmd = conn.CreateCommand();
+                uCmd.Transaction = tx;
+                uCmd.CommandText = "UPDATE VaultSecretVersions SET WrappedDek=$wd WHERE Id=$id";
+                uCmd.Parameters.AddWithValue("$wd", newWrappedDek);
+                uCmd.Parameters.AddWithValue("$id", versionId);
+                await uCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    private static VaultBinding MapVaultBinding(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        SecretId = I64(r, "SecretId"),
+        StackName = S(r, "StackName") ?? string.Empty,
+        ServiceName = S(r, "ServiceName") ?? string.Empty,
+        DeliveryTier = (VaultDeliveryTier)I32(r, "DeliveryTier"),
+        TargetPath = S(r, "TargetPath") ?? string.Empty,
+        EnvVarName = S(r, "EnvVarName"),
+        FileMode = S(r, "FileMode") ?? "0400",
+        Uid = S(r, "Uid"),
+        Gid = S(r, "Gid"),
+        RotationHook = (VaultRotationHook)I32(r, "RotationHook"),
+        SyncedVersion = I32(r, "SyncedVersion"),
+        LastSyncedAt = ParseIsoNull(S(r, "LastSyncedAt")),
+        LastHostId = I64Null(r, "LastHostId")
+    };
+
+    public Task<List<VaultBinding>> GetVaultBindingsAsync(long? secretId = null, string? stackName = null, CancellationToken ct = default)
+    {
+        if (secretId.HasValue && !string.IsNullOrWhiteSpace(stackName))
+            return QueryAsync("SELECT * FROM VaultBindings WHERE SecretId=$sid AND LOWER(StackName)=LOWER($st) ORDER BY StackName, ServiceName, TargetPath",
+                MapVaultBinding, ct, ("$sid", secretId.Value), ("$st", stackName));
+        if (secretId.HasValue)
+            return QueryAsync("SELECT * FROM VaultBindings WHERE SecretId=$sid ORDER BY StackName, ServiceName, TargetPath",
+                MapVaultBinding, ct, ("$sid", secretId.Value));
+        if (!string.IsNullOrWhiteSpace(stackName))
+            return QueryAsync("SELECT * FROM VaultBindings WHERE LOWER(StackName)=LOWER($st) ORDER BY ServiceName, TargetPath",
+                MapVaultBinding, ct, ("$st", stackName));
+        return QueryAsync("SELECT * FROM VaultBindings ORDER BY StackName, ServiceName, TargetPath", MapVaultBinding, ct);
+    }
+
+    public async Task<long> UpsertVaultBindingAsync(VaultBinding b, CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = await CmdAsync(conn,
+                "INSERT INTO VaultBindings(SecretId, StackName, ServiceName, DeliveryTier, TargetPath, EnvVarName, FileMode, Uid, Gid, RotationHook, SyncedVersion, LastSyncedAt, LastHostId) " +
+                "VALUES($sid,$st,$sv,$dt,$tp,$ev,$fm,$uid,$gid,$hk,$sync,$lsa,$lhid) " +
+                "ON CONFLICT(SecretId, StackName, ServiceName, TargetPath) DO UPDATE SET " +
+                "DeliveryTier=excluded.DeliveryTier, EnvVarName=excluded.EnvVarName, FileMode=excluded.FileMode, " +
+                "Uid=excluded.Uid, Gid=excluded.Gid, RotationHook=excluded.RotationHook; " +
+                "SELECT Id FROM VaultBindings WHERE SecretId=$sid AND StackName=$st AND ServiceName=$sv AND TargetPath=$tp;",
+                ct,
+                ("$sid", b.SecretId), ("$st", b.StackName), ("$sv", b.ServiceName),
+                ("$dt", (int)b.DeliveryTier), ("$tp", b.TargetPath), ("$ev", b.EnvVarName),
+                ("$fm", b.FileMode), ("$uid", b.Uid), ("$gid", b.Gid), ("$hk", (int)b.RotationHook),
+                ("$sync", b.SyncedVersion),
+                ("$lsa", b.LastSyncedAt.HasValue ? Iso(b.LastSyncedAt.Value) : null),
+                ("$lhid", b.LastHostId)).ConfigureAwait(false);
+            b.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            return b.Id;
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public Task UpdateVaultBindingSyncAsync(long bindingId, int syncedVersion, DateTimeOffset syncedAt, long? hostId,
+        CancellationToken ct = default)
+        => ExecAsync("UPDATE VaultBindings SET SyncedVersion=$sv, LastSyncedAt=$lsa, LastHostId=$hid WHERE Id=$id", ct,
+            ("$sv", syncedVersion), ("$lsa", Iso(syncedAt)), ("$hid", hostId), ("$id", bindingId));
+
+    public Task<int> DeleteVaultBindingAsync(long id, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM VaultBindings WHERE Id=$id", ct, ("$id", id));
+
+    public Task<int> DeleteVaultBindingsForServiceAsync(string stackName, string serviceName, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM VaultBindings WHERE LOWER(StackName)=LOWER($st) AND LOWER(ServiceName)=LOWER($sv)",
+            ct, ("$st", stackName), ("$sv", serviceName));
+
+    public Task<int> DeleteVaultBindingsForStackAsync(string stackName, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM VaultBindings WHERE LOWER(StackName)=LOWER($st)", ct, ("$st", stackName));
+
+    private static VaultLease MapVaultLease(SqliteDataReader r) => new()
+    {
+        Id = S(r, "Id") ?? string.Empty,
+        StackName = S(r, "StackName") ?? string.Empty,
+        ServiceName = S(r, "ServiceName") ?? string.Empty,
+        ContainerId = S(r, "ContainerId"),
+        AuthType = (VaultLeaseAuthType)I32(r, "AuthType"),
+        TokenHash = S(r, "TokenHash"),
+        CertSerial = S(r, "CertSerial"),
+        WrapConsumed = B(r, "WrapConsumed"),
+        AllowedSecretIdsJson = S(r, "AllowedSecretIdsJson") ?? "[]",
+        ExpiresAt = ParseIso(S(r, "ExpiresAt")),
+        RevokedAt = ParseIsoNull(S(r, "RevokedAt")),
+        CreatedAt = ParseIso(S(r, "CreatedAt")),
+        LastAccessedAt = ParseIsoNull(S(r, "LastAccessedAt")),
+        AccessCount = I64(r, "AccessCount")
+    };
+
+    public Task<List<VaultLease>> GetVaultLeasesAsync(bool includeInactive = false, CancellationToken ct = default)
+        => QueryAsync(
+            includeInactive
+                ? "SELECT * FROM VaultLeases ORDER BY CreatedAt DESC LIMIT 200"
+                : "SELECT * FROM VaultLeases WHERE RevokedAt IS NULL AND ExpiresAt > $now ORDER BY CreatedAt DESC",
+            MapVaultLease, ct, ("$now", Iso(DateTimeOffset.UtcNow)));
+
+    public Task<VaultLease?> GetVaultLeaseByIdAsync(string id, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM VaultLeases WHERE Id=$id", MapVaultLease, ct, ("$id", id));
+
+    public Task<VaultLease?> FindVaultLeaseByTokenHashAsync(string tokenHash, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM VaultLeases WHERE TokenHash=$th", MapVaultLease, ct, ("$th", tokenHash));
+
+    public Task<VaultLease?> FindVaultLeaseByCertSerialAsync(string certSerial, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM VaultLeases WHERE CertSerial=$cs COLLATE NOCASE", MapVaultLease, ct, ("$cs", certSerial));
+
+    public Task UpsertVaultLeaseAsync(VaultLease l, CancellationToken ct = default)
+        => ExecAsync(
+            "INSERT INTO VaultLeases(Id, StackName, ServiceName, ContainerId, AuthType, TokenHash, CertSerial, WrapConsumed, AllowedSecretIdsJson, ExpiresAt, RevokedAt, CreatedAt, LastAccessedAt, AccessCount) " +
+            "VALUES($id,$st,$sv,$cid,$at,$th,$cs,$wc,$asi,$exp,$rev,$ca,$la,$ac) " +
+            "ON CONFLICT(Id) DO UPDATE SET ContainerId=excluded.ContainerId, AuthType=excluded.AuthType, TokenHash=excluded.TokenHash, " +
+            "CertSerial=excluded.CertSerial, WrapConsumed=excluded.WrapConsumed, AllowedSecretIdsJson=excluded.AllowedSecretIdsJson, " +
+            "ExpiresAt=excluded.ExpiresAt, RevokedAt=excluded.RevokedAt, LastAccessedAt=excluded.LastAccessedAt, AccessCount=excluded.AccessCount",
+            ct,
+            ("$id", l.Id), ("$st", l.StackName), ("$sv", l.ServiceName), ("$cid", l.ContainerId),
+            ("$at", (int)l.AuthType), ("$th", l.TokenHash), ("$cs", l.CertSerial),
+            ("$wc", l.WrapConsumed ? 1 : 0), ("$asi", l.AllowedSecretIdsJson),
+            ("$exp", Iso(l.ExpiresAt)), ("$rev", l.RevokedAt.HasValue ? Iso(l.RevokedAt.Value) : null),
+            ("$ca", Iso(l.CreatedAt)), ("$la", l.LastAccessedAt.HasValue ? Iso(l.LastAccessedAt.Value) : null),
+            ("$ac", l.AccessCount));
+
+    public async Task<bool> TryConsumeWrappedLeaseAsync(string leaseId, string newTokenHash, DateTimeOffset newExpiresAt,
+        CancellationToken ct = default)
+    {
+        var now = Iso(DateTimeOffset.UtcNow);
+        var updated = await ExecAsync(
+            "UPDATE VaultLeases SET WrapConsumed=1, AuthType=$leaseType, TokenHash=$nth, ExpiresAt=$nexp, LastAccessedAt=$now, AccessCount=AccessCount+1 " +
+            "WHERE Id=$id AND WrapConsumed=0 AND RevokedAt IS NULL AND ExpiresAt > $now",
+            ct,
+            ("$leaseType", (int)VaultLeaseAuthType.LeaseToken),
+            ("$nth", newTokenHash),
+            ("$nexp", Iso(newExpiresAt)),
+            ("$now", now),
+            ("$id", leaseId)).ConfigureAwait(false);
+        return updated > 0;
+    }
+
+    public Task RecordVaultLeaseAccessAsync(string leaseId, CancellationToken ct = default)
+        => ExecAsync("UPDATE VaultLeases SET LastAccessedAt=$now, AccessCount=AccessCount+1 WHERE Id=$id",
+            ct, ("$now", Iso(DateTimeOffset.UtcNow)), ("$id", leaseId));
+
+    public Task<int> RevokeVaultLeaseAsync(string leaseId, CancellationToken ct = default)
+        => ExecAsync("UPDATE VaultLeases SET RevokedAt=$now WHERE Id=$id AND RevokedAt IS NULL",
+            ct, ("$now", Iso(DateTimeOffset.UtcNow)), ("$id", leaseId));
+
+    public Task<int> RevokeVaultLeasesForStackAsync(string stackName, CancellationToken ct = default)
+        => ExecAsync("UPDATE VaultLeases SET RevokedAt=$now WHERE LOWER(StackName)=LOWER($st) AND RevokedAt IS NULL",
+            ct, ("$now", Iso(DateTimeOffset.UtcNow)), ("$st", stackName));
+
+    public Task ClearAllVaultSecretsAsync(CancellationToken ct = default)
+        => ExecAsync("DELETE FROM VaultSecrets", ct);
 }
 
 public sealed record PersistedEvent(long Id, string Level, string Kind, ActorKind Actor, string? ActorDetail,

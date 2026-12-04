@@ -32,6 +32,7 @@ import {
   Eye,
   EyeOff,
   File,
+  FileKey2,
   FileSpreadsheet,
   Filter,
   Folder,
@@ -51,6 +52,7 @@ import {
   Lightbulb,
   Link2,
   Lock,
+  LockKeyhole,
   LogOut,
   MemoryStick,
   Menu,
@@ -78,14 +80,19 @@ import {
   Server,
   Settings,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sun,
   Terminal,
   Trash2,
+  Unlock,
+  Upload,
   User,
   Users,
+  Vault,
+  Wand2,
   Webhook,
   Wifi,
   X,
@@ -183,7 +190,14 @@ export type IconName =
   | 'downloadCloud'
   | 'scrollText'
   | 'ban'
-  | 'barChart';
+  | 'barChart'
+  | 'vault'
+  | 'lockKeyhole'
+  | 'unlock'
+  | 'fileKey'
+  | 'shieldAlert'
+  | 'wand'
+  | 'upload';
 
 const ICONS: Record<IconName, LucideIcon> = {
   layoutGrid: LayoutGrid,
@@ -275,7 +289,14 @@ const ICONS: Record<IconName, LucideIcon> = {
   downloadCloud: CloudDownload,
   scrollText: ScrollText,
   ban: Ban,
-  barChart: BarChart3
+  barChart: BarChart3,
+  vault: Vault,
+  lockKeyhole: LockKeyhole,
+  unlock: Unlock,
+  fileKey: FileKey2,
+  shieldAlert: ShieldAlert,
+  wand: Wand2,
+  upload: Upload
 };
 
 export function Icon({

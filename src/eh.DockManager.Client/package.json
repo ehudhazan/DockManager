@@ -9,7 +9,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "esbuild src/yaml.ts --bundle --format=esm --outfile=.test-build/yaml.mjs --log-level=error && esbuild src/utils.ts --bundle --format=esm --outfile=.test-build/utils.mjs --log-level=error && esbuild src/theme.ts --bundle --format=esm --packages=external --outfile=.test-build/theme.mjs --log-level=error && esbuild src/ui.tsx --bundle --format=esm --packages=external --outfile=.test-build/ui.mjs --log-level=error && node tests/yaml.test.mjs && node tests/utils.test.mjs && node tests/portal-card.test.mjs && node tests/theme-and-helpers.test.mjs"
+    "test": "esbuild src/yaml.ts --bundle --format=esm --outfile=.test-build/yaml.mjs --log-level=error && esbuild src/utils.ts --bundle --format=esm --outfile=.test-build/utils.mjs --log-level=error && esbuild src/theme.ts --bundle --format=esm --packages=external --outfile=.test-build/theme.mjs --log-level=error && esbuild src/ui.tsx --bundle --format=esm --packages=external --outfile=.test-build/ui.mjs --log-level=error && esbuild src/components/scopeUtils.ts --bundle --format=esm --outfile=.test-build/scopeUtils.mjs --log-level=error && esbuild src/components/vaultHelpers.ts --bundle --format=esm --outfile=.test-build/vaultHelpers.mjs --log-level=error && node tests/yaml.test.mjs && node tests/utils.test.mjs && node tests/portal-card.test.mjs && node tests/theme-and-helpers.test.mjs && node tests/scopes.test.mjs && node tests/vault-helpers.test.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

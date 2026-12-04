@@ -79,4 +79,26 @@ public sealed class RbacService
         var eff = await ResolveForPrincipalAsync(principal, ct).ConfigureAwait(false);
         return eff.Scopes.Allows(resource, action, target);
     }
+
+    public static string VaultTarget(string scope, string? stackName, string secretName)
+    {
+        var cleanName = (secretName ?? "*").Trim();
+        if (string.Equals(scope, "stack", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(stackName))
+            return $"{stackName.Trim()}/{cleanName}";
+        return $"global/{cleanName}";
+    }
+
+    public async Task<(bool CanList, bool CanRead, bool CanReveal, bool CanWrite, bool CanDelete, bool CanBackup)>
+        ResolveVaultCapabilitiesAsync(ClaimsPrincipal principal, CancellationToken ct = default)
+    {
+        var eff = await ResolveForPrincipalAsync(principal, ct).ConfigureAwait(false);
+        var s = eff.Scopes;
+        var canList = s.AllowsResourceAction("vault", "list");
+        var canRead = s.AllowsResourceAction("vault", "read");
+        var canReveal = s.AllowsResourceAction("vault", "reveal");
+        var canWrite = s.AllowsResourceAction("vault", "write");
+        var canDelete = s.AllowsResourceAction("vault", "delete");
+        var canBackup = s.AllowsResourceAction("vault", "backup");
+        return (canList, canRead, canReveal, canWrite, canDelete, canBackup);
+    }
 }

@@ -4,7 +4,7 @@ title: Stack YAML editor
 description: How the Stacks view YAML editor validates a compose document, offers keyboard-driven key and value completions, and indents lists and mappings intelligently, and the schema validator endpoint behind it.
 tags: [stacks, compose, yaml, editor, validation, ux, api, mcp]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T09:33:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
 sources:
   - id: validator
     resource: ../../src/eh.DockManager.Server/Stacks/ComposeSchemaValidator.cs
@@ -47,6 +47,7 @@ Admin-only. Body `{ "yaml": "…" }`; the response is
 | invalid `restart`, `network_mode`, `pull_policy` | error | e.g. `unless-stopped`, `on-failure:3` |
 | invalid `depends_on.*.condition`, `logging.driver`, `networks.*.driver`, `deploy.*.condition/mode` | error | |
 | invalid `volumes.*.type` / `consistency` | error | long syntax only |
+| invalid `secrets:` `target` traversal (`..`) or non-octal `mode` | error | validates both top-level `secrets:` and service `secrets:` declarations |
 | invalid `healthcheck.test` verb | error | `CMD`, `CMD-SHELL`, `NONE` |
 | invalid port mapping | error | `[host:]container[/tcp\|udp\|sctp]`, accepting Compose variable interpolation (`${VAR:-default}`, `$VAR`) |
 | obsolete top-level `version` | warning | ignored by the Compose Specification |
@@ -61,9 +62,11 @@ scans the list items under that property, so a bad `ports` entry points at the `
 # Completions — schema-driven, keyboard-first
 
 `yaml.ts` holds a `SchemaNode` tree (`COMPOSE_SCHEMA`) covering the top level (`name`, `version`,
-`services`, `networks`, `volumes`, `configs`, `secrets`) and the service properties DockManager supports.
-Each node records its `kind` (`map`/`sequence`/`scalar`), a description, a set of **known valid values**
-for enums, and an example for freeform scalars.[^engine]
+`services`, `networks`, `volumes`, `configs`, `secrets`) and the service properties DockManager supports
+(including service `secrets:` items with `source`, `target`, `uid`, `gid`, `mode`, `x-vault`,
+`x-vault-env`, `x-vault-env-bridge`, `x-vault-pull`, plus live `vaultSecretNames` completions loaded from
+`/api/vault/secrets` in `YamlEditor`). Each node records its `kind` (`map`/`sequence`/`scalar`), a
+description, a set of **known valid values** for enums, and an example for freeform scalars.[^engine]
 
 * **Path analysis** — `pathAt` walks the lines above the caret and returns the enclosing key chain, so the
   editor knows whether it is inside `services.web.ports` or `volumes.data.driver`. Sequence items
@@ -136,6 +139,7 @@ with it.[^tests]
 # Related
 
 * [UI & UX conventions](/project/ui-ux.md) — where the editor sits and the surrounding controls.
+* [Built-in Secret Vault](/project/vault.md) — how Compose `secrets:` maps to RAM `/run/secrets` mounts and Env-to-Vault migration.
 * [Delivered implementation](/project/implementation-status.md) — the pass that added it.
 
 [^validator]: ComposeSchemaValidator.cs — schema, enum and port validation with source locations

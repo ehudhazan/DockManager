@@ -4,7 +4,7 @@ title: Update lifecycle, rollback retention, and self-explained audit logging
 description: How DockManager tracks exact update check, apply, rollback, and old-image deletion timestamps across Compose stacks and self-updates, retains rollback snapshots, and records self-explained searchable audit logs.
 tags: [updates, rollback, audit, logging, stacks, self-update, compliance]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T10:07:18Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
 sources:
   - id: domain-models
     resource: ../../src/eh.DockManager.Server/Models/DomainModels.cs
@@ -65,11 +65,14 @@ All mutating operations execute and log server-side in SQLite (`AuditLogs`):[^au
   emitting an explicit audit record (excluding read/validation/converter/interactive terminal input
   helpers), `Program.cs` synthesizes one from the HTTP route and status code.
 * **Plain-English enrichment (`AuditLogEnricher`):** Enriches every row into `EnrichedAuditLog` with
-  a stable `Category` (`Updates & Rollbacks`, `Stacks`, `Containers`, `Images`, `Volumes & Networks`,
-  `Security & Auth`, `Users & RBAC`, `Kubernetes`, `Portal & Proxy`, `Hosts & Registries`,
-  `AI & MCP`, `System & Backup`), `Title`, `Severity`, and a self-contained plain-English
-  `Explanation` naming actor, target, action, and detail, plus a human-readable `DisplayTarget` resolved
-  via `AuditLogEnricher.FormatReadableTarget`.
+  a stable `Category` (`Updates & Rollbacks`, `Vault & Secrets`, `Stacks`, `Containers`, `Images`,
+  `Volumes & Networks`, `Security & Auth`, `Users & RBAC`, `Kubernetes`, `Portal & Proxy`,
+  `Hosts & Registries`, `AI & MCP`, `System & Backup`), `Title`, `Severity`, and a self-contained
+  plain-English `Explanation` naming actor, target, action, and detail, plus a human-readable
+  `DisplayTarget` resolved via `AuditLogEnricher.FormatReadableTarget`. `ActorKind.Container = 5`
+  tracks container-initiated Tier 2 Vault pulls/unwraps/denials, high-frequency `vault.container.fetch`
+  reads coalesce over `FetchAuditCoalesceSeconds` (60 s default) while denials and mutations log
+  immediately, and `vault.*` entries never contain plaintext secret bytes.
 * **Human-readable image, container & network names:** Before deleting/mutating images, containers, or
   networks (`Program.cs`, `McpAndWebhookEngine.remove_image`, `SelfUpdateService`, `ComposeAndConverters`),
   the server inspects the target to record human `repo:tag`, container name, or network name instead of
@@ -89,6 +92,7 @@ All mutating operations execute and log server-side in SQLite (`AuditLogs`):[^au
 # Related
 
 * [MCP server permissions & audit](/project/mcp.md) — MCP audit attribution and new update/rollback tools.
+* [Built-in Secret Vault](/project/vault.md) — `vault.*` audit catalog, `ActorKind.Container`, and coalescing.
 * [UI & UX conventions](/project/ui-ux.md) — `UpdateTimeline`, Activity Logs search, and timestamps.
 
 [^domain-models]: DomainModels.cs — UpdateHistoryEntry, StackMeta, SelfUpdateConfig, and AuditLog models

@@ -14,6 +14,12 @@ export interface SessionUser {
   customRole?: string | null;
   teams?: string[];
   effectiveScopes?: string;
+  canAccessVault?: boolean;
+  canReadVault?: boolean;
+  canRevealVault?: boolean;
+  canEditVault?: boolean;
+  canDeleteVault?: boolean;
+  canBackupVault?: boolean;
   totpEnabled?: boolean;
   stepUpExpiresAt?: string | null;
 }
@@ -838,6 +844,7 @@ export type ViewKey =
   | 'monitor'
   | 'audit'
   | 'stacks'
+  | 'vault'
   | 'containers'
   | 'kubernetes'
   | 'images'
@@ -979,6 +986,41 @@ export interface AiProviderTestResult {
   latencyMs: number;
   model?: string | null;
   message: string;
+}
+
+export interface AiModelOption {
+  id: string;
+  displayName?: string | null;
+  ownedBy?: string | null;
+  contextLength?: number | null;
+  details?: string | null;
+}
+
+export interface AiModelListResult {
+  ok: boolean;
+  models: AiModelOption[];
+  error?: string | null;
+  source?: string | null;
+}
+
+export interface AiProviderProbeRequest {
+  id?: number | null;
+  kind: string;
+  baseUrl?: string | null;
+  model?: string | null;
+  region?: string | null;
+  accessKeyId?: string | null;
+  apiKey?: string | null;
+  secretKey?: string | null;
+  sessionToken?: string | null;
+}
+
+export interface AiToolDescriptor {
+  name: string;
+  resource: string;
+  action: string;
+  isDestructive: boolean;
+  description: string;
 }
 
 export interface AiGuardrailsConfig {
@@ -1150,4 +1192,285 @@ export interface TerminalSessionCreateRequest {
   pod?: string;
   container?: string;
   cmd?: string;
+}
+
+export type VaultSecretKind = 'Text' | 'File' | 'KeyValue' | 'Template';
+export type VaultDeliveryTier = 'Mount' | 'PullApi' | 'EnvBridge';
+export type VaultRotationHook = 'None' | 'Sighup' | 'Sigusr1' | 'Restart' | 'Recreate';
+export type VaultLeaseAuthType = 'MtlsCert' | 'WrappedToken' | 'LeaseToken';
+export type VaultBackupConflictMode = 'SkipExisting' | 'OverwriteAsNewVersion' | 'ReplaceAll';
+
+export interface VaultBindingSummary {
+  id: number;
+  secretId: number;
+  stackName: string;
+  serviceName: string;
+  deliveryTier: VaultDeliveryTier | string;
+  targetPath: string;
+  envVarName?: string | null;
+  fileMode: string;
+  uid?: string | null;
+  gid?: string | null;
+  rotationHook: VaultRotationHook | string;
+  syncedVersion: number;
+  currentSecretVersion: number;
+  drifted: boolean;
+  lastSyncedAt?: string | null;
+  lastHostId?: number | null;
+}
+
+export interface VaultSecretSummary {
+  id: number;
+  scope: 'global' | 'stack' | string;
+  stackName?: string | null;
+  name: string;
+  kind: VaultSecretKind | string;
+  description?: string | null;
+  tags: string[];
+  currentVersion: number;
+  valueSha256Prefix: string;
+  byteLength: number;
+  expiresAt?: string | null;
+  rotationIntervalDays?: number | null;
+  lastRotatedAt?: string | null;
+  defaultHook: VaultRotationHook | string;
+  createdBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  bindingCount: number;
+  driftedBindingCount: number;
+  isExpired: boolean;
+  isExpiringSoon: boolean;
+  isRotationDue: boolean;
+}
+
+export interface VaultSecretVersion {
+  id: number;
+  version: number;
+  valueSha256Prefix: string;
+  byteLength: number;
+  changeNote?: string | null;
+  createdBy?: string | null;
+  createdAt: string;
+  isCurrent: boolean;
+}
+
+export interface VaultSecretDetail {
+  summary: VaultSecretSummary;
+  versions: VaultSecretVersion[];
+  bindings: VaultBindingSummary[];
+}
+
+export interface VaultGenerateRequest {
+  kind: 'password' | 'token' | 'hex' | 'base64' | 'uuid' | 'ecdsa-p256' | 'ecdsa-p384' | 'rsa-2048' | 'rsa-4096' | string;
+  length?: number;
+  includeSymbols?: boolean;
+}
+
+export interface VaultGenerateResult {
+  kind: string;
+  value: string;
+  publicKey?: string | null;
+}
+
+export interface VaultCertInspection {
+  isCertificate: boolean;
+  subject?: string | null;
+  issuer?: string | null;
+  notBefore?: string | null;
+  notAfter?: string | null;
+  sans: string[];
+  thumbprint?: string | null;
+}
+
+export interface VaultContentValidation {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  templateReferences: string[];
+  certificate?: VaultCertInspection | null;
+}
+
+export interface VaultRevealResult {
+  secretId: number;
+  name: string;
+  scope: string;
+  stackName?: string | null;
+  version: number;
+  kind: VaultSecretKind | string;
+  value: string;
+  certificate?: VaultCertInspection | null;
+}
+
+export interface VaultLease {
+  id: string;
+  stackName: string;
+  serviceName: string;
+  containerId?: string | null;
+  authType: VaultLeaseAuthType | string;
+  certSerial?: string | null;
+  wrapConsumed: boolean;
+  allowedSecretIds: number[];
+  expiresAt: string;
+  revokedAt?: string | null;
+  createdAt: string;
+  lastAccessedAt?: string | null;
+  accessCount: number;
+  active: boolean;
+}
+
+export interface VaultCaRotationStatus {
+  currentCaThumbprint: string;
+  currentCaSerial: string;
+  currentCaNotAfter: string;
+  dualCaActive: boolean;
+  previousCaThumbprint?: string | null;
+  previousCaSerial?: string | null;
+  graceExpiresAt?: string | null;
+}
+
+export interface VaultSettings {
+  kv2CompatEnabled: boolean;
+  fetchAuditCoalesceSeconds: number;
+  requireTotpForReveal: boolean;
+  webhookOnReveal: boolean;
+  webhookOnFetchDenied: boolean;
+  webhookOnBackupExport: boolean;
+  webhookOnDelete: boolean;
+  webhookOnExpiring: boolean;
+}
+
+export interface VaultStatus {
+  sealed: boolean;
+  sealedMode: boolean;
+  kekId: string;
+  algorithm: string;
+  kekCreatedAt?: string | null;
+  kekRotatedAt?: string | null;
+  totalSecrets: number;
+  globalSecrets: number;
+  stackSecrets: number;
+  activeBindings: number;
+  driftedBindings: number;
+  expiredSecrets: number;
+  expiringSoonSecrets: number;
+  activeLeases: number;
+  secretsDir: string;
+  hostSecretsDir: string;
+  secretsDirWritable: boolean;
+  secretsDirIsRamBacked: boolean;
+  vaultPort: number;
+  vaultTlsCertificate: { subject: string; thumbprint: string; notAfter: string; dnsNames: string[]; ipAddresses: string[] };
+  caStatus: VaultCaRotationStatus;
+  settings: VaultSettings;
+}
+
+export interface VaultSyncResult {
+  success: boolean;
+  stackName: string;
+  materializedServices: number;
+  syncedBindings: number;
+  hooksExecuted: string[];
+  warnings: string[];
+}
+
+export interface VaultBackupPreviewItem {
+  scope: string;
+  stackName?: string | null;
+  name: string;
+  kind: VaultSecretKind | string;
+  importedVersionCount: number;
+  importedActiveVersion: number;
+  existingActiveVersion?: number | null;
+  action: string;
+}
+
+export interface VaultBackupPreviewResult {
+  valid: boolean;
+  error?: string | null;
+  createdAtUtc?: string | null;
+  sourceInstanceId?: string | null;
+  secretCount: number;
+  bindingCount: number;
+  includeHistory: boolean;
+  items: VaultBackupPreviewItem[];
+}
+
+export interface VaultBackupRestoreResult {
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  unchangedCount: number;
+  bindingCount: number;
+  preRestoreSnapshot?: string | null;
+  affectedStacks: string[];
+}
+
+export interface AnalyzedEnvVar {
+  serviceName: string;
+  image?: string | null;
+  key: string;
+  sourceLocation: string;
+  maskedPreview: string;
+  byteLength: number;
+  isLegacyVaultRef: boolean;
+  legacyVaultName?: string | null;
+  isLikelySecret: boolean;
+  classificationReason: string;
+  suggestedSecretName: string;
+  suggestedScope: 'stack' | 'global' | string;
+  suggestedMode: 'file_env' | 'mount' | 'env_bridge' | string;
+  fileEnvKey?: string | null;
+  suggestedTargetPath: string;
+  alreadyInVault: boolean;
+  existingSecretId?: number | null;
+  existingSecretScope?: string | null;
+}
+
+export interface StackAnalyzeResult {
+  stackName: string;
+  stackExists: boolean;
+  vaultSealed: boolean;
+  items: AnalyzedEnvVar[];
+  existingVaultSecrets: VaultSecretSummary[];
+}
+
+export interface StackMigrateItemRequest {
+  serviceName: string;
+  key: string;
+  sourceLocation: string;
+  mode: 'file_env' | 'mount' | 'env_bridge' | 'skip' | string;
+  vaultAction: 'create' | 'link_existing' | string;
+  secretName: string;
+  scope: 'stack' | 'global' | string;
+  existingSecretId?: number | null;
+  fileEnvKey?: string | null;
+  targetPath?: string | null;
+  envVarName?: string | null;
+}
+
+export interface StackMigrateRequest {
+  stackName?: string;
+  isExistingStack: boolean;
+  yaml: string;
+  envContent?: string;
+  previewOnly: boolean;
+  deployNow: boolean;
+  items: StackMigrateItemRequest[];
+}
+
+export interface StackMigrateResult {
+  previewOnly: boolean;
+  beforeYaml: string;
+  afterYaml: string;
+  beforeEnv: string;
+  afterEnv: string;
+  validationIssues: { line: number; column: number; message: string; severity: string; path?: string | null }[];
+  secretsCreated: number;
+  secretsLinked: number;
+  bindingsWritten: number;
+  stackSaved: boolean;
+  deployed: boolean;
+  deployError?: string | null;
+  warnings: string[];
 }

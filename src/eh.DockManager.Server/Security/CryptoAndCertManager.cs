@@ -23,11 +23,58 @@ public sealed class CryptoVault
     private const int TagSize = 16;
     private const string EncryptedPrefix = "enc:v1:";
     private readonly byte[] _masterKey;
+    private readonly string _keyPath;
 
     public CryptoVault(string? keyPath = null)
     {
         var path = keyPath ?? EhConstants.MasterKeyPath;
+        _keyPath = path;
         _masterKey = LoadOrCreateKey(path);
+    }
+
+    internal string KeyPath => _keyPath;
+
+    internal byte[] ExportMasterKeyCopy() => (byte[])_masterKey.Clone();
+
+    internal void ReplaceMasterKey(byte[] newKey, string? backupSuffix = null)
+    {
+        if (newKey is null || newKey.Length != 32)
+            throw new ArgumentException("Master key must be 32 bytes.", nameof(newKey));
+        if (!string.IsNullOrWhiteSpace(backupSuffix) && File.Exists(_keyPath))
+        {
+            var prevCopy = File.ReadAllBytes(_keyPath);
+            WriteRestrictedBytes(_keyPath + backupSuffix, prevCopy);
+        }
+        WriteRestrictedBytes(_keyPath, newKey);
+        Buffer.BlockCopy(newKey, 0, _masterKey, 0, 32);
+    }
+
+    internal static byte[] EncryptBytesWithKey(byte[] key, ReadOnlySpan<byte> plainBytes, ReadOnlySpan<byte> aad = default)
+    {
+        if (key is null || key.Length != 32) throw new ArgumentException("Key must be 32 bytes.", nameof(key));
+        var nonce = RandomNumberGenerator.GetBytes(NonceSize);
+        var cipher = new byte[plainBytes.Length];
+        var tag = new byte[TagSize];
+        using var aes = new AesGcm(key, TagSize);
+        aes.Encrypt(nonce, plainBytes, cipher, tag, aad);
+        var blob = new byte[NonceSize + TagSize + cipher.Length];
+        Buffer.BlockCopy(nonce, 0, blob, 0, NonceSize);
+        Buffer.BlockCopy(tag, 0, blob, NonceSize, TagSize);
+        Buffer.BlockCopy(cipher, 0, blob, NonceSize + TagSize, cipher.Length);
+        return blob;
+    }
+
+    internal static byte[] DecryptBytesWithKey(byte[] key, ReadOnlySpan<byte> blob, ReadOnlySpan<byte> aad = default)
+    {
+        if (key is null || key.Length != 32) throw new ArgumentException("Key must be 32 bytes.", nameof(key));
+        if (blob.Length < NonceSize + TagSize) throw new CryptographicException("Encrypted payload too short.");
+        var nonce = blob[..NonceSize];
+        var tag = blob.Slice(NonceSize, TagSize);
+        var cipher = blob[(NonceSize + TagSize)..];
+        var plain = new byte[cipher.Length];
+        using var aes = new AesGcm(key, TagSize);
+        aes.Decrypt(nonce, cipher, tag, plain, aad);
+        return plain;
     }
 
     private static byte[] LoadOrCreateKey(string path)
@@ -156,7 +203,11 @@ public sealed class CertificateManager
     private readonly string _certsDir;
     private readonly string _caPfxPath;
     private readonly string _caCrtPath;
+    private readonly string _caPrevCrtPath;
+    private readonly string _caBundlePath;
+    private readonly string _caRotationPath;
     private readonly string _tlsPfxPath;
+    private readonly string _vaultTlsPfxPath;
     private readonly string _clientsDir;
     private readonly string _sanManifestPath;
     private readonly string _acmeStatePath;
@@ -165,7 +216,10 @@ public sealed class CertificateManager
     private volatile string _portalDomain;
 
     private X509Certificate2 _caCertificate;
+    private X509Certificate2? _previousCaCertificate;
+    private DateTimeOffset? _previousCaGraceExpiresAt;
     private X509Certificate2? _serverCertificate;
+    private X509Certificate2? _vaultServerCertificate;
     private readonly object _mutex = new();
     private readonly ConcurrentDictionary<string, X509Certificate2> _clientCache = new();
 
@@ -188,7 +242,11 @@ public sealed class CertificateManager
         _certsDir = certsDir ?? EhConstants.CertsDir;
         _caPfxPath = Path.Combine(_certsDir, "ca.pfx");
         _caCrtPath = Path.Combine(_certsDir, "ca.crt");
+        _caPrevCrtPath = Path.Combine(_certsDir, "ca-prev.crt");
+        _caBundlePath = Path.Combine(_certsDir, "ca-bundle.pem");
+        _caRotationPath = Path.Combine(_certsDir, "ca-rotation.json");
         _tlsPfxPath = Path.Combine(_certsDir, "tls.pfx");
+        _vaultTlsPfxPath = Path.Combine(_certsDir, "vault-server.pfx");
         _clientsDir = Path.Combine(_certsDir, "clients");
         _sanManifestPath = Path.Combine(_certsDir, "san-manifest.json");
         _acmeStatePath = Path.Combine(_certsDir, "acme-state.json");
@@ -198,15 +256,38 @@ public sealed class CertificateManager
         Directory.CreateDirectory(_clientsDir);
 
         _caCertificate = LoadOrCreateRootCa();
+        LoadPreviousCaState();
+        WriteCaBundleFile();
         _serverCertificate = LoadOrCreateServerCertificate(ReadSanManifest());
+        _vaultServerCertificate = LoadOrCreateVaultServerCertificate();
     }
 
     public X509Certificate2 CaCertificate => _caCertificate;
 
-    /// <summary>The certificate currently presented by Kestrel (hot-swappable).</summary>
+    /// <summary>The certificate currently presented by Kestrel for the portal/UI (hot-swappable).</summary>
     public X509Certificate2? ServerCertificate => Volatile.Read(ref _serverCertificate);
 
+    /// <summary>
+    /// Isolated internal-CA-signed leaf presented for Vault Tier-2 mTLS/API traffic so portal SSL
+    /// regeneration and Let's Encrypt ACME switches never disrupt running containers.
+    /// </summary>
+    public X509Certificate2? VaultServerCertificate => Volatile.Read(ref _vaultServerCertificate);
+
     public string CaCertificatePem => _caCertificate.ExportCertificatePem();
+
+    public string CaBundlePem
+    {
+        get
+        {
+            lock (_mutex)
+            {
+                var prev = ActivePreviousCaLocked();
+                return prev is null
+                    ? _caCertificate.ExportCertificatePem()
+                    : _caCertificate.ExportCertificatePem().TrimEnd() + "\n" + prev.ExportCertificatePem();
+            }
+        }
+    }
 
     /// <summary>
     /// Updates the domain used for the certificate CN and default SANs. Does not re-issue the
@@ -218,9 +299,13 @@ public sealed class CertificateManager
     }
 
     /// <summary>Describes the leaf certificate Kestrel currently presents (subject, SANs, expiry).</summary>
-    public ServerCertificateInfo GetServerCertificateInfo()
+    public ServerCertificateInfo GetServerCertificateInfo() => DescribeCertificate(ServerCertificate);
+
+    /// <summary>Describes the isolated internal-CA leaf certificate presented by the Vault Tier-2 listener.</summary>
+    public ServerCertificateInfo GetVaultServerCertificateInfo() => DescribeCertificate(VaultServerCertificate);
+
+    private static ServerCertificateInfo DescribeCertificate(X509Certificate2? cert)
     {
-        var cert = ServerCertificate;
         var dns = new List<string>();
         var ips = new List<string>();
         if (cert is not null)
@@ -272,6 +357,11 @@ public sealed class CertificateManager
             }
         }
 
+        return CreateAndPersistRootCa();
+    }
+
+    private X509Certificate2 CreateAndPersistRootCa()
+    {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
         var req = new CertificateRequest(
             "CN=eh.DockManager Internal Root CA, O=eh.DockManager, OU=PKI",
@@ -292,6 +382,129 @@ public sealed class CertificateManager
         CryptoVault.TryRestrict(_caCrtPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
         _log.LogInformation("Generated new ECDSA P-384 internal root CA (expires {Expiry:u}).", caCert.NotAfter);
         return caCert;
+    }
+
+    private void LoadPreviousCaState()
+    {
+        try
+        {
+            if (!File.Exists(_caPrevCrtPath)) return;
+            var prev = X509CertificateLoader.LoadCertificateFromFile(_caPrevCrtPath);
+            DateTimeOffset? grace = null;
+            if (File.Exists(_caRotationPath))
+            {
+                var rot = JsonSerializer.Deserialize<CaRotationState>(File.ReadAllText(_caRotationPath), JsonOpts);
+                grace = rot?.GraceExpiresAt;
+            }
+            if (grace.HasValue && DateTimeOffset.UtcNow >= grace.Value)
+            {
+                try { File.Delete(_caPrevCrtPath); } catch { }
+                try { File.Delete(_caRotationPath); } catch { }
+                return;
+            }
+            _previousCaCertificate = prev;
+            _previousCaGraceExpiresAt = grace;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Failed to load previous CA grace certificate.");
+        }
+    }
+
+    private X509Certificate2? ActivePreviousCaLocked()
+    {
+        if (_previousCaCertificate is null) return null;
+        if (_previousCaGraceExpiresAt.HasValue && DateTimeOffset.UtcNow >= _previousCaGraceExpiresAt.Value)
+        {
+            _previousCaCertificate = null;
+            _previousCaGraceExpiresAt = null;
+            try { if (File.Exists(_caPrevCrtPath)) File.Delete(_caPrevCrtPath); } catch { }
+            try { if (File.Exists(_caRotationPath)) File.Delete(_caRotationPath); } catch { }
+            return null;
+        }
+        return _previousCaCertificate;
+    }
+
+    private void WriteCaBundleFile()
+    {
+        var pem = CaBundlePem;
+        File.WriteAllText(_caBundlePath, pem);
+        CryptoVault.TryRestrict(_caBundlePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+    }
+
+    public VaultCaRotationStatusDto GetCaRotationStatus()
+    {
+        lock (_mutex)
+        {
+            var prev = ActivePreviousCaLocked();
+            return new VaultCaRotationStatusDto(
+                _caCertificate.Subject,
+                _caCertificate.Thumbprint,
+                _caCertificate.SerialNumber,
+                _caCertificate.NotAfter,
+                prev is not null,
+                prev?.Thumbprint,
+                prev?.SerialNumber,
+                prev is not null ? _previousCaGraceExpiresAt : null);
+        }
+    }
+
+    /// <summary>
+    /// Rotates the internal Root CA with a Dual-CA grace window so running containers and remote agents
+    /// continue validating against <c>ca-bundle.pem</c> while new client certs and Vault server TLS rotate.
+    /// Never overwrites an active ACME portal leaf certificate.
+    /// </summary>
+    public VaultCaRotationStatusDto RotateRootCa(int graceDays = 7)
+    {
+        lock (_mutex)
+        {
+            var clampedGrace = Math.Clamp(graceDays, 1, 90);
+            var oldCa = _caCertificate;
+            var graceUntil = DateTimeOffset.UtcNow.AddDays(clampedGrace);
+
+            File.WriteAllText(_caPrevCrtPath, oldCa.ExportCertificatePem());
+            CryptoVault.TryRestrict(_caPrevCrtPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            File.WriteAllText(_caRotationPath, JsonSerializer.Serialize(new CaRotationState
+            {
+                GraceExpiresAt = graceUntil,
+                RotatedAt = DateTimeOffset.UtcNow,
+                PreviousThumbprint = oldCa.Thumbprint
+            }, JsonOpts));
+
+            _previousCaCertificate = oldCa;
+            _previousCaGraceExpiresAt = graceUntil;
+            _caCertificate = CreateAndPersistRootCa();
+            WriteCaBundleFile();
+
+            _clientCache.Clear();
+            var freshVaultCert = GenerateVaultServerCertificate();
+            Interlocked.Exchange(ref _vaultServerCertificate, freshVaultCert);
+
+            if (!IsAcmeActive)
+            {
+                var freshServerCert = GenerateServerCertificate(ReadSanManifest());
+                Interlocked.Exchange(ref _serverCertificate, freshServerCert);
+            }
+
+            _log.LogInformation("Rotated internal Root CA to {NewThumb}; previous CA {OldThumb} stays trusted until {Grace:u}.",
+                _caCertificate.Thumbprint, oldCa.Thumbprint, graceUntil);
+            return GetCaRotationStatus();
+        }
+    }
+
+    /// <summary>Ends the Dual-CA grace window and shrinks <c>ca-bundle.pem</c> to the active Root CA only.</summary>
+    public VaultCaRotationStatusDto RetirePreviousCa()
+    {
+        lock (_mutex)
+        {
+            _previousCaCertificate = null;
+            _previousCaGraceExpiresAt = null;
+            try { if (File.Exists(_caPrevCrtPath)) File.Delete(_caPrevCrtPath); } catch { }
+            try { if (File.Exists(_caRotationPath)) File.Delete(_caRotationPath); } catch { }
+            WriteCaBundleFile();
+            _log.LogInformation("Retired previous internal Root CA; only {Thumb} is now trusted.", _caCertificate.Thumbprint);
+            return GetCaRotationStatus();
+        }
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -599,9 +812,127 @@ public sealed class CertificateManager
         }
     }
 
-    /// <summary>Validates a presented client certificate against the internal root CA chain and clientAuth EKU.</summary>
+    private static (List<string> Dns, List<string> Ips) DefaultVaultSans()
+    {
+        var dns = new List<string> { "vault.ehdm.internal", "eh-dockmanager", "host.docker.internal", "localhost" };
+        var ips = new List<string> { "127.0.0.1", "::1" };
+        var lanIp = Environment.GetEnvironmentVariable("EHDM_LAN_IP");
+        if (!string.IsNullOrWhiteSpace(lanIp) && IPAddress.TryParse(lanIp.Trim(), out _))
+            ips.Add(lanIp.Trim());
+        return (dns.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), ips.Distinct().ToList());
+    }
+
+    private X509Certificate2 LoadOrCreateVaultServerCertificate()
+    {
+        var expectedSans = DefaultVaultSans();
+        if (File.Exists(_vaultTlsPfxPath))
+        {
+            try
+            {
+                var cert = LoadPkcs12WithFallback(_vaultTlsPfxPath, _tlsCertPassword, LegacyTlsCertPassword);
+                if (cert.NotAfter > DateTimeOffset.UtcNow.AddDays(14)
+                    && SanMatches(cert, expectedSans)
+                    && ValidateChainWithEku(cert, _caCertificate, "1.3.6.1.5.5.7.3.1"))
+                {
+                    _log.LogInformation("Loaded isolated Vault TLS certificate {Subject} (expires {Expiry:u}).", cert.Subject, cert.NotAfter);
+                    return cert;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Failed to load existing Vault TLS certificate; regenerating.");
+            }
+        }
+        return GenerateVaultServerCertificate();
+    }
+
+    private X509Certificate2 GenerateVaultServerCertificate()
+    {
+        lock (_mutex)
+        {
+            var ca = _caCertificate;
+            var sans = DefaultVaultSans();
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var req = new CertificateRequest("CN=vault.ehdm.internal, OU=Vault TLS, O=eh.DockManager",
+                key, HashAlgorithmName.SHA256);
+
+            req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            req.CertificateExtensions.Add(new X509KeyUsageExtension(
+                X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
+            req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection
+            {
+                new Oid("1.3.6.1.5.5.7.3.1") // serverAuth
+            }, false));
+            req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, false));
+
+            var san = new SubjectAlternativeNameBuilder();
+            foreach (var dns in sans.Dns) san.AddDnsName(dns);
+            foreach (var ip in sans.Ips)
+                if (IPAddress.TryParse(ip, out var parsed)) san.AddIpAddress(parsed);
+            req.CertificateExtensions.Add(san.Build());
+
+            var notBefore = DateTimeOffset.UtcNow.AddDays(-1);
+            var notAfter = notBefore.AddYears(2);
+            using var issued = req.Create(ca, notBefore, notAfter, RandomNumberGenerator.GetBytes(16));
+            using var withKey = issued.CopyWithPrivateKey(key);
+            var pfx = withKey.Export(X509ContentType.Pfx, _tlsCertPassword);
+            CryptoVault.WriteRestrictedBytes(_vaultTlsPfxPath, pfx);
+            var result = X509CertificateLoader.LoadPkcs12(pfx, _tlsCertPassword, X509KeyStorageFlags.Exportable);
+            _log.LogInformation("Generated isolated Vault TLS certificate CN=vault.ehdm.internal (expires {Expiry:u}).", result.NotAfter);
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Mints an ephemeral short-lived mTLS client certificate for a Vault-connected service container
+    /// (<c>CN=stack.&lt;stack&gt;.svc.&lt;service&gt;</c>, EKU <c>clientAuth</c>). Private key stays in memory/RAM only.
+    /// </summary>
+    public (X509Certificate2 Certificate, string CertPem, string KeyPem, string Serial, DateTimeOffset NotAfter)
+        IssueVaultServiceClientCertificate(string stackName, string serviceName, int validHours = 24)
+    {
+        var safeStack = Sanitize(stackName);
+        var safeService = Sanitize(serviceName);
+        var commonName = $"stack.{safeStack}.svc.{safeService}";
+        var hours = Math.Clamp(validHours, 1, 8760);
+
+        lock (_mutex)
+        {
+            var ca = _caCertificate;
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var req = new CertificateRequest($"CN={commonName}, OU=Vault Service, O=eh.DockManager",
+                key, HashAlgorithmName.SHA256);
+            req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            req.CertificateExtensions.Add(new X509KeyUsageExtension(
+                X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
+            req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection
+            {
+                new Oid("1.3.6.1.5.5.7.3.2") // clientAuth
+            }, false));
+            req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, false));
+
+            var notBefore = DateTimeOffset.UtcNow.AddMinutes(-5);
+            var notAfter = DateTimeOffset.UtcNow.AddHours(hours);
+            using var issued = req.Create(ca, notBefore, notAfter, RandomNumberGenerator.GetBytes(16));
+            using var withKey = issued.CopyWithPrivateKey(key);
+            var certPem = issued.ExportCertificatePem();
+            var keyPem = key.ExportECPrivateKeyPem();
+            var serial = issued.SerialNumber;
+            var loaded = X509CertificateLoader.LoadPkcs12(
+                withKey.Export(X509ContentType.Pfx, string.Empty), string.Empty, X509KeyStorageFlags.Exportable);
+            return (loaded, certPem, keyPem, serial, notAfter);
+        }
+    }
+
+    /// <summary>Validates a presented client certificate against the active or dual-CA grace root and clientAuth EKU.</summary>
     public bool ValidateClientCertificate(X509Certificate2? client)
-        => ValidateChainWithEku(client, _caCertificate, "1.3.6.1.5.5.7.3.2");
+    {
+        if (client is null) return false;
+        if (ValidateChainWithEku(client, _caCertificate, "1.3.6.1.5.5.7.3.2"))
+            return true;
+        X509Certificate2? prev;
+        lock (_mutex) { prev = ActivePreviousCaLocked(); }
+        return prev is not null && ValidateChainWithEku(client, prev, "1.3.6.1.5.5.7.3.2");
+    }
 
     /// <summary>Validates a remote server certificate against the internal root CA, serverAuth EKU, and expected host SAN.</summary>
     public bool ValidateServerCertificate(X509Certificate2? server, string expectedHost)
@@ -678,6 +1009,13 @@ public sealed class CertificateManager
     {
         public List<string> Dns { get; set; } = new();
         public List<string> Ips { get; set; } = new();
+    }
+
+    private sealed class CaRotationState
+    {
+        public DateTimeOffset? GraceExpiresAt { get; set; }
+        public DateTimeOffset? RotatedAt { get; set; }
+        public string? PreviousThumbprint { get; set; }
     }
 }
 

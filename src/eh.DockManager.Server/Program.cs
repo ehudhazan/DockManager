@@ -79,6 +79,12 @@ if (args.Length > 0 && args[0] == "--host-stat")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--vault-exec")
+{
+    Environment.ExitCode = VaultExecBridge.Run(args.Skip(1).ToArray());
+    return;
+}
+
 Directory.CreateDirectory(EhConstants.DataDir);
 Directory.CreateDirectory(EhConstants.StacksDir);
 Directory.CreateDirectory(EhConstants.CertsDir);
@@ -170,7 +176,13 @@ builder.Services.AddSingleton<HttpTerminalSessionManager>();
 builder.Services.AddSingleton<DockerCveScanner>();
 builder.Services.AddSingleton<ComposeParser>();
 builder.Services.AddSingleton<ComposeSchemaValidator>();
+builder.Services.AddSingleton<VaultCryptoService>();
+builder.Services.AddSingleton<VaultTmpfsMaterializer>();
+builder.Services.AddSingleton<VaultService>();
+builder.Services.AddSingleton<VaultBackupService>();
 builder.Services.AddSingleton<ComposeStackService>();
+builder.Services.AddSingleton<StackSecretAnalyzer>();
+builder.Services.AddSingleton<StackSecretMigrator>();
 builder.Services.AddSingleton<KubeClusterService>();
 builder.Services.AddSingleton<AuthService>();
 builder.Services.AddSingleton<SessionService>();
@@ -196,6 +208,8 @@ builder.Services.AddSingleton<PortalDiscoveryService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<PortalDiscoveryService>());
 builder.Services.AddHostedService<StackAutoUpdateWorker>();
 builder.Services.AddHostedService<StackRebootStartWorker>();
+builder.Services.AddHostedService<VaultLifecycleWorker>();
+builder.Services.AddHostedService<VaultCertRenewalWorker>();
 builder.Services.AddSingleton<SelfUpdateService>();
 builder.Services.AddHostedService<SelfUpdateWorker>();
 builder.Services.AddSingleton<AcmeChallengeStore>();
@@ -414,6 +428,7 @@ builder.Services.AddAuthorization(o =>
 var httpPort = int.TryParse(Environment.GetEnvironmentVariable("EHDM_HTTP_PORT"), out var hp) ? hp : 80;
 var portalPort = int.TryParse(Environment.GetEnvironmentVariable("EHDM_PORTAL_PORT"), out var pp) ? pp : 443;
 var adminPort = int.TryParse(Environment.GetEnvironmentVariable("EHDM_ADMIN_PORT"), out var ap) ? ap : 8443;
+var vaultPort = int.TryParse(Environment.GetEnvironmentVariable("EHDM_VAULT_PORT"), out var vp) ? vp : 8444;
 builder.Services.AddHttpsRedirection(o => o.HttpsPort = portalPort);
 
 builder.WebHost.ConfigureKestrel(kestrel =>
@@ -423,7 +438,10 @@ builder.WebHost.ConfigureKestrel(kestrel =>
     kestrel.ConfigureHttpsDefaults(https =>
     {
         https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
-        https.ServerCertificateSelector = (_, _) => certificateManager.ServerCertificate;
+        https.ServerCertificateSelector = (_, hostName) =>
+            string.Equals(hostName, "vault.ehdm.internal", StringComparison.OrdinalIgnoreCase)
+                ? certificateManager.VaultServerCertificate
+                : certificateManager.ServerCertificate;
     });
 
     kestrel.ListenAnyIP(httpPort);
@@ -437,6 +455,21 @@ builder.WebHost.ConfigureKestrel(kestrel =>
         lo.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1AndHttp2AndHttp3;
         lo.UseHttps();
     });
+    if (vaultPort > 0 && vaultPort != adminPort && vaultPort != portalPort && vaultPort != httpPort)
+    {
+        kestrel.ListenAnyIP(vaultPort, lo =>
+        {
+            lo.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1AndHttp2;
+            lo.UseHttps(https =>
+            {
+                https.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                https.ServerCertificateSelector = (_, _) => certificateManager.VaultServerCertificate;
+                https.ClientCertificateMode = Microsoft.AspNetCore.Server.Kestrel.Https.ClientCertificateMode.AllowCertificate;
+                https.ClientCertificateValidation = (cert, _, _) =>
+                    certificateManager.ValidateClientCertificate(cert);
+            });
+        });
+    }
 });
 
 var app = builder.Build();
@@ -450,7 +483,13 @@ var rbacService = services.GetRequiredService<RbacService>();
 var samlSp = services.GetRequiredService<SamlSpService>();
 var samlIdp = services.GetRequiredService<SamlIdpService>();
 var portalConfigurator = services.GetRequiredService<PortalProxyConfigurator>();
+var vaultService = services.GetRequiredService<VaultService>();
+var vaultBackupService = services.GetRequiredService<VaultBackupService>();
+var vaultCrypto = services.GetRequiredService<VaultCryptoService>();
+var stackAnalyzer = services.GetRequiredService<StackSecretAnalyzer>();
+var stackMigrator = services.GetRequiredService<StackSecretMigrator>();
 
+await vaultService.InitializeAsync();
 await EnsureLocalDockerHostAsync();
 await samlSp.ReloadAsync();
 await samlIdp.ReloadAsync();
@@ -535,10 +574,12 @@ app.Use(async (ctx, next) =>
 
 app.UseHttpsRedirection();
 
-// BREACH mitigation: never compress credential-bearing auth traffic.
+// BREACH mitigation: never compress credential-bearing auth or secret vault traffic.
 app.Use(async (ctx, next) =>
 {
-    if (ctx.Request.Path.StartsWithSegments("/api/auth"))
+    if (ctx.Request.Path.StartsWithSegments("/api/auth")
+        || ctx.Request.Path.StartsWithSegments("/api/vault")
+        || ctx.Request.Path.StartsWithSegments("/v1/secret"))
         ctx.Request.Headers.Remove("Accept-Encoding");
     await next();
 });
@@ -564,7 +605,9 @@ app.Use(async (ctx, next) =>
         && (HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsPut(ctx.Request.Method)
             || HttpMethods.IsDelete(ctx.Request.Method) || HttpMethods.IsPatch(ctx.Request.Method))
         && !path.StartsWithSegments("/api/auth/saml2/acs")
-        && !path.StartsWithSegments("/api/saml/idp/sso");
+        && !path.StartsWithSegments("/api/saml/idp/sso")
+        && !path.StartsWithSegments("/api/vault/v1")
+        && !path.StartsWithSegments("/v1/secret");
 
     if (isWs || isStateChangeApi)
     {
@@ -627,7 +670,8 @@ app.Use(async (ctx, next) =>
         && !path.StartsWithSegments("/api/auth/passkey/register/begin")
         && !path.StartsWithSegments("/api/auth/passkey/login/begin")
         && !(path.StartsWithSegments("/api/terminal") && path.Value?.EndsWith("/input", StringComparison.OrdinalIgnoreCase) == true)
-        && !string.Equals(path.Value, "/api/ai/chat", StringComparison.OrdinalIgnoreCase);
+        && !string.Equals(path.Value, "/api/ai/chat", StringComparison.OrdinalIgnoreCase)
+        && !path.StartsWithSegments("/api/vault/v1");
     if (!track)
     {
         await next();
@@ -933,6 +977,9 @@ auth.MapGet("/me", async (HttpContext ctx) =>
     var userId = CurrentUserId(ctx);
     var user = userId is not null ? await store.GetUserByIdAsync(userId.Value, ctx.RequestAborted) : null;
     var rbac = user is not null ? await rbacService.ResolveEffectiveAsync(user, ctx.RequestAborted) : null;
+    var vaultCaps = user is not null
+        ? await rbacService.ResolveVaultCapabilitiesAsync(ctx.User, ctx.RequestAborted)
+        : (false, false, false, false, false, false);
     return Results.Json(new
     {
         authenticated = true,
@@ -946,6 +993,12 @@ auth.MapGet("/me", async (HttpContext ctx) =>
         customRole = rbac?.CustomRoleName,
         teams = rbac?.TeamNames ?? new List<string>(),
         effectiveScopes = rbac?.ScopeString ?? "",
+        canAccessVault = vaultCaps.Item1 || vaultCaps.Item2 || vaultCaps.Item4 || vaultCaps.Item3 || vaultCaps.Item5 || vaultCaps.Item6,
+        canReadVault = vaultCaps.Item2,
+        canRevealVault = vaultCaps.Item3,
+        canEditVault = vaultCaps.Item4,
+        canDeleteVault = vaultCaps.Item5,
+        canBackupVault = vaultCaps.Item6,
         totpEnabled = user?.TotpEnabled ?? false,
         stepUpExpiresAt = userId is not null ? authService.GetStepUpExpiry(userId.Value) : null
     });
@@ -2394,6 +2447,36 @@ aiGroup.MapPost("/providers/{id:long}/test", async (long id, HttpContext ctx, Ca
     return Results.Json(await llmAssistant.TestProviderAsync(id, ct, uid, uname));
 }).RequireAuthorization("eh-admin");
 
+aiGroup.MapPost("/providers/test", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<AiProviderProbeRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Provider configuration payload is required." });
+    if (!Enum.TryParse<LlmProviderKind>(body.Kind ?? "Anthropic", true, out var kind))
+        return Results.BadRequest(new { error = "Invalid provider kind." });
+    var uid = CurrentUserId(ctx) ?? 0;
+    var uname = ctx.User.FindFirst(EhClaims.Username)?.Value;
+    return Results.Json(await llmAssistant.TestDraftProviderAsync(
+        new AiProviderDraftSpec(body.Id, kind, body.BaseUrl, body.Model, body.Region,
+            body.AccessKeyId, body.ApiKey, body.SecretKey, body.SessionToken),
+        ct, uid, uname));
+}).RequireAuthorization("eh-admin");
+
+aiGroup.MapPost("/providers/models", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<AiProviderProbeRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Provider configuration payload is required." });
+    if (!Enum.TryParse<LlmProviderKind>(body.Kind ?? "Anthropic", true, out var kind))
+        return Results.BadRequest(new { error = "Invalid provider kind." });
+    return Results.Json(await llmAssistant.ListModelsAsync(
+        new AiProviderDraftSpec(body.Id, kind, body.BaseUrl, body.Model, body.Region,
+            body.AccessKeyId, body.ApiKey, body.SecretKey, body.SessionToken),
+        ct));
+}).RequireAuthorization("eh-admin");
+
+aiGroup.MapGet("/tools", async (CancellationToken ct) =>
+    Results.Json(await llmAssistant.ListAvailableToolsAsync(ct)))
+    .RequireAuthorization("eh-admin");
+
 aiGroup.MapGet("/guardrails", async (CancellationToken ct) =>
     Results.Json(await llmAssistant.GetGuardrailsAsync(ct)))
     .RequireAuthorization("eh-authenticated");
@@ -2517,11 +2600,49 @@ system.MapGet("/backup", async (HttpContext ctx, CancellationToken ct) =>
     }
 }).RequireAuthorization("eh-admin");
 
+system.MapPost("/backup", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<SystemBackupRequest>(cancellationToken: ct);
+    var tempDir = Path.Combine(Path.GetTempPath(), $"ehdm-backup-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(tempDir);
+    var zipPath = Path.Combine(tempDir, "dockmanager-backup.zip");
+    try
+    {
+        await SystemBackupService.CreateBackupZipAsync(
+            store, zipPath, ct, vault, vaultBackupService,
+            body?.Passphrase, body?.IncludePki ?? false);
+        var bytes = await File.ReadAllBytesAsync(zipPath, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "system.backup",
+            Target = "dockmanager-backup.zip",
+            Detail = $"{bytes.Length} bytes, includesVault={!string.IsNullOrWhiteSpace(body?.Passphrase)}, includePki={body?.IncludePki ?? false}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss");
+        return Results.File(bytes, "application/zip", $"dockmanager-backup-{stamp}.zip");
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or VaultSealedException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+    finally
+    {
+        try { Directory.Delete(tempDir, recursive: true); } catch { }
+    }
+}).RequireAuthorization("eh-admin");
+
 system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime lifetime, CancellationToken ct) =>
 {
     var bodySizeFeature = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
     if (bodySizeFeature is { IsReadOnly: false }) bodySizeFeature.MaxRequestBodySize = 128L * 1024 * 1024;
     var confirm = ctx.Request.Query["confirm"].FirstOrDefault() is "1" or "true";
+    var mode = ctx.Request.Query["mode"].FirstOrDefault()
+               ?? ctx.Request.Headers["X-Restore-Mode"].FirstOrDefault()
+               ?? "all";
+    var passphrase = ctx.Request.Headers["X-Backup-Passphrase"].FirstOrDefault();
     var tempDir = Path.Combine(Path.GetTempPath(), $"ehdm-restore-{Guid.NewGuid():N}");
     Directory.CreateDirectory(tempDir);
     var zipPath = Path.Combine(tempDir, "upload.zip");
@@ -2542,6 +2663,9 @@ system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime life
                 action = "system_restore",
                 hasDatabase = validation.HasDatabase,
                 hasConfig = validation.HasConfig,
+                hasVaultBundle = validation.HasVaultBundle,
+                hasMasterKeyEnvelope = validation.HasMasterKeyEnvelope,
+                hasPkiBundle = validation.HasPkiBundle,
                 entryCount = validation.EntryCount,
                 entries = validation.Entries,
                 message = "Pass confirm=true to restore this backup and restart DockManager."
@@ -2550,29 +2674,41 @@ system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime life
 
         if (await RequireStepUpResultAsync(ctx, "restore system backup", ct) is { } stepUp) return stepUp;
 
-        var restored = await SystemBackupService.RestoreBackupZipAsync(store, zipPath, ct);
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        var restored = await SystemBackupService.RestoreBackupZipAsync(
+            store, zipPath, ct, vault, vaultBackupService, vaultService, passphrase, mode, actorName);
         await store.AddAuditAsync(new AuditLog
         {
             Actor = ActorKind.WebUi,
-            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            ActorDetail = actorName,
             Action = "system.restore",
             Target = "backup.zip",
-            Detail = $"Restored {validation.EntryCount} entries; pre-restore snapshot: {restored.PreRestoreBackup}",
+            Detail = $"mode={restored.Mode}, entries={validation.EntryCount}, vaultRestored={restored.VaultRestored}, preRestore={restored.PreRestoreBackup}",
             Timestamp = DateTimeOffset.UtcNow
         }, ct);
 
-        _ = Task.Run(async () =>
+        var restarting = !string.Equals(restored.Mode, "vault-only", StringComparison.OrdinalIgnoreCase);
+        if (restarting)
         {
-            await Task.Delay(750, CancellationToken.None);
-            lifetime.StopApplication();
-        });
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(750, CancellationToken.None);
+                lifetime.StopApplication();
+            });
+        }
 
         return Results.Json(new
         {
             restored = true,
+            mode = restored.Mode,
+            vaultRestored = restored.VaultRestored,
             preRestoreBackup = restored.PreRestoreBackup,
-            restarting = true
+            restarting
         });
+    }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
     }
     finally
     {
@@ -2676,17 +2812,38 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     return Results.Json(new { imported = true, name = body.Name });
 });
 
-stacks.MapGet("/secrets", async (HttpContext ctx, CancellationToken ct) =>
+app.MapGet("/api/stacks/secrets", async (HttpContext ctx, CancellationToken ct) =>
 {
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "list") && !eff.Scopes.AllowsResourceAction("stack", "list"))
+        return Results.Json(new { error = "Forbidden: requires vault:list scope." }, statusCode: StatusCodes.Status403Forbidden);
     var stack = ctx.Request.Query["stack"].FirstOrDefault();
-    try { return Results.Json(await compose.ListSecretMetadataAsync(stack, ct)); }
+    try
+    {
+        var list = await compose.ListSecretMetadataAsync(stack, ct);
+        if (eff.Scopes.TargetLimited("vault"))
+        {
+            list = list.Where(m =>
+            {
+                var t = string.IsNullOrWhiteSpace(m.Stack) ? $"global/{m.Name}" : $"{m.Stack}/{m.Name}";
+                return eff.Scopes.Allows("vault", "list", t) || eff.Scopes.Allows("stack", "list", m.Stack);
+            }).ToList();
+        }
+        return Results.Json(list);
+    }
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
-});
+}).RequireAuthorization("eh-authenticated");
 
-stacks.MapPost("/secrets", async (HttpContext ctx) =>
+app.MapPost("/api/stacks/secrets", async (HttpContext ctx) =>
 {
     var body = await ctx.Request.ReadFromJsonAsync<SecretRequest>(cancellationToken: ctx.RequestAborted);
     if (string.IsNullOrWhiteSpace(body?.Name)) return Results.BadRequest(new { error = "Secret name is required." });
+    var targetScope = RbacService.VaultTarget(string.IsNullOrWhiteSpace(body.Stack) ? "global" : "stack", body.Stack, body.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "write", targetScope, ctx.RequestAborted)
+        && !await rbacService.HasPermissionAsync(ctx.User, "stack", "write", body.Stack, ctx.RequestAborted))
+    {
+        return Results.Json(new { error = "Forbidden: requires vault:write scope." }, statusCode: StatusCodes.Status403Forbidden);
+    }
     try
     {
         if (!string.IsNullOrWhiteSpace(body.Stack))
@@ -2703,13 +2860,20 @@ stacks.MapPost("/secrets", async (HttpContext ctx) =>
         }, ctx.RequestAborted);
         return Results.Ok(new { saved = true });
     }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
-});
+}).RequireAuthorization("eh-authenticated");
 
-stacks.MapDelete("/secrets/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
+app.MapDelete("/api/stacks/secrets/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
 {
     var stack = ctx.Request.Query["stack"].FirstOrDefault();
     var target = string.IsNullOrWhiteSpace(stack) ? name : $"{stack}:{name}";
+    var targetScope = RbacService.VaultTarget(string.IsNullOrWhiteSpace(stack) ? "global" : "stack", stack, name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "delete", targetScope, ct)
+        && !await rbacService.HasPermissionAsync(ctx.User, "stack", "delete", stack, ct))
+    {
+        return Results.Json(new { error = "Forbidden: requires vault:delete scope." }, statusCode: StatusCodes.Status403Forbidden);
+    }
     if (await RequireStepUpResultAsync(ctx, $"delete secret '{target}'", ct) is { } stepUp) return stepUp;
     try
     {
@@ -2725,7 +2889,610 @@ stacks.MapDelete("/secrets/{name}", async (string name, HttpContext ctx, Cancell
         return Results.Ok(new { deleted });
     }
     catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+}).RequireAuthorization("eh-authenticated");
+
+// ── Built-in Secret Vault API ────────────────────────────────────────────────
+var vaultGroup = app.MapGroup("/api/vault").RequireAuthorization("eh-authenticated");
+
+vaultGroup.MapGet("/status", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "list"))
+        return Results.Json(new { error = "Forbidden: requires vault:list scope." }, statusCode: StatusCodes.Status403Forbidden);
+    return Results.Json(await vaultService.GetStatusAsync(ct));
 });
+
+vaultGroup.MapGet("/settings", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "list"))
+        return Results.Json(new { error = "Forbidden: requires vault:list scope." }, statusCode: StatusCodes.Status403Forbidden);
+    return Results.Json(await vaultService.GetSettingsAsync(ct));
+});
+
+vaultGroup.MapPut("/settings", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "update Vault security settings", ct) is { } stepUp) return stepUp;
+    var body = await ctx.Request.ReadFromJsonAsync<VaultSettingsDto>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid settings payload." });
+    var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+    return Results.Json(await vaultService.SaveSettingsAsync(body, actorName, ct));
+});
+
+vaultGroup.MapGet("/secrets", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "list"))
+        return Results.Json(new { error = "Forbidden: requires vault:list scope." }, statusCode: StatusCodes.Status403Forbidden);
+    var scope = ctx.Request.Query["scope"].FirstOrDefault();
+    var stack = ctx.Request.Query["stack"].FirstOrDefault();
+    var kindRaw = ctx.Request.Query["kind"].FirstOrDefault();
+    var health = ctx.Request.Query["health"].FirstOrDefault();
+    var query = ctx.Request.Query["query"].FirstOrDefault();
+    VaultSecretKind? kind = Enum.TryParse<VaultSecretKind>(kindRaw, ignoreCase: true, out var k) ? k : null;
+    var list = await vaultService.ListSecretsAsync(scope, stack, kind, health, query, ct);
+    if (eff.Scopes.TargetLimited("vault"))
+    {
+        list = list.Where(s => eff.Scopes.Allows("vault", "list", RbacService.VaultTarget(s.Scope, s.StackName, s.Name))).ToList();
+    }
+    return Results.Json(list);
+});
+
+vaultGroup.MapGet("/secrets/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var detail = await vaultService.GetSecretDetailAsync(id, ct);
+    if (detail is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(detail.Summary.Scope, detail.Summary.StackName, detail.Summary.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "read", target, ct))
+        return Results.Json(new { error = "Forbidden: requires vault:read scope." }, statusCode: StatusCodes.Status403Forbidden);
+    return Results.Json(detail);
+});
+
+vaultGroup.MapGet("/secrets/{id:long}/audit", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var sec = await store.GetVaultSecretByIdAsync(id, ct);
+    if (sec is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(sec.Scope, sec.StackName, sec.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "read", target, ct))
+        return Results.Json(new { error = "Forbidden: requires vault:read scope." }, statusCode: StatusCodes.Status403Forbidden);
+
+    var prefix = VaultService.FormatAuditTarget(sec);
+    var logs = await store.GetAuditLogsAsync(250, ct);
+    var matched = logs
+        .Where(a => a.Action.StartsWith("vault.", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(a.Target)
+            && (a.Target.Equals(prefix, StringComparison.OrdinalIgnoreCase)
+                || a.Target.StartsWith(prefix + "@", StringComparison.OrdinalIgnoreCase)))
+        .Select(a => AuditLogEnricher.Enrich(a))
+        .ToList();
+    return Results.Json(matched);
+});
+
+vaultGroup.MapPost("/secrets", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<VaultSecretCreateRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Name))
+        return Results.BadRequest(new { error = "Secret name is required." });
+    var scope = string.Equals(body.Scope, "stack", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(body.StackName)
+        ? "stack" : "global";
+    var target = RbacService.VaultTarget(scope, body.StackName, body.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "write", target, ct))
+        return Results.Json(new { error = "Forbidden: requires vault:write scope." }, statusCode: StatusCodes.Status403Forbidden);
+    try
+    {
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        var summary = await vaultService.CreateSecretAsync(
+            scope, body.StackName, body.Name, body.Kind, body.Value ?? string.Empty,
+            body.Description, body.Tags, body.ExpiresAt, body.RotationIntervalDays,
+            body.DefaultHook, ActorKind.WebUi, actorName, body.ChangeNote, ct);
+        return Results.Json(summary);
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+    catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+vaultGroup.MapPut("/secrets/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var existing = await store.GetVaultSecretByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(existing.Scope, existing.StackName, existing.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "write", target, ct))
+        return Results.Json(new { error = "Forbidden: requires vault:write scope." }, statusCode: StatusCodes.Status403Forbidden);
+    var body = await ctx.Request.ReadFromJsonAsync<VaultSecretUpdateRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid payload." });
+    try
+    {
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        var (detail, syncResults) = await vaultService.UpdateOrRotateSecretAsync(
+            id, body.Value, body.Kind, body.Description, body.Tags, body.ExpiresAt,
+            body.ClearExpiresAt, body.RotationIntervalDays, body.DefaultHook,
+            body.ChangeNote, body.SyncNow, ActorKind.WebUi, actorName, ct);
+        return Results.Json(new { detail, syncResults });
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+    catch (KeyNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+vaultGroup.MapPost("/secrets/{id:long}/reveal", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var existing = await store.GetVaultSecretByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(existing.Scope, existing.StackName, existing.Name);
+    var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "reveal", target, ct))
+    {
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = actorName,
+            Action = "vault.secret.reveal_denied",
+            Target = VaultService.FormatAuditTarget(existing, existing.CurrentVersion),
+            Detail = "403 missing vault:reveal",
+            Success = false,
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Json(new { error = "Forbidden: requires explicit vault:reveal scope." }, statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    var settings = await vaultService.GetSettingsAsync(ct);
+    var userId = CurrentUserId(ctx);
+    var user = userId is not null ? await store.GetUserByIdAsync(userId.Value, ct) : null;
+    if (settings.RequireTotpForReveal && user?.TotpEnabled == true)
+    {
+        if (await RequireStepUpResultAsync(ctx, $"reveal secret '{existing.Name}'", ct) is { } stepUp)
+        {
+            await store.AddAuditAsync(new AuditLog
+            {
+                Actor = ActorKind.WebUi,
+                ActorDetail = actorName,
+                Action = "vault.secret.reveal_denied",
+                Target = VaultService.FormatAuditTarget(existing, existing.CurrentVersion),
+                Detail = "403 TOTP step-up required",
+                Success = false,
+                Timestamp = DateTimeOffset.UtcNow
+            }, ct);
+            return stepUp;
+        }
+    }
+
+    VaultRevealRequest? body = null;
+    if (ctx.Request.ContentLength is > 0)
+        body = await ctx.Request.ReadFromJsonAsync<VaultRevealRequest>(cancellationToken: ct);
+    try
+    {
+        var ip = ctx.Connection.RemoteIpAddress?.ToString();
+        var res = await vaultService.RevealSecretAsync(id, body?.Version, actorName,
+            ip, user?.TotpEnabled == true && settings.RequireTotpForReveal ? "totp-stepup" : "cookie",
+            ct);
+        return Results.Json(res);
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+    catch (KeyNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
+});
+
+vaultGroup.MapPost("/secrets/{id:long}/copy", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var existing = await store.GetVaultSecretByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(existing.Scope, existing.StackName, existing.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "reveal", target, ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:reveal scope." }, statusCode: StatusCodes.Status403Forbidden);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "vault.secret.copy",
+        Target = VaultService.FormatAuditTarget(existing, existing.CurrentVersion),
+        Detail = $"ip={ctx.Connection.RemoteIpAddress}",
+        Success = true,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { logged = true });
+});
+
+vaultGroup.MapPost("/secrets/{id:long}/rollback", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var existing = await store.GetVaultSecretByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(existing.Scope, existing.StackName, existing.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "write", target, ct))
+        return Results.Json(new { error = "Forbidden: requires vault:write scope." }, statusCode: StatusCodes.Status403Forbidden);
+    var body = await ctx.Request.ReadFromJsonAsync<VaultRollbackRequest>(cancellationToken: ct);
+    if (body is null || body.Version <= 0)
+        return Results.BadRequest(new { error = "Target version >= 1 is required." });
+    try
+    {
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        var (detail, syncResults) = await vaultService.RollbackVersionAsync(id, body.Version, body.SyncNow, ActorKind.WebUi, actorName, ct);
+        return Results.Json(new { detail, syncResults });
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+    catch (KeyNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
+});
+
+vaultGroup.MapPost("/secrets/{id:long}/prune", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var existing = await store.GetVaultSecretByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(existing.Scope, existing.StackName, existing.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "delete", target, ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:delete scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, $"prune versions of '{existing.Name}'", ct) is { } stepUp) return stepUp;
+    var body = ctx.Request.ContentLength is > 0
+        ? await ctx.Request.ReadFromJsonAsync<VaultPruneVersionsRequest>(cancellationToken: ct) : null;
+    var deleted = await vaultService.PruneSecretVersionsAsync(id, body?.KeepLatest ?? 5,
+        ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return Results.Json(new { deleted });
+});
+
+vaultGroup.MapDelete("/secrets/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var existing = await store.GetVaultSecretByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound(new { error = "Vault secret not found." });
+    var target = RbacService.VaultTarget(existing.Scope, existing.StackName, existing.Name);
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "delete", target, ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:delete scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, $"delete Vault secret '{existing.Name}'", ct) is { } stepUp) return stepUp;
+    var force = ctx.Request.Query["force"].FirstOrDefault() is "1" or "true";
+    try
+    {
+        var deleted = await vaultService.DeleteSecretAsync(id, force, ActorKind.WebUi,
+            ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+        return Results.Json(new { deleted });
+    }
+    catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+});
+
+vaultGroup.MapPost("/generate", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "write"))
+        return Results.Json(new { error = "Forbidden: requires vault:write scope." }, statusCode: StatusCodes.Status403Forbidden);
+    var body = await ctx.Request.ReadFromJsonAsync<VaultGenerateRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid generate request." });
+    return Results.Json(VaultCryptoService.GenerateSecret(body));
+});
+
+vaultGroup.MapPost("/validate", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "list"))
+        return Results.Json(new { error = "Forbidden: requires vault:list scope." }, statusCode: StatusCodes.Status403Forbidden);
+    var body = await ctx.Request.ReadFromJsonAsync<VaultValidateRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid validate request." });
+    var known = (await store.GetVaultSecretsAsync(ct: ct)).Select(s => s.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    return Results.Json(VaultCryptoService.ValidateContent(body.Kind, body.Value ?? string.Empty, known));
+});
+
+vaultGroup.MapPost("/analyze-stack", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<StackAnalyzeRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid analyze payload." });
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "list"))
+        return Results.Json(new { error = "Forbidden: requires vault:list scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (!eff.Scopes.Allows("stack", "read", body.StackName ?? "*") && !ctx.User.IsInRole(nameof(UserRole.Admin)))
+        return Results.Json(new { error = "Forbidden: requires stack:read scope." }, statusCode: StatusCodes.Status403Forbidden);
+    return Results.Json(await stackAnalyzer.AnalyzeAsync(body, ct));
+});
+
+vaultGroup.MapPost("/migrate-stack", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<StackMigrateRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid migrate payload." });
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    var neededVaultAction = body.PreviewOnly ? "list" : "write";
+    var neededStackAction = body.PreviewOnly ? "read" : "write";
+    if (!eff.Scopes.AllowsResourceAction("vault", neededVaultAction))
+        return Results.Json(new { error = $"Forbidden: requires vault:{neededVaultAction} scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (!eff.Scopes.Allows("stack", neededStackAction, body.StackName ?? "*") && !ctx.User.IsInRole(nameof(UserRole.Admin)))
+        return Results.Json(new { error = $"Forbidden: requires stack:{neededStackAction} scope." }, statusCode: StatusCodes.Status403Forbidden);
+    try
+    {
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        return Results.Json(await stackMigrator.MigrateAsync(body, actorName, ct));
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+vaultGroup.MapPost("/stacks/{name}/sync", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "write", $"{name}/*", ct))
+        return Results.Json(new { error = "Forbidden: requires vault:write scope." }, statusCode: StatusCodes.Status403Forbidden);
+    long? hostId = long.TryParse(ctx.Request.Query["hostId"].FirstOrDefault(), out var hid) ? hid : null;
+    try
+    {
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        return Results.Json(await vaultService.SyncStackAsync(name, ActorKind.WebUi, actorName, hostId, runHooks: true, ct));
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+});
+
+vaultGroup.MapGet("/leases", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var eff = await rbacService.ResolveForPrincipalAsync(ctx.User, ct);
+    if (!eff.Scopes.AllowsResourceAction("vault", "read"))
+        return Results.Json(new { error = "Forbidden: requires vault:read scope." }, statusCode: StatusCodes.Status403Forbidden);
+    var includeInactive = ctx.Request.Query["includeInactive"].FirstOrDefault() is "1" or "true";
+    var stack = ctx.Request.Query["stack"].FirstOrDefault();
+    var list = await vaultService.ListLeasesAsync(includeInactive, ct);
+    if (!string.IsNullOrWhiteSpace(stack))
+        list = list.Where(l => string.Equals(l.StackName, stack, StringComparison.OrdinalIgnoreCase)).ToList();
+    if (eff.Scopes.TargetLimited("vault"))
+        list = list.Where(l => eff.Scopes.Allows("vault", "read", $"{l.StackName}/*")).ToList();
+    return Results.Json(list);
+});
+
+vaultGroup.MapDelete("/leases/{id}", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "delete", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:delete scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, $"revoke Vault lease '{id}'", ct) is { } stepUp) return stepUp;
+    var ok = await vaultService.RevokeLeaseAsync(id, ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return Results.Json(new { revoked = ok });
+});
+
+vaultGroup.MapPost("/seal", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "seal Secret Vault", ct) is { } stepUp) return stepUp;
+    await vaultService.SealAsync(ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return Results.Json(new { @sealed = true });
+});
+
+vaultGroup.MapPost("/unseal", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    var body = ctx.Request.ContentLength is > 0
+        ? await ctx.Request.ReadFromJsonAsync<VaultPassphraseRequest>(cancellationToken: ct) : null;
+    var ok = await vaultService.UnsealAsync(body?.Passphrase, ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    if (!ok) return Results.Json(new { error = "Invalid Vault passphrase." }, statusCode: StatusCodes.Status403Forbidden);
+    return Results.Json(new { unsealed = true });
+});
+
+vaultGroup.MapPost("/seal-mode", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "change Vault seal mode", ct) is { } stepUp) return stepUp;
+    var body = await ctx.Request.ReadFromJsonAsync<VaultSealModeRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid seal-mode payload." });
+    try
+    {
+        var env = await vaultService.SetSealModeAsync(body.EnableSealedMode, body.Passphrase,
+            ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+        return Results.Json(new { sealedMode = env.SealedMode, kekId = env.KekId });
+    }
+    catch (Exception ex) when (ex is ArgumentException or VaultSealedException) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+vaultGroup.MapPost("/keys/rotate-master", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "rotate Vault master KEK", ct) is { } stepUp) return stepUp;
+    var body = ctx.Request.ContentLength is > 0
+        ? await ctx.Request.ReadFromJsonAsync<VaultPassphraseRequest>(cancellationToken: ct) : null;
+    try
+    {
+        var env = await vaultService.RotateMasterKekAsync(body?.Passphrase,
+            ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+        return Results.Json(new { rotated = true, kekId = env.KekId, rotatedAt = env.RotatedAt });
+    }
+    catch (Exception ex) when (ex is ArgumentException or VaultSealedException or System.Security.Cryptography.CryptographicException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+vaultGroup.MapPost("/ca/rotate", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "rotate internal Root CA (Dual-CA grace window)", ct) is { } stepUp) return stepUp;
+    var body = ctx.Request.ContentLength is > 0
+        ? await ctx.Request.ReadFromJsonAsync<VaultCaRotateRequest>(cancellationToken: ct) : null;
+    var (caStatus, resynced) = await vaultService.RotateCaAndResyncAsync(
+        body?.GraceDays ?? 7, ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return Results.Json(new { caStatus, resyncedStacks = resynced });
+});
+
+vaultGroup.MapPost("/ca/retire", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "retire previous internal Root CA", ct) is { } stepUp) return stepUp;
+    var caStatus = await vaultService.RetirePreviousCaAsync(ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return Results.Json(caStatus);
+});
+
+vaultGroup.MapPost("/backup/export", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "export encrypted .ehvault backup", ct) is { } stepUp) return stepUp;
+    var body = await ctx.Request.ReadFromJsonAsync<VaultBackupExportRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Passphrase))
+        return Results.BadRequest(new { error = "Backup passphrase (min 8 chars) is required." });
+    try
+    {
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        var res = await vaultBackupService.ExportAsync(
+            body.Passphrase, body.ScopeFilter, body.Stacks, body.IncludeHistory, body.IncludeBindings, actorName, ct);
+        return Results.File(res.ArchiveBytes, "application/octet-stream", res.FileName);
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+vaultGroup.MapPost("/backup/preview", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "preview .ehvault backup restore", ct) is { } stepUp) return stepUp;
+    var body = await ctx.Request.ReadFromJsonAsync<VaultBackupRestoreApiRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.ArchiveBase64) || string.IsNullOrWhiteSpace(body.Passphrase))
+        return Results.BadRequest(new { error = "Archive payload and passphrase are required." });
+    byte[] bytes;
+    try { bytes = Convert.FromBase64String(body.ArchiveBase64); }
+    catch { return Results.BadRequest(new { error = "Invalid archive base64 encoding." }); }
+    return Results.Json(await vaultBackupService.PreviewRestoreAsync(bytes, body.Passphrase, body.Mode, ct));
+});
+
+vaultGroup.MapPost("/backup/restore", async (HttpContext ctx, CancellationToken ct) =>
+{
+    if (!await rbacService.HasPermissionAsync(ctx.User, "vault", "backup", "*", ct))
+        return Results.Json(new { error = "Forbidden: requires explicit vault:backup scope." }, statusCode: StatusCodes.Status403Forbidden);
+    if (await RequireStepUpResultAsync(ctx, "restore .ehvault backup", ct) is { } stepUp) return stepUp;
+    var body = await ctx.Request.ReadFromJsonAsync<VaultBackupRestoreApiRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.ArchiveBase64) || string.IsNullOrWhiteSpace(body.Passphrase))
+        return Results.BadRequest(new { error = "Archive payload and passphrase are required." });
+    byte[] bytes;
+    try { bytes = Convert.FromBase64String(body.ArchiveBase64); }
+    catch { return Results.BadRequest(new { error = "Invalid archive base64 encoding." }); }
+    try
+    {
+        var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+        var res = await vaultBackupService.RestoreAsync(
+            bytes, body.Passphrase, body.Mode, body.SyncStacks, actorName, ct);
+        return Results.Json(res);
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked); }
+    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+// ── Tier 2 Container Runtime Secret Pull API (Isolated TLS / mTLS / Wrapped Token) ─
+var vaultRuntimeGroup = app.MapGroup("/api/vault/v1");
+
+vaultRuntimeGroup.MapPost("/auth/unwrap", async (HttpContext ctx, CancellationToken ct) =>
+{
+    string? wrapped = ctx.Request.Headers["X-Vault-Wrapped-Token"].FirstOrDefault();
+    if (string.IsNullOrWhiteSpace(wrapped) && ctx.Request.Headers.Authorization.FirstOrDefault() is { } authHdr
+        && authHdr.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        wrapped = authHdr["Bearer ".Length..].Trim();
+    if (string.IsNullOrWhiteSpace(wrapped) && ctx.Request.ContentLength is > 0)
+    {
+        try
+        {
+            var body = await ctx.Request.ReadFromJsonAsync<VaultUnwrapRequest>(cancellationToken: ct);
+            wrapped = body?.WrappedToken;
+        }
+        catch { }
+    }
+    var ip = ctx.Connection.RemoteIpAddress?.ToString();
+    var res = await vaultService.UnwrapTokenAsync(wrapped ?? string.Empty, ip, ct);
+    if (res is null)
+        return Results.Json(new { error = "Invalid, expired, or already-consumed wrapped token." }, statusCode: StatusCodes.Status401Unauthorized);
+    var (lease, leaseToken) = res.Value;
+    return Results.Json(new
+    {
+        leaseToken,
+        leaseId = lease.Id,
+        stackName = lease.StackName,
+        serviceName = lease.ServiceName,
+        expiresAt = lease.ExpiresAt
+    });
+});
+
+async Task<IResult> HandleContainerBundleAsync(HttpContext ctx, CancellationToken ct)
+{
+    var token = ExtractContainerToken(ctx);
+    var ip = ctx.Connection.RemoteIpAddress?.ToString();
+    var lease = await vaultService.AuthenticateContainerPullAsync(ctx.Connection.ClientCertificate, token, ip, ct);
+    if (lease is null)
+        return Results.Json(new { error = "Unauthorized container pull request." }, statusCode: StatusCodes.Status401Unauthorized);
+    try
+    {
+        var secrets = await vaultService.FetchBundleForLeaseAsync(lease, ip, ct);
+        return Results.Json(new { stackName = lease.StackName, serviceName = lease.ServiceName, secrets });
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status503ServiceUnavailable); }
+}
+
+vaultRuntimeGroup.MapGet("/secrets/bundle", HandleContainerBundleAsync);
+vaultRuntimeGroup.MapGet("/bundle", HandleContainerBundleAsync);
+
+vaultRuntimeGroup.MapGet("/secrets/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var token = ExtractContainerToken(ctx);
+    var ip = ctx.Connection.RemoteIpAddress?.ToString();
+    var lease = await vaultService.AuthenticateContainerPullAsync(ctx.Connection.ClientCertificate, token, ip, ct);
+    if (lease is null)
+        return Results.Json(new { error = "Unauthorized container pull request." }, statusCode: StatusCodes.Status401Unauthorized);
+    try
+    {
+        var payload = await vaultService.FetchSecretForLeaseAsync(lease, name, ip, ct);
+        if (payload is null)
+            return Results.Json(new { error = "Secret is missing or not bound to this service." }, statusCode: StatusCodes.Status403Forbidden);
+        return Results.Json(payload);
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status503ServiceUnavailable); }
+});
+
+// Optional HashiCorp Vault KV v2 compatibility shim (outside /api/* so internal containers can speak standard KV v2)
+app.MapGet("/v1/secret/data/{stack}/{name}", async (string stack, string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var settings = await vaultService.GetSettingsAsync(ct);
+    if (!settings.Kv2CompatEnabled)
+        return Results.NotFound(new { errors = new[] { "KV v2 compatibility shim is disabled." } });
+
+    var token = ExtractContainerToken(ctx);
+    var ip = ctx.Connection.RemoteIpAddress?.ToString();
+    var lease = await vaultService.AuthenticateContainerPullAsync(ctx.Connection.ClientCertificate, token, ip, ct);
+    if (lease is null)
+        return Results.Json(new { errors = new[] { "permission denied" } }, statusCode: StatusCodes.Status401Unauthorized);
+    if (!string.Equals(lease.StackName, stack, StringComparison.OrdinalIgnoreCase))
+        return Results.Json(new { errors = new[] { "stack scope mismatch" } }, statusCode: StatusCodes.Status403Forbidden);
+    try
+    {
+        var payload = await vaultService.FetchSecretForLeaseAsync(lease, name, ip, ct);
+        if (payload is null)
+            return Results.Json(new { errors = new[] { "secret not bound to service" } }, statusCode: StatusCodes.Status403Forbidden);
+        return Results.Json(new
+        {
+            request_id = lease.Id,
+            lease_id = lease.Id,
+            renewable = false,
+            data = new
+            {
+                data = new Dictionary<string, string>
+                {
+                    ["value"] = payload.Value,
+                    [payload.Name] = payload.Value
+                },
+                metadata = new
+                {
+                    version = payload.Version,
+                    destroyed = false
+                }
+            }
+        });
+    }
+    catch (VaultSealedException ex) { return Results.Json(new { errors = new[] { ex.Message } }, statusCode: StatusCodes.Status503ServiceUnavailable); }
+});
+
+static string? ExtractContainerToken(HttpContext ctx)
+{
+    var xvt = ctx.Request.Headers["X-Vault-Token"].FirstOrDefault();
+    if (!string.IsNullOrWhiteSpace(xvt)) return xvt;
+    var auth = ctx.Request.Headers.Authorization.FirstOrDefault();
+    if (!string.IsNullOrWhiteSpace(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        return auth["Bearer ".Length..].Trim();
+    return null;
+}
 
 stacks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
 {
@@ -5173,6 +5940,8 @@ internal sealed record TeamRequest(string? Name, string? Description, long? Role
 internal sealed record LlmProviderUpsertRequest(long? Id, string Name, string? Kind, string? BaseUrl, string Model,
     string? Region, string? AccessKeyId, string? ApiKey, string? SecretKey, string? SessionToken,
     bool IsDefault, bool Enabled, bool AllowToolExecution, string? McpScopeCap, int? MaxToolSteps);
+internal sealed record AiProviderProbeRequest(long? Id, string? Kind, string? BaseUrl, string? Model,
+    string? Region, string? AccessKeyId, string? ApiKey, string? SecretKey, string? SessionToken);
 internal sealed record AiChatRequest(long? ProviderId, List<AiInputMessage> Messages, AiPageContext? Context);
 internal sealed record AiConfirmRequest(string Token, bool Approved);
 internal sealed record StackRollbackRequest(string? ImageId, string? ServiceName);
@@ -5188,6 +5957,49 @@ internal sealed record ConvertRequest(string? Source, string? Name);
 internal sealed record ImportRequest(string Name, string Url);
 internal sealed record ValidateRequest(string? Yaml);
 internal sealed record SecretRequest(string Name, string? Value, string? Stack = null);
+internal sealed record SystemBackupRequest(bool Pin = false, string? Passphrase = null, bool IncludePki = false);
+internal sealed record VaultSecretCreateRequest(
+    string Scope,
+    string? StackName,
+    string Name,
+    VaultSecretKind Kind,
+    string? Value,
+    string? Description,
+    List<string>? Tags,
+    DateTimeOffset? ExpiresAt,
+    int? RotationIntervalDays,
+    VaultRotationHook DefaultHook,
+    string? ChangeNote = null);
+internal sealed record VaultSecretUpdateRequest(
+    string? Value,
+    VaultSecretKind? Kind,
+    string? Description,
+    List<string>? Tags,
+    DateTimeOffset? ExpiresAt,
+    bool ClearExpiresAt,
+    int? RotationIntervalDays,
+    VaultRotationHook? DefaultHook,
+    string? ChangeNote,
+    bool SyncNow = true);
+internal sealed record VaultRevealRequest(int? Version = null);
+internal sealed record VaultRollbackRequest(int Version, bool SyncNow = true);
+internal sealed record VaultPruneVersionsRequest(int KeepLatest = 5);
+internal sealed record VaultValidateRequest(VaultSecretKind Kind, string? Value);
+internal sealed record VaultPassphraseRequest(string? Passphrase);
+internal sealed record VaultSealModeRequest(bool EnableSealedMode, string? Passphrase);
+internal sealed record VaultCaRotateRequest(int GraceDays = 7);
+internal sealed record VaultBackupExportRequest(
+    string Passphrase,
+    string? ScopeFilter = null,
+    List<string>? Stacks = null,
+    bool IncludeHistory = true,
+    bool IncludeBindings = true);
+internal sealed record VaultBackupRestoreApiRequest(
+    string ArchiveBase64,
+    string Passphrase,
+    VaultBackupConflictMode Mode = VaultBackupConflictMode.OverwriteAsNewVersion,
+    bool SyncStacks = true);
+internal sealed record VaultUnwrapRequest(string? WrappedToken);
 internal sealed record SaveStackRequest
 {
     public string Yaml { get; init; } = "";
@@ -6191,16 +7003,22 @@ internal static class EhAgent
         // endpoint through the internal root CA, and we validate its client certificate
         // against that same CA. Fallback: a self-signed certificate with no client-cert trust.
         System.Security.Cryptography.X509Certificates.X509Certificate2 serverCert;
-        System.Security.Cryptography.X509Certificates.X509Certificate2? clientCa = null;
+        var clientCas = new System.Security.Cryptography.X509Certificates.X509Certificate2Collection();
         if (File.Exists(certPath) && File.Exists(keyPath))
         {
             var pem = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPemFile(certPath, keyPath);
             serverCert = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12(
                 pem.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx), null);
             if (File.Exists(caPath))
-                clientCa = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificateFromFile(caPath);
-            log.LogInformation("Agent loaded server certificate {Cert} (client CA: {Ca}).",
-                certPath, clientCa is null ? "system trust" : caPath);
+            {
+                try { clientCas.ImportFromPemFile(caPath); }
+                catch
+                {
+                    clientCas.Add(System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificateFromFile(caPath));
+                }
+            }
+            log.LogInformation("Agent loaded server certificate {Cert} (client CAs: {Count} from {Ca}).",
+                certPath, clientCas.Count, clientCas.Count == 0 ? "none" : caPath);
         }
         else
         {
@@ -6219,17 +7037,20 @@ internal static class EhAgent
                 https.ClientCertificateMode = Microsoft.AspNetCore.Server.Kestrel.Https.ClientCertificateMode.RequireCertificate;
                 https.ClientCertificateValidation = (cert, chain, errors) =>
                 {
-                    // Never accept arbitrary system-CA certificates: require the enrolled internal CA
+                    // Never accept arbitrary system-CA certificates: require the enrolled internal CA(s)
                     // and a clientAuth EKU so only DockManager's enrolled client cert can reach Docker.
-                    if (clientCa is null)
+                    if (clientCas.Count == 0)
                     {
                         log.LogWarning("Rejected agent client certificate: no --tls-ca configured.");
                         return false;
                     }
-                    if (cert is System.Security.Cryptography.X509Certificates.X509Certificate2 presented
-                        && CertificateManager.ValidateChainWithEku(presented, clientCa, "1.3.6.1.5.5.7.3.2"))
+                    if (cert is System.Security.Cryptography.X509Certificates.X509Certificate2 presented)
                     {
-                        return true;
+                        foreach (var trustedCa in clientCas)
+                        {
+                            if (CertificateManager.ValidateChainWithEku(presented, trustedCa, "1.3.6.1.5.5.7.3.2"))
+                                return true;
+                        }
                     }
                     log.LogWarning("Rejected agent client certificate: {Errors}", errors);
                     return false;
@@ -6251,6 +7072,7 @@ internal static class EhAgent
 
         var hostSource = new LinuxProcHostSource(
             Environment.GetEnvironmentVariable("EHDM_HOST_ROOT"), isDirectHost: true);
+        var materializer = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
 
         var app = builder.Build();
         app.Run(async ctx =>
@@ -6264,6 +7086,34 @@ internal static class EhAgent
             {
                 var sample = await hostSource.SampleAsync(0, ctx.RequestAborted).ConfigureAwait(false);
                 await ctx.Response.WriteAsJsonAsync(sample, ctx.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+            if (ctx.Request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+                && ctx.Request.Path.Equals("/agent/secrets/sync", StringComparison.OrdinalIgnoreCase))
+            {
+                var payload = await ctx.Request.ReadFromJsonAsync<RemoteSecretSyncPayload>(ctx.RequestAborted).ConfigureAwait(false);
+                if (payload is null || string.IsNullOrWhiteSpace(payload.StackName) || string.IsNullOrWhiteSpace(payload.ServiceName))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    return;
+                }
+                var files = payload.Files.Select(f => new MaterializedSecretFile(
+                    f.TargetName,
+                    Encoding.UTF8.GetString(Convert.FromBase64String(f.ContentBase64)),
+                    f.FileMode,
+                    null, null,
+                    f.CustomContainerPath)).ToList();
+                var res = materializer.MaterializeService(payload.StackName, payload.ServiceName, files, payload.EnvBridge, payload.Tls);
+                await ctx.Response.WriteAsJsonAsync(res, ctx.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+            if (ctx.Request.Method.Equals("DELETE", StringComparison.OrdinalIgnoreCase)
+                && ctx.Request.Path.Value is { } delPath
+                && delPath.StartsWith("/agent/secrets/", StringComparison.OrdinalIgnoreCase))
+            {
+                var stack = Uri.UnescapeDataString(delPath["/agent/secrets/".Length..]);
+                if (!string.IsNullOrWhiteSpace(stack)) materializer.WipeStack(stack);
+                await ctx.Response.WriteAsJsonAsync(new { wiped = true }, ctx.RequestAborted).ConfigureAwait(false);
                 return;
             }
             if (ctx.Request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
@@ -6320,12 +7170,17 @@ internal static class EhAgent
                $"      - \"{port}:{port}\"\n" +
                "    volumes:\n" +
                "      - /var/run/docker.sock:/var/run/docker.sock:ro\n" +
+               "      - /run/ehdm-secrets:/run/ehdm-secrets:rw\n" +
                "      - ./agent-certs:/certs:ro\n" +
                "    environment:\n" +
                "      - EHDM_DATA_DIR=/data\n" +
+               "      - EHDM_SECRETS_DIR=/run/ehdm-secrets\n" +
+               "      - EHDM_HOST_SECRETS_DIR=/run/ehdm-secrets\n" +
                "    read_only: true\n" +
                "    security_opt: [no-new-privileges:true]\n" +
                "    cap_drop: [ALL]\n" +
+               "    tmpfs:\n" +
+               "      - /run/ehdm-secrets:rw,noexec,nosuid,size=16m,mode=0755\n" +
                "# Save these three files into ./agent-certs on the remote host (the agent reads /certs):\n" +
                "#   server.crt (server certificate, signed by the DockManager internal CA):\n" + indent(serverCertPem) + "\n" +
                "#   server.key (its private key):\n" + indent(serverKeyPem) + "\n" +
@@ -6358,6 +7213,78 @@ internal static class EhAgent
     {
         var index = Array.IndexOf(args, flag);
         return index >= 0 && index + 1 < args.Length ? args[index + 1] : fallback;
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Tier-3 legacy container bridge (--vault-exec): reads RAM secrets -> child env
+// ──────────────────────────────────────────────────────────────────────────────
+internal static class VaultExecBridge
+{
+    public static int Run(string[] args)
+    {
+        var mapPath = "/run/secrets/.bridge-map.json";
+        int cmdStart = 0;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--")
+            {
+                cmdStart = i + 1;
+                break;
+            }
+            if (args[i] == "--map" && i + 1 < args.Length)
+            {
+                mapPath = args[++i];
+                cmdStart = i + 1;
+                continue;
+            }
+            cmdStart = i;
+            break;
+        }
+
+        if (cmdStart >= args.Length || string.IsNullOrWhiteSpace(args[cmdStart]))
+        {
+            Console.Error.WriteLine("Usage: eh-dockmanager --vault-exec [--map /run/secrets/.bridge-map.json] [--] <command> [args...]");
+            return 2;
+        }
+
+        var exe = args[cmdStart];
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = exe,
+            UseShellExecute = false
+        };
+        for (int i = cmdStart + 1; i < args.Length; i++)
+            psi.ArgumentList.Add(args[i]);
+
+        if (File.Exists(mapPath))
+        {
+            var rawMap = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(mapPath));
+            if (rawMap is not null)
+            {
+                foreach (var kv in rawMap)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value) && File.Exists(kv.Value))
+                        psi.Environment[kv.Key] = File.ReadAllText(kv.Value);
+                }
+            }
+        }
+        else if (File.Exists("/run/secrets/.bridge-map.env"))
+        {
+            foreach (var line in File.ReadAllLines("/run/secrets/.bridge-map.env"))
+            {
+                var eq = line.IndexOf('=');
+                if (eq <= 0 || eq >= line.Length - 1) continue;
+                var k = line[..eq].Trim();
+                var f = Path.Combine("/run/secrets", line[(eq + 1)..].Trim());
+                if (File.Exists(f)) psi.Environment[k] = File.ReadAllText(f);
+            }
+        }
+
+        using var proc = System.Diagnostics.Process.Start(psi);
+        if (proc is null) return 127;
+        proc.WaitForExit();
+        return proc.ExitCode;
     }
 }
 

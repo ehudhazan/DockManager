@@ -10,8 +10,11 @@ import { useDensity, useTheme, type DensityMode, type ThemeMode } from './theme'
 import { UpdateTimeline } from './components/UpdateTimeline';
 import { RecommendationsBar } from './components/RecommendationsBar';
 import { AiSettingsView } from './components/AiSettingsView';
+import { VaultView } from './components/VaultView';
+import { MoveToVaultModal, detectPlaintextEnvHints } from './components/MoveToVaultModal';
 import { VolumesView, NetworksView } from './components/VolumesAndNetworksViews';
-import { MySessionsPanel, RbacManagementPanel } from './components/SessionAndRbacPanels';
+import { MySessionsPanel, RbacRolesPanel, RbacTeamsPanel, AdminUserSessionsPanel } from './components/SessionAndRbacPanels';
+import { splitScopeTokens } from './components/scopeUtils';
 import {
   Callout,
   ConfirmButton,
@@ -96,6 +99,7 @@ import type {
   SystemInfo,
   SystemSettings,
   TarEntryInfo,
+  TeamInfo,
   TerminalSessionCreateRequest,
   UpdateHistoryEntry,
   UserInfo,
@@ -139,6 +143,8 @@ const NAV: NavItem[] = [
     blurb: 'Searchable live audit log of user work, MCP tool calls, auto-updater and CLI actions.' },
   { key: 'stacks', label: 'Stacks', icon: 'layers', group: 'Manage', adminOnly: true,
     blurb: 'Compose stacks stored on disk: edit YAML, deploy, convert and auto-update.' },
+  { key: 'vault', label: 'Vault', icon: 'vault', group: 'Manage', adminOnly: true,
+    blurb: 'Built-in envelope-encrypted Vault for container secrets, keys, certs, bindings and .ehvault backups.' },
   { key: 'containers', label: 'Containers', icon: 'box', group: 'Manage', adminOnly: true,
     blurb: 'Run, inspect, exec into, browse files and scan containers.' },
   { key: 'kubernetes', label: 'Kubernetes', icon: 'hexagon', group: 'Manage', adminOnly: true,
@@ -338,7 +344,11 @@ export default function App() {
   }, [installPrompt, notify]);
 
   const isAdmin = session?.role === 'Admin';
-  const visibleNav = useMemo(() => NAV.filter((item) => !item.adminOnly || isAdmin), [isAdmin]);
+  const canAccessVault = isAdmin || Boolean(session?.canAccessVault);
+  const visibleNav = useMemo(
+    () => NAV.filter((item) => (item.key === 'vault' ? canAccessVault : !item.adminOnly || isAdmin)),
+    [isAdmin, canAccessVault]
+  );
 
   const refreshSession = useCallback(async () => {
     try {
@@ -369,8 +379,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (session?.authenticated && !isAdmin && navByKey(view)?.adminOnly) setView('portal');
-  }, [session?.authenticated, isAdmin, view]);
+    if (session?.authenticated && !isAdmin && !(view === 'vault' && canAccessVault) && navByKey(view)?.adminOnly) {
+      setView('portal');
+    }
+  }, [session?.authenticated, isAdmin, canAccessVault, view]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -548,6 +560,14 @@ export default function App() {
               onNavigate={setView}
               onAskAi={openAskAi}
               onOpenAudit={openAuditWithFilter}
+            />
+          )}
+          {view === 'vault' && canAccessVault && (
+            <VaultView
+              session={session}
+              notify={notify}
+              onNavigateToStack={openStackByName}
+              onOpenAudit={() => openAuditWithFilter({ category: 'Vault & Secrets' })}
             />
           )}
           {view === 'containers' && (
@@ -4805,7 +4825,7 @@ function AuditLogsView({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [pageSize] = useState(100);
-  const [actorFilter, setActorFilter] = useState<'all' | 'webui' | 'mcp' | 'updater' | 'cli' | 'system'>('all');
+  const [actorFilter, setActorFilter] = useState<'all' | 'webui' | 'mcp' | 'container' | 'updater' | 'cli' | 'system'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('');
   const [targetFilter, setTargetFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ok' | 'fail'>('all');
@@ -4980,6 +5000,7 @@ function AuditLogsView({
                   ['all', 'All'],
                   ['webui', 'Users'],
                   ['mcp', 'MCP'],
+                  ['container', 'Containers'],
                   ['updater', 'Auto-Updater'],
                   ['cli', 'CLI'],
                   ['system', 'System']
@@ -5209,6 +5230,16 @@ function StacksView({
   const [secretValue, setSecretValue] = useState('');
   const [secretScope, setSecretScope] = useState<'stack' | 'global'>('stack');
   const [savingSecret, setSavingSecret] = useState(false);
+  const [vaultSecretNames, setVaultSecretNames] = useState<string[]>([]);
+  const [newDraftYaml, setNewDraftYaml] = useState('');
+  const [moveModal, setMoveModal] = useState<{
+    open: boolean;
+    target: 'selected' | 'converter' | 'new_draft';
+    stackName?: string;
+    yaml: string;
+    env: string;
+    isExisting: boolean;
+  } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
@@ -5255,6 +5286,7 @@ function StacksView({
 
   const loadSecrets = useCallback((stackName: string) => {
     api.stackSecrets(stackName).then(setSecrets).catch(() => setSecrets([]));
+    api.vault.list().then((items) => setVaultSecretNames(Array.from(new Set(items.map((i) => i.name))))).catch(() => undefined);
   }, []);
 
   const load = useCallback(() => {
@@ -5350,7 +5382,16 @@ function StacksView({
           <>
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button className="btn-ghost" onClick={() => setImportOpen(true)}><Icon name="download" className="h-4 w-4" /> <span className="hidden sm:inline">Import URL</span></button>
-            <button className="btn-primary" onClick={() => { setNewName(''); setNewOpen(true); }}><Icon name="plus" className="h-4 w-4" /> New stack</button>
+            <button
+              className="btn-primary"
+              onClick={() => {
+                setNewName('');
+                setNewDraftYaml('services:\n  app:\n    image: nginx:latest\n    ports:\n      - "8080:80"\n');
+                setNewOpen(true);
+              }}
+            >
+              <Icon name="plus" className="h-4 w-4" /> New stack
+            </button>
           </>
         }
       />
@@ -5466,7 +5507,52 @@ function StacksView({
                           }
                         ]}
                       />
+                      <button
+                        type="button"
+                        className="btn-ghost px-2.5 py-1 text-xs"
+                        onClick={() =>
+                          setMoveModal({
+                            open: true,
+                            target: 'selected',
+                            stackName: selected,
+                            yaml,
+                            env: envText,
+                            isExisting: true
+                          })
+                        }
+                      >
+                        <Icon name="wand" className="h-3.5 w-3.5" /> Move Env Vars to Vault
+                      </button>
                     </div>
+
+              {(() => {
+                const plainHints = detectPlaintextEnvHints(yaml, envText);
+                if (plainHints.length === 0) return null;
+                return (
+                  <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                    <Icon name="shieldAlert" className="h-4 w-4 shrink-0 text-amber-400" />
+                    <span className="min-w-0 flex-1">
+                      Plaintext secret-like env vars detected ({plainHints.join(', ')}). Consider encrypting them in the Vault before saving.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-900/40"
+                      onClick={() =>
+                        setMoveModal({
+                          open: true,
+                          target: 'selected',
+                          stackName: selected,
+                          yaml,
+                          env: envText,
+                          isExisting: true
+                        })
+                      }
+                    >
+                      Move to Vault
+                    </button>
+                  </div>
+                );
+              })()}
 
               {editorTab === 'diff' && (
                 <pre className="max-h-96 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs">
@@ -5491,6 +5577,7 @@ function StacksView({
                   value={yaml}
                   onChange={setYaml}
                   serverIssues={serverIssues}
+                  vaultSecretNames={vaultSecretNames}
                   validate={validateYaml}
                   className="h-96"
                   ariaLabel="Compose YAML for this stack"
@@ -5522,6 +5609,13 @@ function StacksView({
                         Values are write-only and never returned to the browser. Stack-scoped secrets override global
                         secrets of the same name for this stack.
                       </InfoTip>
+                      <button
+                        type="button"
+                        className="btn-ghost ml-auto px-2 py-0.5 text-[11px]"
+                        onClick={() => onNavigate('vault')}
+                      >
+                        <Icon name="vault" className="h-3.5 w-3.5" /> Open full Vault
+                      </button>
                     </div>
                     <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto]">
                       <input
@@ -5931,9 +6025,27 @@ function StacksView({
                     <Icon name="copy" className="h-3.5 w-3.5" /> Copy
                   </button>
                   {converterOutput.includes('services:') && (
-                    <button className="btn-primary px-3 py-1.5 text-xs" onClick={() => { setSaveOutputName(''); setSaveOutputOpen(true); }}>
-                      <Icon name="plus" className="h-3.5 w-3.5" /> Save as stack
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn-ghost px-3 py-1.5 text-xs"
+                        onClick={() =>
+                          setMoveModal({
+                            open: true,
+                            target: 'converter',
+                            stackName: saveOutputName.trim() || undefined,
+                            yaml: converterOutput,
+                            env: '',
+                            isExisting: false
+                          })
+                        }
+                      >
+                        <Icon name="wand" className="h-3.5 w-3.5" /> Move Env Vars to Vault
+                      </button>
+                      <button className="btn-primary px-3 py-1.5 text-xs" onClick={() => { setSaveOutputName(''); setSaveOutputOpen(true); }}>
+                        <Icon name="plus" className="h-3.5 w-3.5" /> Save as stack
+                      </button>
+                    </>
                   )}
                 </>
               )}
@@ -6011,19 +6123,47 @@ function StacksView({
       )}
 
       {newOpen && (
-        <Modal title="New stack" onClose={() => setNewOpen(false)}>
+        <Modal title="New stack" onClose={() => setNewOpen(false)} wide>
           <div className="space-y-3">
             <Field label="Stack name" hint="Lowercase letters, digits and dashes.">
               <input className="input" value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="my-stack" />
             </Field>
-            <div className="flex justify-end gap-2">
+            <Field label="Initial Compose YAML (optional)" hint="Edit or paste Compose YAML; you can encrypt env vars into the Vault before saving.">
+              <textarea
+                className="input h-40 font-mono text-xs"
+                value={newDraftYaml}
+                onChange={(e) => setNewDraftYaml(e.target.value)}
+                spellCheck={false}
+              />
+            </Field>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                className="btn-ghost mr-auto text-xs"
+                disabled={!newDraftYaml.trim()}
+                onClick={() =>
+                  setMoveModal({
+                    open: true,
+                    target: 'new_draft',
+                    stackName: newName.trim() || undefined,
+                    yaml: newDraftYaml,
+                    env: '',
+                    isExisting: false
+                  })
+                }
+              >
+                <Icon name="wand" className="h-3.5 w-3.5" /> Move Env Vars to Vault
+              </button>
               <button className="btn-ghost" onClick={() => setNewOpen(false)}>Cancel</button>
               <button
                 className="btn-primary"
                 disabled={!newName.trim()}
                 onClick={async () => {
                   try {
-                    await api.saveStack(newName.trim(), { yaml: `name: ${newName.trim()}\nservices:\n  app:\n    image: nginx:latest\n    ports:\n      - "8080:80"\n` });
+                    const yamlBody = newDraftYaml.trim()
+                      ? newDraftYaml
+                      : `name: ${newName.trim()}\nservices:\n  app:\n    image: nginx:latest\n    ports:\n      - "8080:80"\n`;
+                    await api.saveStack(newName.trim(), { yaml: yamlBody });
                     setNewOpen(false);
                     load();
                     void openNow(newName.trim(), { expandEditor: true });
@@ -6066,6 +6206,35 @@ function StacksView({
             </div>
           </div>
         </Modal>
+      )}
+
+      {moveModal && (
+        <MoveToVaultModal
+          open={moveModal.open}
+          onClose={() => setMoveModal(null)}
+          initialStackName={moveModal.stackName}
+          isExistingStack={moveModal.isExisting}
+          initialYaml={moveModal.yaml}
+          initialEnv={moveModal.env}
+          notify={notify}
+          onApplied={(res) => {
+            if (moveModal.target === 'selected' && selected) {
+              setYaml(res.afterYaml);
+              setOriginal(res.afterYaml);
+              setEnvText(res.afterEnv);
+              setOriginalEnv(res.afterEnv);
+              load();
+              loadSecrets(selected);
+              if (res.deployed) {
+                api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
+              }
+            } else if (moveModal.target === 'converter') {
+              setConverterOutput(res.afterYaml);
+            } else if (moveModal.target === 'new_draft') {
+              setNewDraftYaml(res.afterYaml);
+            }
+          }}
+        />
       )}
     </div>
   );
@@ -9874,144 +10043,492 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
   const [users, setUsers] = useState<UserInfo[]>([]);
   const [pending, setPending] = useState<UserInfo[]>([]);
   const [roles, setRoles] = useState<CustomRoleInfo[]>([]);
+  const [teams, setTeams] = useState<TeamInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<'users' | 'roles' | 'teams' | 'sessions'>('users');
+  const [search, setSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'all' | 'Admin' | 'Viewer' | 'Disabled'>('all');
   const [addOpen, setAddOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<UserInfo | null>(null);
+  const [createRoleSignal, setCreateRoleSignal] = useState(0);
+  const [createTeamSignal, setCreateTeamSignal] = useState(0);
 
-  const load = useCallback(() => {
-    api.users().then(setUsers).catch(() => undefined);
-    api.pendingUsers().then(setPending).catch(() => undefined);
-    api.rbacRoles().then(setRoles).catch(() => undefined);
-  }, []);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [u, p, r, t] = await Promise.all([
+        api.users(),
+        api.pendingUsers(),
+        api.rbacRoles(),
+        api.rbacTeams()
+      ]);
+      setUsers(u);
+      setPending(p);
+      setRoles(r);
+      setTeams(t);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
 
-  useEffect(load, [load]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
+  const teamMap = useMemo(() => new Map(teams.map((t) => [t.id, t])), [teams]);
+
+  const userTeamIdsMap = useMemo(() => {
+    const map = new Map<number, number[]>();
+    for (const u of users) {
+      map.set(u.id, [...(u.teamIds ?? [])]);
+    }
+    for (const t of teams) {
+      for (const uid of t.memberIds) {
+        const list = map.get(uid) ?? [];
+        if (!list.includes(t.id)) list.push(t.id);
+        map.set(uid, list);
+      }
+    }
+    return map;
+  }, [users, teams]);
 
   const setRole = async (id: number, role: string) => {
     try {
       await api.updateUser(id, { role });
       notify(`Role updated to ${role}`, 'success');
-      load();
+      await load();
     } catch (error) {
       notify((error as Error).message, 'error');
     }
   };
 
+  const approvePending = async (id: number, role: 'Viewer' | 'Admin') => {
+    try {
+      await api.approveUser(id, role);
+      notify(`User approved as ${role}`, 'success');
+      await load();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    }
+  };
+
+  const adminCount = users.filter((u) => u.role === 'Admin' && !u.disabled).length;
+  const viewerCount = users.filter((u) => u.role === 'Viewer' && !u.disabled).length;
+  const disabledCount = users.filter((u) => u.disabled).length;
+  const customRoleCount = roles.filter((r) => !r.isBuiltIn).length;
+  const builtInRoleCount = roles.filter((r) => r.isBuiltIn).length;
+
+  const filteredUsers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return users.filter((u) => {
+      if (roleFilter === 'Admin' && u.role !== 'Admin') return false;
+      if (roleFilter === 'Viewer' && u.role !== 'Viewer') return false;
+      if (roleFilter === 'Disabled' && !u.disabled) return false;
+      if (!q) return true;
+      const customRoleName = u.customRoleId ? (roleMap.get(u.customRoleId)?.name ?? '') : '';
+      const teamNames = (userTeamIdsMap.get(u.id) ?? []).map((tid) => teamMap.get(tid)?.name ?? '').join(' ');
+      return `${u.username} ${u.email} ${u.role} ${customRoleName} ${teamNames}`.toLowerCase().includes(q);
+    });
+  }, [users, roleFilter, search, roleMap, userTeamIdsMap, teamMap]);
+
   return (
     <div className="space-y-4">
       <PageHeader
         eyebrow="Configure"
-        title="Users & roles"
+        title="Users, Roles & Access"
         icon="users"
-        subtitle="Who can sign in and what they can do."
-        info="Roles control access. Admins manage the whole system; Viewers only open published portal apps; Pending accounts are waiting for approval."
-        actions={<button className="btn-primary" onClick={() => setAddOpen(true)}><Icon name="plus" className="h-4 w-4" /> Add user</button>}
+        subtitle="Manage user accounts, enterprise RBAC custom roles, teams, and active revocable sessions."
+        info="Admins have full control (*:*). Viewers default to Portal read-only unless granted additional scopes via an assigned Custom RBAC Role or Team memberships."
+        actions={
+          <>
+            {tab === 'roles' ? (
+              <>
+                <button type="button" className="btn-primary text-xs" onClick={() => setCreateRoleSignal((n) => n + 1)}>
+                  <Icon name="plus" className="h-4 w-4" /> Create Role
+                </button>
+                <button type="button" className="btn-ghost text-xs" onClick={() => setAddOpen(true)}>
+                  <Icon name="plus" className="h-4 w-4" /> Add User
+                </button>
+              </>
+            ) : tab === 'teams' ? (
+              <>
+                <button type="button" className="btn-primary text-xs" onClick={() => setCreateTeamSignal((n) => n + 1)}>
+                  <Icon name="plus" className="h-4 w-4" /> Create Team
+                </button>
+                <button type="button" className="btn-ghost text-xs" onClick={() => setAddOpen(true)}>
+                  <Icon name="plus" className="h-4 w-4" /> Add User
+                </button>
+              </>
+            ) : (
+              <button type="button" className="btn-primary text-xs" onClick={() => setAddOpen(true)}>
+                <Icon name="plus" className="h-4 w-4" /> Add User
+              </button>
+            )}
+            <button type="button" className="btn-ghost text-xs" onClick={() => void load()}>
+              <Icon name="refreshCw" className={classNames('h-4 w-4', loading && 'animate-spin')} /> Refresh
+            </button>
+          </>
+        }
       />
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        {(['Admin', 'Viewer', 'Pending'] as const).map((role) => (
-          <div key={role} className="card dense-card flex items-start gap-3">
-            <span className="shrink-0"><RoleBadge role={role} withLabel={false} /></span>
-            <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium">{role}</div>
-              <div className="break-words text-[11px] text-slate-400">{roleBlurb(role)}</div>
-            </div>
-          </div>
-        ))}
+      <div className="grid sm:grid-cols-2 lg:grid-cols-4">
+        <StatTile
+          label="Users"
+          value={String(users.length)}
+          icon="users"
+          hint={`${adminCount} admin · ${viewerCount} viewer${disabledCount > 0 ? ` · ${disabledCount} disabled` : ''}`}
+          onClick={() => setTab('users')}
+          compact
+        />
+        <StatTile
+          label="Pending Approvals"
+          value={String(pending.length)}
+          icon="clock"
+          tone={pending.length > 0 ? 'warn' : 'ok'}
+          hint={pending.length > 0 ? 'SSO sign-ins awaiting approval' : 'No pending accounts'}
+          onClick={() => setTab('users')}
+          compact
+        />
+        <StatTile
+          label="RBAC Roles"
+          value={String(roles.length)}
+          icon="shieldCheck"
+          hint={`${customRoleCount} custom · ${builtInRoleCount} built-in`}
+          onClick={() => setTab('roles')}
+          compact
+        />
+        <StatTile
+          label="Teams"
+          value={String(teams.length)}
+          icon="layers"
+          hint={`${teams.filter((t) => Boolean(t.externalGroup)).length} SSO mapped`}
+          onClick={() => setTab('teams')}
+          compact
+        />
       </div>
 
-      {pending.length > 0 && (
-        <Section
-          title={`Pending approvals (${pending.length})`}
-          info="Accounts created by SSO sign-in are held here until an administrator assigns a role."
-          className="border-amber-800/50"
-        >
-          <div className="space-y-2">
-            {pending.map((user) => (
-              <div key={user.id} className="flex flex-col gap-2.5 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-sm sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <Icon name="clock" className="h-4 w-4 shrink-0 text-amber-300" />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium">{user.email || user.username}</div>
-                    <div className="break-words text-[11px] text-slate-400">{user.provider} · {new Date(user.createdAt).toLocaleDateString()}</div>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2 sm:shrink-0">
-                  <button className="btn-ghost flex-1 px-2.5 py-1 text-xs sm:flex-none" onClick={() => api.approveUser(user.id, 'Viewer').then(load)}>Approve as Viewer</button>
-                  <button className="btn-primary flex-1 px-2.5 py-1 text-xs sm:flex-none" onClick={() => api.approveUser(user.id, 'Admin').then(load)}>Approve as Admin</button>
+      <Tabs
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          {
+            key: 'users',
+            label: 'Users',
+            icon: 'users',
+            badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{users.length}</span>
+          },
+          {
+            key: 'roles',
+            label: 'Roles (RBAC)',
+            icon: 'shieldCheck',
+            badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{roles.length}</span>
+          },
+          {
+            key: 'teams',
+            label: 'Teams',
+            icon: 'layers',
+            badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{teams.length}</span>
+          },
+          { key: 'sessions', label: 'Active Sessions', icon: 'keyRound' }
+        ]}
+      />
+
+      {tab === 'users' && (
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-3">
+            {(['Admin', 'Viewer', 'Pending'] as const).map((role) => (
+              <div key={role} className="card dense-card flex items-start gap-3">
+                <span className="shrink-0"><RoleBadge role={role} withLabel={false} /></span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium">{role}</div>
+                  <div className="break-words text-[11px] text-slate-400">{roleBlurb(role)}</div>
                 </div>
               </div>
             ))}
           </div>
-        </Section>
+
+          {pending.length > 0 && (
+            <Section
+              title={`Pending approvals (${pending.length})`}
+              info="Accounts created by SSO sign-in are held here until an administrator assigns a role."
+              className="border-amber-800/50"
+            >
+              <div className="space-y-2">
+                {pending.map((user) => (
+                  <div key={user.id} className="flex flex-col gap-2.5 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <Icon name="clock" className="h-4 w-4 shrink-0 text-amber-300" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{user.email || user.username}</div>
+                        <div className="break-words text-[11px] text-slate-400">{user.provider} · {new Date(user.createdAt).toLocaleDateString()}</div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2 sm:shrink-0">
+                      <button type="button" className="btn-ghost flex-1 px-2.5 py-1 text-xs sm:flex-none" onClick={() => void approvePending(user.id, 'Viewer')}>Approve as Viewer</button>
+                      <button type="button" className="btn-primary flex-1 px-2.5 py-1 text-xs sm:flex-none" onClick={() => void approvePending(user.id, 'Admin')}>Approve as Admin</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Section>
+          )}
+
+          <Section
+            title={`All users (${filteredUsers.length}${filteredUsers.length !== users.length ? ` of ${users.length}` : ''})`}
+            info="Adjust base role, assign a custom RBAC role or team memberships via Edit Access, disable an account to revoke sign-in, or delete it."
+            actions={
+              <button type="button" className="btn-primary text-xs" onClick={() => setAddOpen(true)}>
+                <Icon name="plus" className="h-3.5 w-3.5" /> Add User
+              </button>
+            }
+          >
+            <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="inline-flex flex-wrap gap-1 rounded-lg border border-ink-800 bg-ink-950/60 p-1 text-xs">
+                {(
+                  [
+                    { key: 'all', label: `All (${users.length})` },
+                    { key: 'Admin', label: `Admin (${users.filter((u) => u.role === 'Admin').length})` },
+                    { key: 'Viewer', label: `Viewer (${users.filter((u) => u.role === 'Viewer').length})` },
+                    { key: 'Disabled', label: `Disabled (${disabledCount})` }
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setRoleFilter(opt.key)}
+                    className={classNames(
+                      'rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors',
+                      roleFilter === opt.key
+                        ? 'bg-accent-muted text-accent-soft'
+                        : 'text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative min-w-0 sm:w-72">
+                <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  className="input pl-8 text-xs"
+                  placeholder="Search users, roles, or teams…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  aria-label="Search users"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              {filteredUsers.map((user) => {
+                const isSelf = user.id === session.id;
+                const customRole = user.customRoleId ? roleMap.get(user.customRoleId) : undefined;
+                const userTeams = (userTeamIdsMap.get(user.id) ?? [])
+                  .map((tid) => teamMap.get(tid))
+                  .filter((t): t is TeamInfo => Boolean(t));
+
+                return (
+                  <div key={user.id} className="flex flex-col gap-3 rounded-xl border border-ink-800 bg-ink-900/50 p-3 lg:flex-row lg:items-center lg:justify-between">
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300"><Icon name="user" className="h-4 w-4" /></span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-sm font-medium">{user.username}</span>
+                          {isSelf && <span className="badge border border-ink-700 bg-ink-800 text-slate-400">you</span>}
+                          {user.disabled && <span className="badge border border-red-900/60 bg-red-950/50 text-red-300">disabled</span>}
+                          {user.totpEnabled && <span className="badge border border-emerald-800/60 bg-emerald-950/60 text-emerald-300">2FA</span>}
+                          {(user.passkeys ?? 0) > 0 && (
+                            <span className="badge border border-ink-700 bg-ink-950/70 text-slate-300">
+                              {user.passkeys} passkey{user.passkeys === 1 ? '' : 's'}
+                            </span>
+                          )}
+                          {customRole && (
+                            <span className="badge border border-accent-soft/40 bg-accent-muted/30 text-accent-soft">
+                              RBAC: {customRole.name}
+                            </span>
+                          )}
+                          {userTeams.map((t) => (
+                            <span key={t.id} className="badge border border-ink-700 bg-ink-950/70 text-slate-300">
+                              Team: {t.name}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="mt-0.5 break-words text-[11px] text-slate-400">
+                          {user.email || 'no email'} · {user.provider} · last login {user.lastLoginAt ? new Date(user.lastLoginAt).toLocaleDateString() : 'never'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:flex lg:shrink-0 lg:flex-wrap lg:items-center">
+                      <select
+                        className="input w-full py-1 text-xs lg:w-28"
+                        aria-label={`Role for ${user.username}`}
+                        value={ROLES.includes(user.role) ? user.role : 'Viewer'}
+                        disabled={isSelf}
+                        onChange={(e) => void setRole(user.id, e.target.value)}
+                      >
+                        {ROLES.map((role) => (<option key={role} value={role}>{role}</option>))}
+                      </select>
+                      {roles.length > 0 && (
+                        <select
+                          className="input w-full py-1 text-xs lg:w-40"
+                          aria-label={`Custom RBAC role for ${user.username}`}
+                          value={user.customRoleId ?? ''}
+                          disabled={user.role === 'Admin'}
+                          title={user.role === 'Admin' ? 'Admins already receive unrestricted *:* access' : undefined}
+                          onChange={async (e) => {
+                            try {
+                              const raw = e.target.value;
+                              const crId = raw ? Number(raw) : null;
+                              await api.updateUser(user.id, crId ? { customRoleId: crId } : { clearCustomRole: true });
+                              notify('Custom RBAC role updated', 'success');
+                              await load();
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : String(err), 'error');
+                            }
+                          }}
+                        >
+                          <option value="">{user.role === 'Admin' ? 'Admin (*:*)' : 'No custom role'}</option>
+                          {roles.map((r) => (
+                            <option key={r.id} value={r.id}>{r.name}</option>
+                          ))}
+                        </select>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2 lg:col-span-1">
+                        <button
+                          type="button"
+                          className="btn-ghost px-2 py-1 text-xs"
+                          onClick={() =>
+                            setEditingUser({
+                              ...user,
+                              teamIds: userTeamIdsMap.get(user.id) ?? []
+                            })
+                          }
+                        >
+                          <Icon name="sliders" className="h-3.5 w-3.5" /> Edit Access
+                        </button>
+                        <label className="flex items-center gap-1.5 text-xs text-slate-400">
+                          <Toggle
+                            checked={!user.disabled}
+                            onChange={async (value) => {
+                              try {
+                                await api.updateUser(user.id, { disabled: !value });
+                                notify(!value ? `Disabled ${user.username}` : `Enabled ${user.username}`, 'info');
+                                await load();
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : String(err), 'error');
+                              }
+                            }}
+                            label="Enabled"
+                          />
+                          {user.disabled ? 'Disabled' : 'Enabled'}
+                        </label>
+                        {!isSelf && (
+                          <ConfirmButton
+                            label="Delete"
+                            confirmLabel="Delete user"
+                            onConfirm={async () => {
+                              try {
+                                await api.deleteUser(user.id);
+                                notify('User deleted', 'success');
+                                await load();
+                              } catch (error) {
+                                notify((error as Error).message, 'error');
+                              }
+                            }}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+              {filteredUsers.length === 0 && (
+                <div className="text-sm text-slate-400">No users match the current filter.</div>
+              )}
+            </div>
+          </Section>
+        </div>
       )}
 
-      <Section title={`All users (${users.length})`} info="Change a role from the dropdown, disable an account to block sign-in, or delete it entirely.">
-        <div className="space-y-2.5">
-          {users.map((user) => {
-            const isSelf = user.id === session.id;
-            return (
-              <div key={user.id} className="flex flex-col gap-3 rounded-xl border border-ink-800 bg-ink-900/50 p-3 lg:flex-row lg:items-center lg:justify-between">
-                <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300"><Icon name="user" className="h-4 w-4" /></span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-sm font-medium">{user.username}</span>
-                      {isSelf && <span className="badge border border-ink-700 bg-ink-800 text-slate-400">you</span>}
-                      {user.totpEnabled && <span className="badge border border-emerald-800/60 bg-emerald-950/60 text-emerald-300">2FA</span>}
-                    </div>
-                    <div className="mt-0.5 break-words text-[11px] text-slate-400">
-                      {user.email || 'no email'} · {user.provider} · last login {user.lastLoginAt ? new Date(user.lastLoginAt).toLocaleDateString() : 'never'}
-                    </div>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:flex lg:shrink-0 lg:flex-wrap lg:items-center">
-                  <select className="input w-full py-1 text-xs lg:w-32" aria-label={`Role for ${user.username}`} value={ROLES.includes(user.role) ? user.role : 'Viewer'} disabled={isSelf} onChange={(e) => setRole(user.id, e.target.value)}>
-                    {ROLES.map((role) => (<option key={role} value={role}>{role}</option>))}
-                  </select>
-                  {roles.length > 0 && (
-                    <select
-                      className="input w-full py-1 text-xs lg:w-40"
-                      aria-label={`Custom RBAC role for ${user.username}`}
-                      value={user.customRoleId ?? ''}
-                      onChange={async (e) => {
-                        const raw = e.target.value;
-                        const crId = raw ? Number(raw) : null;
-                        await api.updateUser(user.id, crId ? { customRoleId: crId } : { clearCustomRole: true });
-                        notify('Custom RBAC role updated', 'success');
-                        load();
-                      }}
-                    >
-                      <option value="">No custom role</option>
-                      {roles.map((r) => (
-                        <option key={r.id} value={r.id}>{r.name}</option>
-                      ))}
-                    </select>
-                  )}
-                  <div className="flex items-center justify-between gap-2 sm:col-span-2 lg:col-span-1">
-                    <label className="flex items-center gap-1.5 text-xs text-slate-400">
-                      <Toggle checked={!user.disabled} onChange={(value) => api.updateUser(user.id, { disabled: !value }).then(load)} label="Enabled" />
-                      {user.disabled ? 'Disabled' : 'Enabled'}
-                    </label>
-                    <ConfirmButton label="Delete" confirmLabel="Delete user" onConfirm={async () => { try { await api.deleteUser(user.id); notify('User deleted', 'success'); load(); } catch (error) { notify((error as Error).message, 'error'); } }} />
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-          {users.length === 0 && <div className="text-sm text-slate-400">No users.</div>}
-        </div>
-      </Section>
+      {tab === 'roles' && (
+        <RbacRolesPanel
+          roles={roles}
+          users={users}
+          teams={teams}
+          onChanged={load}
+          notify={notify}
+          createSignal={createRoleSignal}
+        />
+      )}
 
-      {addOpen && <AddUserModal onClose={() => setAddOpen(false)} onSaved={() => { setAddOpen(false); load(); }} notify={notify} />}
+      {tab === 'teams' && (
+        <RbacTeamsPanel
+          teams={teams}
+          roles={roles}
+          users={users}
+          onChanged={load}
+          notify={notify}
+          createSignal={createTeamSignal}
+        />
+      )}
 
-      <RbacManagementPanel users={users} notify={notify} />
+      {tab === 'sessions' && <AdminUserSessionsPanel users={users} notify={notify} />}
+
+      {addOpen && (
+        <AddUserModal
+          roles={roles}
+          teams={teams}
+          onClose={() => setAddOpen(false)}
+          onSaved={() => {
+            setAddOpen(false);
+            void load();
+          }}
+          notify={notify}
+        />
+      )}
+
+      {editingUser && (
+        <EditUserAccessModal
+          user={editingUser}
+          isSelf={editingUser.id === session.id}
+          roles={roles}
+          teams={teams}
+          onClose={() => setEditingUser(null)}
+          onSaved={() => {
+            setEditingUser(null);
+            void load();
+          }}
+          notify={notify}
+        />
+      )}
     </div>
   );
 }
 
-function AddUserModal({ onClose, onSaved, notify }: { onClose: () => void; onSaved: () => void; notify: Notify }) {
+function AddUserModal({
+  roles,
+  teams,
+  onClose,
+  onSaved,
+  notify
+}: {
+  roles: CustomRoleInfo[];
+  teams: TeamInfo[];
+  onClose: () => void;
+  onSaved: () => void;
+  notify: Notify;
+}) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState('Viewer');
+  const [customRoleId, setCustomRoleId] = useState<number | ''>('');
+  const [teamIds, setTeamIds] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
 
   const create = async () => {
@@ -10021,7 +10538,14 @@ function AddUserModal({ onClose, onSaved, notify }: { onClose: () => void; onSav
     }
     setBusy(true);
     try {
-      await api.createUser({ username: username.trim(), password, email: email.trim() || undefined, role });
+      await api.createUser({
+        username: username.trim(),
+        password,
+        email: email.trim() || undefined,
+        role,
+        customRoleId: role !== 'Admin' && customRoleId !== '' ? Number(customRoleId) : null,
+        teamIds: role !== 'Admin' ? teamIds : []
+      });
       notify(`User ${username.trim()} created`, 'success');
       onSaved();
     } catch (error) {
@@ -10032,35 +10556,266 @@ function AddUserModal({ onClose, onSaved, notify }: { onClose: () => void; onSav
   };
 
   return (
-    <Modal title="Add user" onClose={onClose}>
-      <div className="max-h-[70vh] space-y-3 overflow-y-auto pr-1">
-        <Field label="Username" hint="Lowercase; used to sign in.">
-          <input
-            className="input"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            placeholder="jane"
-            autoComplete="off"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            inputMode="text"
-          />
-        </Field>
-        <Field label="Email" hint="Optional; used for SSO matching and notifications.">
-          <input className="input" type="email" inputMode="email" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="jane@example.com" />
-        </Field>
-        <Field label="Password" hint="At least 8 characters. The user can add a passkey or TOTP afterwards."><input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" /></Field>
-        <Field label="Role" info="Admin manages the whole system; Viewer can only open published portal apps.">
-          <select className="input" value={role} onChange={(e) => setRole(e.target.value)}>
-            {ROLES.map((value) => (<option key={value} value={value}>{value}</option>))}
-          </select>
-        </Field>
-        <div className="flex justify-end gap-2 pt-1">
-          <button className="btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="btn-primary" disabled={busy} onClick={create}>{busy ? 'Creating…' : 'Create user'}</button>
+    <Modal title="Add user" wide onClose={onClose}>
+      <div className="max-h-[75vh] space-y-3 overflow-y-auto pr-1">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Username" hint="Lowercase; used to sign in.">
+            <input
+              className="input"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="jane"
+              autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              inputMode="text"
+            />
+          </Field>
+          <Field label="Email" hint="Optional; used for SSO matching and notifications.">
+            <input className="input" type="email" inputMode="email" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="jane@example.com" />
+          </Field>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Password" hint="At least 8 characters. The user can add a passkey or TOTP afterwards.">
+            <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
+          </Field>
+          <Field label="Base Role" info="Admin manages the whole system (*:*); Viewer uses Portal + assigned Custom RBAC Role and Teams.">
+            <select className="input" value={role} onChange={(e) => setRole(e.target.value)}>
+              {ROLES.map((value) => (<option key={value} value={value}>{value}</option>))}
+            </select>
+          </Field>
+        </div>
+
+        {role !== 'Admin' && roles.length > 0 && (
+          <Field label="Custom RBAC Role (optional)" hint="Grants additional granular permissions beyond Portal read-only.">
+            <select
+              className="input text-xs"
+              value={customRoleId}
+              onChange={(e) => setCustomRoleId(e.target.value ? Number(e.target.value) : '')}
+            >
+              <option value="">None (Portal read-only baseline)</option>
+              {roles.map((r) => (
+                <option key={r.id} value={r.id}>{r.name}</option>
+              ))}
+            </select>
+          </Field>
+        )}
+
+        {role !== 'Admin' && teams.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-slate-300">Assign to Teams (optional)</div>
+            <div className="flex flex-wrap gap-1.5">
+              {teams.map((t) => {
+                const checked = teamIds.includes(t.id);
+                return (
+                  <label
+                    key={t.id}
+                    className={classNames(
+                      'inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs',
+                      checked
+                        ? 'border-accent bg-accent-muted/35 text-slate-100'
+                        : 'border-ink-700 bg-ink-900/50 text-slate-300'
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setTeamIds((prev) => (checked ? prev.filter((x) => x !== t.id) : [...prev, t.id]))
+                      }
+                    />
+                    <span className="truncate">{t.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 border-t border-ink-800 pt-3">
+          <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button type="button" className="btn-primary" disabled={busy} onClick={create}>{busy ? 'Creating…' : 'Create user'}</button>
         </div>
       </div>
+    </Modal>
+  );
+}
+
+function EditUserAccessModal({
+  user,
+  isSelf,
+  roles,
+  teams,
+  onClose,
+  onSaved,
+  notify
+}: {
+  user: UserInfo;
+  isSelf: boolean;
+  roles: CustomRoleInfo[];
+  teams: TeamInfo[];
+  onClose: () => void;
+  onSaved: () => void;
+  notify: Notify;
+}) {
+  const [role, setRole] = useState<string>(ROLES.includes(user.role) ? user.role : 'Viewer');
+  const [disabled, setDisabled] = useState(user.disabled);
+  const [customRoleId, setCustomRoleId] = useState<number | ''>(user.customRoleId ?? '');
+  const [teamIds, setTeamIds] = useState<number[]>(user.teamIds ?? []);
+  const [busy, setBusy] = useState(false);
+
+  const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
+
+  const effectivePreview = useMemo(() => {
+    if (disabled) return ['Account disabled — all permissions revoked'];
+    if (role === 'Admin') return ['*:* (Full unrestricted Admin access)'];
+    const parts = ['portal:read', 'system:read'];
+    if (customRoleId !== '') {
+      const cr = roleMap.get(Number(customRoleId));
+      if (cr?.scopes) parts.push(...splitScopeTokens(cr.scopes));
+    }
+    for (const tid of teamIds) {
+      const team = teams.find((t) => t.id === tid);
+      if (!team) continue;
+      if (team.scopes) parts.push(...splitScopeTokens(team.scopes));
+      if (team.roleId) {
+        const tr = roleMap.get(team.roleId);
+        if (tr?.scopes) parts.push(...splitScopeTokens(tr.scopes));
+      }
+    }
+    return Array.from(new Set(parts));
+  }, [disabled, role, customRoleId, teamIds, teams, roleMap]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await api.updateUser(user.id, {
+        role: isSelf ? undefined : role,
+        disabled: isSelf ? undefined : disabled,
+        customRoleId: role !== 'Admin' && customRoleId !== '' ? Number(customRoleId) : undefined,
+        clearCustomRole: role === 'Admin' || customRoleId === '',
+        teamIds: role !== 'Admin' ? teamIds : []
+      });
+      notify(`Updated access for ${user.username}`, 'success');
+      onSaved();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`Edit Access · ${user.username}`} wide onClose={onClose}>
+      <form onSubmit={save} className="space-y-4">
+        <div className="rounded-lg border border-ink-800 bg-ink-900/50 px-3 py-2 text-xs text-slate-400">
+          <span className="font-semibold text-slate-200">{user.username}</span>
+          {user.email ? ` · ${user.email}` : ''} · {user.provider}
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Base Role" hint={isSelf ? 'You cannot demote your own Admin role.' : undefined}>
+            <select
+              className="input text-xs"
+              value={role}
+              disabled={isSelf}
+              onChange={(e) => setRole(e.target.value)}
+            >
+              {ROLES.map((r) => (
+                <option key={r} value={r}>{r}</option>
+              ))}
+            </select>
+          </Field>
+
+          <div className="flex items-end pb-1">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+              <Toggle
+                checked={!disabled}
+                onChange={(v) => {
+                  if (!isSelf) setDisabled(!v);
+                }}
+                label="Account Enabled"
+              />
+              <span>{disabled ? 'Account Disabled (sign-in blocked)' : 'Account Enabled'}</span>
+            </label>
+          </div>
+        </div>
+
+        {role !== 'Admin' && (
+          <>
+            <Field label="Custom RBAC Role">
+              <select
+                className="input text-xs"
+                value={customRoleId}
+                onChange={(e) => setCustomRoleId(e.target.value ? Number(e.target.value) : '')}
+              >
+                <option value="">None (baseline + team scopes only)</option>
+                {roles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} {r.isBuiltIn ? '(Built-in)' : '(Custom)'}
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-slate-200">Team Memberships</div>
+              {teams.length === 0 ? (
+                <div className="text-xs text-slate-400">No teams created yet. Create teams under the Teams tab.</div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {teams.map((t) => {
+                    const checked = teamIds.includes(t.id);
+                    return (
+                      <label
+                        key={t.id}
+                        className={classNames(
+                          'inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs',
+                          checked
+                            ? 'border-accent bg-accent-muted/35 text-slate-100'
+                            : 'border-ink-700 bg-ink-900/50 text-slate-300'
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setTeamIds((prev) => (checked ? prev.filter((x) => x !== t.id) : [...prev, t.id]))
+                          }
+                        />
+                        <span className="truncate">{t.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        <div className="space-y-1.5 rounded-xl border border-ink-800 bg-ink-950/60 p-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+            Effective Permissions Preview
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {effectivePreview.map((tok) => (
+              <span key={tok} className="max-w-full break-all rounded border border-ink-800 bg-ink-900 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                {tok}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 border-t border-ink-800 pt-3">
+          <button type="button" className="btn-ghost text-xs" onClick={onClose}>Cancel</button>
+          <button type="submit" disabled={busy} className="btn-primary text-xs">
+            <Icon name="check" className="h-3.5 w-3.5" />
+            {busy ? 'Saving…' : 'Save Access'}
+          </button>
+        </div>
+      </form>
     </Modal>
   );
 }
@@ -10087,7 +10842,8 @@ const MCP_RESOURCES: { key: string; label: string; hint: string; actions: McpAct
   { key: 'user', label: 'Users', hint: 'Non-admin user management (list, pending, create, update, disable only — cannot activate, approve or delete users; Admin accounts are protected).', actions: ['list', 'read', 'write'] },
   { key: 'system', label: 'System settings', hint: 'Portal hostname, LAN IP, backup/restore, ACME, self-update and certificate regeneration.', actions: ['read', 'write'] },
   { key: 'audit', label: 'Audit & events', hint: 'Read the activity log and event history.', actions: ['list', 'read'] },
-  { key: 'convert', label: 'Converters', hint: 'docker run ↔ Compose ↔ Kubernetes conversion.', actions: ['read'] }
+  { key: 'convert', label: 'Converters', hint: 'docker run ↔ Compose ↔ Kubernetes conversion.', actions: ['read'] },
+  { key: 'vault', label: 'Secret Vault (metadata & sync)', hint: 'List secret metadata and re-sync RAM mounts only (plaintext reveal and backups are blocked for MCP).', actions: ['list', 'read', 'write'] }
 ];
 
 /** Turns the stored scope string back into a `resource:action` set for the editor. */
@@ -11003,7 +11759,7 @@ function SecurityAndSsoView({ notify, onNavigate }: { notify: Notify; onNavigate
       <MySessionsPanel notify={notify} />
 
       <Section
-        title="AI Copilot, Limitations & Guardrails"
+        title="AI Assistant, Limitations & Guardrails"
         description="LLM provider keys, RBAC/read-only safety locks, tool step caps, secret redaction, and MCP config moved to the dedicated AI & Guardrails view."
         actions={
           <button type="button" className="btn-primary text-xs" onClick={() => onNavigate('ai')}>
@@ -11504,8 +12260,19 @@ function SettingsView({
   const [acmeBusy, setAcmeBusy] = useState(false);
   const [acmeMessage, setAcmeMessage] = useState<{ tone: 'ok' | 'bad' | 'warn'; text: string } | null>(null);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
-  const [restorePreview, setRestorePreview] = useState<{ entryCount: number; entries: string[] } | null>(null);
+  const [restorePreview, setRestorePreview] = useState<{
+    entryCount: number;
+    entries: string[];
+    hasVaultBundle?: boolean;
+    hasMasterKeyEnvelope?: boolean;
+    hasPkiBundle?: boolean;
+  } | null>(null);
   const [restoreBusy, setRestoreBusy] = useState(false);
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [backupIncludePki, setBackupIncludePki] = useState(false);
+  const [backupDownloading, setBackupDownloading] = useState(false);
+  const [restoreMode, setRestoreMode] = useState<'all' | 'vault-only'>('all');
+  const [restorePassphrase, setRestorePassphrase] = useState('');
 
   const loadAcme = useCallback(() => {
     api.acmeSettings()
@@ -11815,58 +12582,160 @@ function SettingsView({
         </Section>
       </div>
 
-      <Section title="Backup & Restore" info="Download a consistent SQLite + compose stack backup zip, or restore from an existing backup (writes a pre-restore copy and restarts).">
-        <div className="flex flex-wrap items-center gap-3">
-          <a className="btn-primary" href={api.backupUrl}>
-            <Icon name="download" className="h-4 w-4" /> Download backup (.zip)
-          </a>
-          <input
-            type="file"
-            accept=".zip"
-            className="text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-ink-700 file:bg-ink-900 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
-            onChange={async (e) => {
-              const file = e.target.files?.[0] ?? null;
-              setRestoreFile(file);
-              setRestorePreview(null);
-              if (!file) return;
-              setRestoreBusy(true);
-              try {
-                const preview = await api.restoreBackup(file, false);
-                setRestorePreview({ entryCount: preview.entryCount ?? 0, entries: preview.entries ?? [] });
-              } catch (err) {
-                notify((err as Error).message, 'error');
-              } finally {
-                setRestoreBusy(false);
-              }
-            }}
-          />
-          {restoreFile && restorePreview && (
-            <button
-              type="button"
-              className="btn-danger"
-              disabled={restoreBusy}
-              onClick={async () => {
+      <Section title="Backup & Restore" info="Download a consistent SQLite + compose stack backup zip (optionally encrypted with Vault + master key + PKI for full cross-host disaster recovery), or restore All vs Vault Only.">
+        <div className="grid gap-4 lg:grid-cols-2">
+          <div className="space-y-2 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-xs">
+            <div className="font-semibold text-slate-200">Create Full System Backup ("All")</div>
+            <Field label="Optional Vault / Master-Key Backup Passphrase (min 8 chars)" hint="Recommended: embeds encrypted .master.key + portable .ehvault inside the archive so restoring on a new host decrypts everything.">
+              <input
+                type="password"
+                className="input text-xs"
+                value={backupPassphrase}
+                onChange={(e) => setBackupPassphrase(e.target.value)}
+                placeholder="Passphrase (leave empty for unencrypted DB+stacks zip)…"
+              />
+            </Field>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-300">
+              <input
+                type="checkbox"
+                checked={backupIncludePki}
+                disabled={backupPassphrase.trim().length < 8}
+                onChange={(e) => setBackupIncludePki(e.target.checked)}
+              />
+              Include passphrase-wrapped internal Root CA &amp; PKI bundle (for remote agent continuity)
+            </label>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                disabled={backupDownloading || (backupPassphrase.length > 0 && backupPassphrase.length < 8)}
+                onClick={async () => {
+                  setBackupDownloading(true);
+                  try {
+                    const blob = await api.createSystemBackup({
+                      passphrase: backupPassphrase.trim() || undefined,
+                      includePki: backupIncludePki && backupPassphrase.trim().length >= 8
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `dockmanager-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                    notify('Backup zip downloaded', 'success');
+                  } catch (err) {
+                    notify((err as Error).message, 'error');
+                  } finally {
+                    setBackupDownloading(false);
+                  }
+                }}
+              >
+                <Icon name="download" className="h-4 w-4" /> {backupDownloading ? 'Packaging…' : 'Download backup (.zip)'}
+              </button>
+              <a className="btn-ghost text-xs" href={api.backupUrl}>
+                Quick DB+stacks (.zip)
+              </a>
+            </div>
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-xs">
+            <div className="font-semibold text-slate-200">Restore from Backup (.zip)</div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <select
+                className="input text-xs"
+                value={restoreMode}
+                onChange={(e) => setRestoreMode(e.target.value as 'all' | 'vault-only')}
+                aria-label="Restore mode"
+              >
+                <option value="all">Restore All (System + Vault + Keys)</option>
+                <option value="vault-only">Restore Vault Only (no restart)</option>
+              </select>
+              <input
+                type="password"
+                className="input text-xs"
+                value={restorePassphrase}
+                onChange={(e) => setRestorePassphrase(e.target.value)}
+                placeholder="Backup passphrase (if encrypted)…"
+              />
+            </div>
+            <input
+              type="file"
+              accept=".zip"
+              className="block w-full text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-ink-700 file:bg-ink-900 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
+              onChange={async (e) => {
+                const file = e.target.files?.[0] ?? null;
+                setRestoreFile(file);
+                setRestorePreview(null);
+                if (!file) return;
                 setRestoreBusy(true);
                 try {
-                  const res = await api.restoreBackup(restoreFile, true);
-                  notify(`Restored (${res.preRestoreBackup ?? 'pre-restore saved'}). Restarting…`, 'success');
+                  const preview = await api.restoreBackup(file, false, { mode: restoreMode });
+                  setRestorePreview({
+                    entryCount: preview.entryCount ?? 0,
+                    entries: preview.entries ?? [],
+                    hasVaultBundle: preview.hasVaultBundle,
+                    hasMasterKeyEnvelope: preview.hasMasterKeyEnvelope,
+                    hasPkiBundle: preview.hasPkiBundle
+                  });
                 } catch (err) {
                   notify((err as Error).message, 'error');
                 } finally {
                   setRestoreBusy(false);
                 }
               }}
-            >
-              {restoreBusy ? 'Restoring…' : `Confirm restore (${restorePreview.entryCount} files)`}
-            </button>
-          )}
-        </div>
-        {restorePreview && (
-          <div className="mt-2 rounded-lg border border-ink-800 bg-ink-950 p-2 text-xs text-slate-300">
-            Preview ({restorePreview.entryCount} entries): {restorePreview.entries.slice(0, 8).join(', ')}
-            {restorePreview.entryCount > 8 ? '…' : ''}
+            />
+            {restoreFile && restorePreview && (
+              <div className="space-y-2 pt-1">
+                <div className="rounded-lg border border-ink-800 bg-ink-950 p-2 text-xs text-slate-300">
+                  <div>
+                    Preview ({restorePreview.entryCount} entries): {restorePreview.entries.slice(0, 6).join(', ')}
+                    {restorePreview.entryCount > 6 ? '…' : ''}
+                  </div>
+                  {(restorePreview.hasVaultBundle || restorePreview.hasMasterKeyEnvelope || restorePreview.hasPkiBundle) && (
+                    <div className="mt-1 text-[11px] text-emerald-300">
+                      Encrypted contents detected:{' '}
+                      {[
+                        restorePreview.hasVaultBundle && 'portable Vault',
+                        restorePreview.hasMasterKeyEnvelope && 'wrapped master key',
+                        restorePreview.hasPkiBundle && 'PKI bundle'
+                      ]
+                        .filter(Boolean)
+                        .join(', ')}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn-danger"
+                  disabled={restoreBusy}
+                  onClick={async () => {
+                    setRestoreBusy(true);
+                    try {
+                      const res = await api.restoreBackup(restoreFile, true, {
+                        mode: restoreMode,
+                        passphrase: restorePassphrase.trim() || undefined
+                      });
+                      notify(
+                        res.restarting
+                          ? `Restored (${res.preRestoreBackup ?? 'pre-restore saved'}). Restarting…`
+                          : `Vault restored cleanly (${res.preRestoreBackup ?? 'pre-snapshot saved'}).`,
+                        'success'
+                      );
+                    } catch (err) {
+                      notify((err as Error).message, 'error');
+                    } finally {
+                      setRestoreBusy(false);
+                    }
+                  }}
+                >
+                  {restoreBusy ? 'Restoring…' : `Confirm restore (${restoreMode === 'vault-only' ? 'Vault only' : `${restorePreview.entryCount} files`})`}
+                </button>
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </Section>
     </div>
   );

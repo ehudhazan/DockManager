@@ -53,6 +53,11 @@ public sealed class ComposeSchemaValidator
         "driver", "driver_opts", "external", "labels", "name"
     };
 
+    private static readonly HashSet<string> SecretKeys = new(StringComparer.Ordinal)
+    {
+        "file", "environment", "external", "name"
+    };
+
     private static readonly Regex PortSpec = new(
         @"^(?:(?<ip>[0-9a-fA-F:.]+):)?(?<host>\d{1,5}(?:-\d{1,5})?):(?<container>\d{1,5}(?:-\d{1,5})?)(?:/(?<proto>tcp|udp|sctp))?$|^(?<exposed>\d{1,5}(?:-\d{1,5})?)(?:/(?<proto2>tcp|udp|sctp))?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -167,7 +172,7 @@ public sealed class ComposeSchemaValidator
 
         foreach (var (section, known) in new (string, HashSet<string>)[]
                  {
-                     ("networks", NetworkKeys), ("volumes", VolumeKeys)
+                     ("networks", NetworkKeys), ("volumes", VolumeKeys), ("secrets", SecretKeys)
                  })
         {
             if (!root.TryGetValue(section, out var value) || value is not IDictionary<object, object> map) continue;
@@ -293,6 +298,41 @@ public sealed class ComposeSchemaValidator
                     if (!volumeMap.ContainsKey("target") && !volumeMap.ContainsKey("source"))
                         Warn(issues, $"Volume entry #{index} should set 'source' and 'target'.",
                             $"{path}.volumes[{index}]");
+                }
+            }
+        }
+
+        if (service.TryGetValue("secrets", out var secrets))
+        {
+            if (secrets is not IEnumerable<object> secretList || secrets is string)
+            {
+                issues.Add(new ValidationIssue(1, 1,
+                    $"'secrets' in '{serviceName}' must be a list of secret names or objects.", "error", $"{path}.secrets"));
+            }
+            else
+            {
+                var idx = 0;
+                foreach (var entry in secretList)
+                {
+                    idx++;
+                    if (entry is string s)
+                    {
+                        if (string.IsNullOrWhiteSpace(s))
+                            issues.Add(new ValidationIssue(1, 1, $"Secret entry #{idx} in '{serviceName}' is empty.", "error", $"{path}.secrets[{idx}]"));
+                        continue;
+                    }
+                    if (entry is IDictionary<object, object> secMap)
+                    {
+                        var src = secMap.TryGetValue("source", out var sv) ? sv?.ToString()?.Trim() : null;
+                        if (string.IsNullOrWhiteSpace(src))
+                            issues.Add(new ValidationIssue(1, 1, $"Secret entry #{idx} in '{serviceName}' must specify 'source'.", "error", $"{path}.secrets[{idx}]"));
+                        if (secMap.TryGetValue("target", out var tv) && tv?.ToString() is { } tgt
+                            && (tgt.Contains("..", StringComparison.Ordinal) || tgt.Contains('\\')))
+                            issues.Add(new ValidationIssue(1, 1, $"Secret target '{tgt}' contains unsafe path traversal characters.", "error", $"{path}.secrets[{idx}].target"));
+                        if (secMap.TryGetValue("mode", out var mv) && mv?.ToString() is { Length: > 0 } modeText
+                            && !Regex.IsMatch(modeText.Trim(), "^0?[0-7]{3}$"))
+                            issues.Add(new ValidationIssue(1, 1, $"Secret mode '{modeText}' must be a valid octal permission (e.g. 0400).", "warning", $"{path}.secrets[{idx}].mode"));
+                    }
                 }
             }
         }

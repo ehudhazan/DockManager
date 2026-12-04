@@ -329,7 +329,7 @@ export function AiUsagePanel({
           <EmptyState
             icon="barChart"
             title="No AI token usage recorded in this range"
-            hint="Send a message in AI Copilot (Ctrl/⌘+J) or click Test on any configured provider to record live token metrics."
+            hint="Send a message in AI Assistant (Ctrl/⌘+J) or click Test on any configured provider to record live token metrics."
           />
         ) : chartSeries.length > 0 ? (
           <div className="space-y-2">

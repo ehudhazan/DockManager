@@ -4,7 +4,7 @@ title: MCP server permissions & audit
 description: How the built-in MCP server authenticates scoped bearer keys, the resource:action[:target] scope grammar it enforces, the tool surface it exposes, and how every MCP action is attributed in the audit log.
 tags: [mcp, security, permissions, audit, api, scopes]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T08:45:30Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
 sources:
   - id: mcp-src
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
@@ -47,10 +47,10 @@ by `+`; an optional third part restricts the grant to named targets (globs allow
 | `containers:read; images:delete` | Several grants. |
 | `stacks:write:nextcloud` | A grant limited to the target `nextcloud` (`*` globs allowed). |
 
-**Action hierarchy:** `write` implies `read` implies `list`; `delete` is independent (a key with
-`write` but not `delete` cannot remove anything). Resources: `stack`, `container`, `exec`,
-`image`, `registry`, `host`, `cluster`, `webhook`, `portal`, `user`, `system`, `audit`,
-`convert`.
+**Action hierarchy:** `write` implies `read` implies `list`; `delete`, `reveal`, and `backup`
+are **never implied** (`vault:reveal`, `vault:delete`, and `vault:backup` require an explicit grant or
+full `*:*` Admin). Resources: `stack`, `container`, `exec`, `image`, `volume`, `network`, `registry`,
+`host`, `cluster`, `webhook`, `portal`, `user`, `vault`, `system`, `audit`, `convert`.
 
 # Enforcement
 
@@ -63,9 +63,15 @@ by `+`; an optional third part restricts the grant to named targets (globs allow
   `McpScopes.AllowsTarget`. For target-limited `container` and `exec` tools, the server resolves
   the container's canonical name and ID via Docker inspect before authorizing, so passing a hex ID
   cannot bypass a name-based scope.
-* `save_stack_secret` stores secrets in the stack-scoped namespace `secret:<stackName>:<secretName>`
-  (`ComposeStackService.SetStackSecretAsync`), so a key limited to one stack cannot overwrite
-  another stack's or global vault secrets.
+* `save_stack_secret` delegates through `VaultService` (`ComposeStackService.SetStackSecretAsync`)
+  in the stack-scoped namespace, so a key limited to one stack cannot overwrite another stack's or
+  global vault secrets.
+* `list_vault_secrets` returns only metadata, scopes, bindings, drift, and expiry; `sync_stack_secrets`
+  re-materializes `/run/secrets` bindings. `McpServer.IsVaultActionBlockedForMcp` and
+  `LlmAssistantService` **hard-block** `vault:reveal` and `vault:backup` (returning JSON-RPC `-32003`
+  even on `*:*` MCP keys) so external agents never retrieve plaintext Vault secrets or `.ehvault` exports;
+  all Vault write/reveal/backup/unseal/runtime routes in `/api/vault/*` are excluded from MCP by
+  `route-tool-allowlist.json` (except `list_vault_secrets` and `sync_stack_secrets`).
 * `POST /mcp` enforces strict `Authorization: Bearer ` prefix parsing and per-IP rate limiting
   (120 req/min). `save_webhook`, `save_host`, and `save_cluster` encrypt sensitive credentials via
   `CryptoVault`, and `save_portal_app` restricts `externalUrl`/`icon` to `http(s)` URLs.
@@ -86,7 +92,7 @@ provenance feed shows who changed which key. Because the key **name** is what ap
 
 # Tool surface
 
-**155 tools** cover the control plane, grouped by resource. Every Docker-backed container, image, and
+**157 tools** cover the control plane, grouped by resource. Every Docker-backed container, image, and
 stack-runtime tool (`list_containers`, `get_container`, `container_action`, `get_container_logs`,
 `exec_command`, `create_container`, `list_container_files`, `read_container_file`, `write_container_file`,
 `download_container_file`, `get_container_stats`, `get_container_metrics`, `get_container_network`,
@@ -120,6 +126,7 @@ never return stored secrets or signing passwords.
 | Resource | Tools |
 |----------|-------|
 | `stack` | list, get, **`validate_stack`** (read-only schema check), save, delete, deploy, action, auto-update, `set_stack_settings`, `check_stack_updates`, `get_stack_update_history`, `rollback_stack`, `import_stack`, `get_stack_stats`, `list_stack_secrets`, `save_stack_secret`, `delete_stack_secret`, convert (`docker run` ↔ Compose ↔ K8s) |
+| `vault` | `list_vault_secrets` (`vault:list`, metadata-only), `sync_stack_secrets` (`vault:write`); `reveal`/`delete`/`backup` are blocked/excluded from MCP |
 | `container` | list, get, action (start/stop/restart/pause/unpause/remove), `create_container`, `recreate_container`, logs, `get_container_stats`, `get_container_metrics`, `get_container_network`, `scan_container_cves`, `export_container_compose`, `list_container_files`, `read_container_file`, `write_container_file`, `download_container_file` |
 | `exec` | `exec_command` |
 | `image` | list, `get_image`, pull, `build_image`, `tag_image`, `push_image`, remove, prune |

@@ -4,7 +4,7 @@ title: Remote Docker hosts
 description: How DockManager connects to a remote Docker engine — the Unix-socket, mTLS-daemon and single-binary-agent host kinds, the endpoint scheme rules, the certificate validation chain on each side, and the plain-TCP fallback when no certificate is usable.
 tags: [docker, hosts, mtls, agent, tls, runbook]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-27T21:52:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
 sources:
   - id: docker-client
     resource: ../../src/eh.DockManager.Server/Docker/DockerSocketClient.cs
@@ -75,7 +75,11 @@ and decrypted in memory when loading the mTLS client certificate.
 
 On the `--agent` side (`EhAgent`), client-certificate validation **fails closed** when `--tls-ca`
 is missing, never accepts arbitrary system-CA certificates (`SslPolicyErrors.None` is not trusted),
-and validates exclusively against `/certs/ca.crt` with the `clientAuth` EKU (`1.3.6.1.5.5.7.3.2`).
+loads Multi-CA PEM bundles (`X509Certificate2Collection.ImportFromPemFile`) so Dual-CA Root CA
+rollovers work seamlessly without dropping existing connections, and validates every certificate
+with the `clientAuth` EKU (`1.3.6.1.5.5.7.3.2`). `EhAgent` also exposes mTLS-protected
+`POST /agent/secrets/sync` and `DELETE /agent/secrets/{stack}` endpoints to materialize or wipe
+Tier 1 RAM `tmpfs` secrets (`/run/ehdm-secrets`) on remote Docker hosts.[^vault-doc]
 
 # Both sides — mTLS daemon (`HttpsMutualTls`)
 
@@ -139,3 +143,4 @@ independent `verified` entry is recorded (self-run checks are not independent ve
 [^program]: Program.cs — /api/hosts API, agent enrollment, and --agent mode
 [^cert-manager]: CryptoAndCertManager — internal PKI and mTLS certificate issuance
 [^client-ui]: App.tsx — Hosts & webhooks view and host form
+[^vault-doc]: VaultService — Built-in Secret Vault remote tmpfs sync and Dual-CA rollover (see /project/vault.md)

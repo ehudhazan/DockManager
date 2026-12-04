@@ -4,7 +4,7 @@ title: Stack constraints
 description: Binding dependency, build, container, port, and storage constraints for eh.DockManager, including the audited NuGet allowlist and banned packages.
 tags: [constraints, dependencies, build, security]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T08:45:30Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -151,19 +151,22 @@ build-time `HHmm` fallback. `docker-compose.yml` passes `BUILD_NUMBER: ${BUILD_N
 | Item | Value |
 |------|-------|
 | `443` | Public/LAN app portal, reverse proxy, and admin UI (TLS 1.2/1.3, HSTS) |
-| `8443` | Admin and mTLS API port |
+| `8443` | Admin and mTLS API port (plus SNI selector routing `vault.ehdm.internal` to `vault-server.pfx`) |
+| `8444` | Dedicated isolated Vault Tier 2 runtime mTLS/token pull API (`EHDM_VAULT_PORT`) backed by `/data/certs/vault-server.pfx` |
 | `80` | HTTP-to-HTTPS redirect |
-| `2376` | `--agent` mode: mTLS client-cert-validated Kestrel proxying to a remote Docker socket |
+| `2376` | `--agent` mode: mTLS client-cert-validated Kestrel proxying to a remote Docker socket and `/agent/secrets/*` RAM `tmpfs` sync |
 | Compose stacks | `/data/stacks/{stackName}/compose.yaml` and `.env` on disk (so manual `docker compose` stays compatible) |
 | Database | `/data/dockmanager.db` (SQLite, WAL mode) |
-| Vault key | `/data/.master.key` (AES-GCM 256-bit, `0600`); secrets referenced as `${VAULT:SECRET_NAME}` and injected in memory only |
-| PKI | `/data/certs/ca.pfx`, `/data/certs/ca.crt`, `/data/certs/tls.pfx`; ECDSA P-384 root CA, ECDSA P-256 leaf with hot-swapped certificate selector. Separate self-signed SAML signing certificates: `/data/certs/sp-signing.pfx` and `/data/certs/idp-signing.pfx` (see [SAML 2.0 SSO](/project/saml-sso.md)) |
+| Vault key & RAM secrets | `/data/.master.key` (`0600`) wraps `VaultKeyEnvelope` KEK (with per-version 256-bit DEKs for Vault secrets, optional `SealedMode`, and legacy `${VAULT:SECRET_NAME}` migration); Tier 1 mounts `/run/ehdm-secrets` (`EHDM_SECRETS_DIR` / `EHDM_HOST_SECRETS_DIR`, RAM `tmpfs`) -> `:ro` `/run/secrets` (see [Built-in Secret Vault](/project/vault.md)) |
+| PKI | `/data/certs/ca.pfx`, `/data/certs/ca.crt`, `/data/certs/tls.pfx`, isolated `/data/certs/vault-server.pfx`, and Dual-CA rollover files (`ca-bundle.pem`, `ca-prev.crt`, `ca-rotation.json`); ECDSA P-384 root CA, ECDSA P-256 leaf with hot-swapped certificate selector. Separate self-signed SAML signing certificates: `/data/certs/sp-signing.pfx` and `/data/certs/idp-signing.pfx` (see [SAML 2.0 SSO](/project/saml-sso.md)) |
 
 Listen ports are read from the environment, defaulting to the values above:
-`EHDM_HTTP_PORT` (80), `EHDM_PORTAL_PORT` (443), `EHDM_ADMIN_PORT` (8443); this lets the
-server run unprivileged for local development and smoke tests. The binary also accepts
-`--health-probe` (container healthcheck against `/api/system/health`, exit 0/1) and
-`--agent` (mTLS agent mode).
+`EHDM_HTTP_PORT` (80), `EHDM_PORTAL_PORT` (443), `EHDM_ADMIN_PORT` (8443),
+`EHDM_VAULT_PORT` (8444), and secret directories `EHDM_SECRETS_DIR` / `EHDM_HOST_SECRETS_DIR`
+(`/run/ehdm-secrets`); this lets the server run unprivileged for local development and smoke
+tests. The binary also accepts `--health-probe` (container healthcheck against
+`/api/system/health`, exit 0/1), `--agent` (mTLS agent mode), `--host-stat`,
+`--self-update`, and `--vault-exec` (Tier 3 container env-bridge entrypoint).
 
 # Notes
 

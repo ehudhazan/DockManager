@@ -1,26 +1,34 @@
 // File: src/eh.DockManager.Client/src/components/AiSettingsView.tsx
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
-import type { AiGuardrailsConfig, AiUsageSummary, LlmProviderInfo, ViewKey } from '../types';
-import { Callout, Field, formatNumber, PageHeader, Section, StatTile, Tabs, Toggle, type Notify } from '../ui';
+import type { AiGuardrailsConfig, AiToolDescriptor, AiUsageSummary, LlmProviderInfo, ViewKey } from '../types';
+import { Callout, classNames, Field, formatNumber, PageHeader, Section, StatTile, Tabs, Toggle, type Notify } from '../ui';
 import { AiUsagePanel } from './AiUsagePanel';
 import { LlmProvidersPanel } from './LlmProvidersPanel';
 
-const COMMON_RESTRICTABLE_TOOLS = [
-  { name: 'exec_command', label: 'exec_command (Container Shell)' },
-  { name: 'rollback_stack', label: 'rollback_stack (Stack Rollback)' },
-  { name: 'rollback_self_update', label: 'rollback_self_update (Self Rollback)' },
-  { name: 'restore_backup', label: 'restore_backup (System Restore)' },
-  { name: 'regenerate_certificate', label: 'regenerate_certificate (TLS Regen)' },
-  { name: 'signal_host_process', label: 'signal_host_process (Kill Process)' },
-  { name: 'prune_unused_images', label: 'prune_unused_images' },
-  { name: 'prune_volumes', label: 'prune_volumes' },
-  { name: 'remove_image', label: 'remove_image' },
-  { name: 'remove_volume', label: 'remove_volume' },
-  { name: 'remove_network', label: 'remove_network' },
-  { name: 'stack_action', label: 'stack_action (Up/Down/Restart)' }
+const COMMON_HIGH_IMPACT_TOOLS = [
+  'exec_command',
+  'rollback_stack',
+  'rollback_self_update',
+  'restore_backup',
+  'regenerate_certificate',
+  'signal_host_process',
+  'prune_unused_images',
+  'prune_volumes',
+  'remove_image',
+  'remove_volume',
+  'remove_network',
+  'stack_action'
 ];
+
+const FALLBACK_TOOLS: AiToolDescriptor[] = COMMON_HIGH_IMPACT_TOOLS.map((name) => ({
+  name,
+  resource: name.includes('stack') ? 'stack' : name.includes('exec') ? 'exec' : 'system',
+  action: name.includes('remove') || name.includes('prune') || name.includes('restore') ? 'delete' : 'write',
+  isDestructive: true,
+  description: 'High-impact control-plane operation'
+}));
 
 const DEFAULT_GUARDRAILS: AiGuardrailsConfig = {
   enabled: true,
@@ -55,23 +63,32 @@ export function AiSettingsView({
 }) {
   const [tab, setTab] = useState<'guardrails' | 'usage' | 'providers' | 'mcp'>('guardrails');
   const [guardrails, setGuardrails] = useState<AiGuardrailsConfig>(DEFAULT_GUARDRAILS);
+  const [savedSnapshot, setSavedSnapshot] = useState<string>(JSON.stringify(DEFAULT_GUARDRAILS));
   const [providers, setProviders] = useState<LlmProviderInfo[]>([]);
   const [usageSummary, setUsageSummary] = useState<AiUsageSummary | null>(null);
+  const [toolCatalog, setToolCatalog] = useState<AiToolDescriptor[]>(FALLBACK_TOOLS);
+  const [toolFilter, setToolFilter] = useState<'highImpact' | 'all' | 'blocked'>('highImpact');
+  const [toolSearch, setToolSearch] = useState('');
   const [customBlockedTool, setCustomBlockedTool] = useState('');
+  const [createProviderSignal, setCreateProviderSignal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [g, p, u] = await Promise.all([
+      const [g, p, u, t] = await Promise.all([
         api.aiGuardrails(),
         api.aiProviders(),
-        api.aiUsage({ days: 30, limit: 1 }).catch(() => null)
+        api.aiUsage({ days: 30, limit: 1 }).catch(() => null),
+        api.aiTools().catch(() => FALLBACK_TOOLS)
       ]);
-      setGuardrails({ ...DEFAULT_GUARDRAILS, ...g, blockedTools: g.blockedTools ?? [] });
+      const normalized = { ...DEFAULT_GUARDRAILS, ...g, blockedTools: g.blockedTools ?? [] };
+      setGuardrails(normalized);
+      setSavedSnapshot(JSON.stringify(normalized));
       setProviders(p ?? []);
       setUsageSummary(u?.summary ?? null);
+      if (t && t.length > 0) setToolCatalog(t);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -82,6 +99,11 @@ export function AiSettingsView({
   useEffect(() => {
     void load();
   }, [load]);
+
+  const hasUnsavedChanges = useMemo(
+    () => JSON.stringify(guardrails) !== savedSnapshot,
+    [guardrails, savedSnapshot]
+  );
 
   const toggleBlockedTool = (toolName: string) => {
     setGuardrails((prev) => {
@@ -110,7 +132,9 @@ export function AiSettingsView({
     setSaving(true);
     try {
       const saved = await api.saveAiGuardrails(guardrails);
-      setGuardrails({ ...DEFAULT_GUARDRAILS, ...saved, blockedTools: saved.blockedTools ?? [] });
+      const normalized = { ...DEFAULT_GUARDRAILS, ...saved, blockedTools: saved.blockedTools ?? [] };
+      setGuardrails(normalized);
+      setSavedSnapshot(JSON.stringify(normalized));
       notify('AI guardrails & limitations saved (audited).', 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
@@ -119,9 +143,27 @@ export function AiSettingsView({
     }
   };
 
+  const filteredTools = useMemo(() => {
+    const blockedSet = new Set(guardrails.blockedTools.map((t) => t.toLowerCase()));
+    const highImpactSet = new Set(COMMON_HIGH_IMPACT_TOOLS.map((t) => t.toLowerCase()));
+    const q = toolSearch.trim().toLowerCase();
+
+    return toolCatalog.filter((tool) => {
+      if (toolFilter === 'blocked' && !blockedSet.has(tool.name.toLowerCase())) return false;
+      if (toolFilter === 'highImpact' && !tool.isDestructive && !highImpactSet.has(tool.name.toLowerCase())) return false;
+      if (!q) return true;
+      return `${tool.name} ${tool.resource} ${tool.action} ${tool.description}`.toLowerCase().includes(q);
+    });
+  }, [toolCatalog, toolFilter, toolSearch, guardrails.blockedTools]);
+
+  const openAddProvider = () => {
+    setTab('providers');
+    setCreateProviderSignal((n) => n + 1);
+  };
+
   const activeProviders = providers.filter((p) => p.enabled).length;
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://dock.lan';
-  const claudeSnippet = JSON.stringify(
+  const mcpClientSnippet = JSON.stringify(
     {
       mcpServers: {
         dockmanager: {
@@ -142,11 +184,14 @@ export function AiSettingsView({
         title="AI Settings, Limitations & Guardrails"
         icon="sparkles"
         subtitle="Control organization-wide LLM safety guardrails, secret redaction, tool caps, BYOK model providers, and MCP client access."
-        info="Every AI Copilot call enforces these server-side limits regardless of model prompts: master switch, RBAC role gating, read-only lock, destructive tool blocks, TOTP step-up, secret redaction, and hard step/character caps."
+        info="Every AI Assistant call enforces these server-side limits regardless of model prompts: master switch, RBAC role gating, read-only lock, destructive tool blocks, TOTP step-up, secret redaction, and hard step/character caps."
         actions={
           <>
-            <button type="button" className="btn-primary text-xs" onClick={() => onOpenAi()}>
-              <Icon name="bot" className="h-4 w-4" /> Open AI Copilot
+            <button type="button" className="btn-primary text-xs" onClick={openAddProvider}>
+              <Icon name="plus" className="h-4 w-4" /> Add Provider
+            </button>
+            <button type="button" className="btn-ghost text-xs" onClick={() => onOpenAi()}>
+              <Icon name="bot" className="h-4 w-4" /> Open AI Assistant
             </button>
             <button type="button" className="btn-ghost text-xs" onClick={() => void load()}>
               <Icon name="refreshCw" className="h-4 w-4" /> Refresh
@@ -157,18 +202,19 @@ export function AiSettingsView({
 
       <div className="grid sm:grid-cols-2 lg:grid-cols-4">
         <StatTile
-          label="AI Copilot Status"
+          label="AI Assistant Status"
           value={!guardrails.enabled ? 'Disabled' : guardrails.readOnlyMode ? 'Read-Only' : 'Active'}
           icon={!guardrails.enabled ? 'ban' : 'bot'}
           tone={!guardrails.enabled ? 'bad' : guardrails.readOnlyMode ? 'warn' : 'ok'}
           hint={guardrails.allowNonAdminUsers ? 'Admins & authorized Viewers' : 'Admins only'}
+          onClick={() => setTab('guardrails')}
           compact
         />
         <StatTile
           label="Connected Providers"
           value={`${activeProviders} / ${providers.length}`}
           icon="plug"
-          hint="AES-256-GCM encrypted keys"
+          hint="Click to manage or add providers"
           onClick={() => setTab('providers')}
           compact
         />
@@ -190,6 +236,7 @@ export function AiSettingsView({
           icon="shieldCheck"
           tone={guardrails.redactSecretsInPrompts ? 'ok' : 'warn'}
           hint={`${guardrails.maxToolStepsCap} steps · ${guardrails.maxOutputTokensPerCall.toLocaleString()} out tok`}
+          onClick={() => setTab('guardrails')}
           compact
         />
       </div>
@@ -212,6 +259,19 @@ export function AiSettingsView({
 
       {tab === 'guardrails' && (
         <form onSubmit={saveGuardrails} className="space-y-4">
+          {!loading && providers.length === 0 && (
+            <Callout tone="info" title="No LLM provider configured yet">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Connect Anthropic, OpenAI, Google Gemini, OpenRouter, Amazon Bedrock, Ollama, or LiteLLM to enable the built-in AI Assistant.
+                </span>
+                <button type="button" onClick={openAddProvider} className="btn-primary px-2.5 py-1 text-xs">
+                  <Icon name="plus" className="h-3.5 w-3.5" /> Add LLM Provider
+                </button>
+              </div>
+            </Callout>
+          )}
+
           <Section
             title="Execution Safety & Access Guardrails"
             description="Server-enforced boundaries evaluated before calling any external/local LLM and before running or queuing MCP tools."
@@ -222,7 +282,7 @@ export function AiSettingsView({
               <div className="grid gap-3 md:grid-cols-2">
                 <label className="flex items-start justify-between gap-3 rounded-xl border border-ink-800 bg-ink-900/50 p-3">
                   <div>
-                    <div className="text-xs font-semibold text-slate-100">Enable AI Copilot (Master Switch)</div>
+                    <div className="text-xs font-semibold text-slate-100">Enable AI Assistant (Master Switch)</div>
                     <div className="text-[11px] text-slate-400">
                       Turn off to block all chat completions server-wide while keeping provider config intact.
                     </div>
@@ -230,7 +290,7 @@ export function AiSettingsView({
                   <Toggle
                     checked={guardrails.enabled}
                     onChange={(v) => setGuardrails({ ...guardrails, enabled: v })}
-                    label="Enable AI Copilot"
+                    label="Enable AI Assistant"
                   />
                 </label>
 
@@ -324,7 +384,7 @@ export function AiSettingsView({
                       <Icon name="lock" className="h-3.5 w-3.5" /> Cloud Metadata SSRF Block
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      Mandatory hardware protection: 169.254.x.x, link-local, and metadata.google.internal URLs are always blocked.
+                      Mandatory protection: 169.254.x.x, link-local, and metadata.google.internal URLs are always blocked.
                     </div>
                   </div>
                   <span className="badge border border-emerald-700/60 bg-emerald-950/60 text-emerald-300">Always On</span>
@@ -453,13 +513,51 @@ export function AiSettingsView({
 
           <Section
             title="Tool Blocklist & Organization System Policy"
-            description="Explicitly deny individual MCP tools to the built-in AI assistant and append mandatory org compliance instructions."
+            description="Search and block individual MCP tools from the built-in AI Assistant and append mandatory org compliance instructions."
           >
-            <div className="space-y-4">
-              <div>
-                <div className="mb-2 text-xs font-medium text-slate-300">Quick-block high-impact tools</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {COMMON_RESTRICTABLE_TOOLS.map((tool) => {
+            <div className="space-y-3">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="inline-flex flex-wrap gap-1 rounded-lg border border-ink-800 bg-ink-950/60 p-1 text-xs">
+                  {(
+                    [
+                      { id: 'highImpact', label: 'High-Impact' },
+                      { id: 'all', label: `All Tools (${toolCatalog.length})` },
+                      { id: 'blocked', label: `Blocked (${guardrails.blockedTools.length})` }
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setToolFilter(opt.id)}
+                      className={classNames(
+                        'rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors',
+                        toolFilter === opt.id
+                          ? 'bg-accent-muted text-accent-soft'
+                          : 'text-slate-400 hover:text-slate-200'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative min-w-0 sm:w-64">
+                  <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    className="input pl-8 text-xs"
+                    placeholder="Search MCP tools…"
+                    value={toolSearch}
+                    onChange={(e) => setToolSearch(e.target.value)}
+                    aria-label="Search MCP tools"
+                  />
+                </div>
+              </div>
+
+              <div className="max-h-60 space-y-1 overflow-y-auto rounded-xl border border-ink-800 bg-ink-950/50 p-2">
+                {filteredTools.length === 0 ? (
+                  <div className="py-4 text-center text-xs text-slate-400">No tools match the selected filter.</div>
+                ) : (
+                  filteredTools.map((tool) => {
                     const blocked = guardrails.blockedTools.some(
                       (t) => t.toLowerCase() === tool.name.toLowerCase()
                     );
@@ -468,24 +566,43 @@ export function AiSettingsView({
                         key={tool.name}
                         type="button"
                         onClick={() => toggleBlockedTool(tool.name)}
-                        className={
+                        className={classNames(
+                          'flex w-full items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors',
                           blocked
-                            ? 'inline-flex max-w-full items-center gap-1 rounded-lg border border-red-800/70 bg-red-950/50 px-2.5 py-1 text-left text-xs font-medium text-red-200 break-words'
-                            : 'inline-flex max-w-full items-center gap-1 rounded-lg border border-ink-700 bg-ink-900/60 px-2.5 py-1 text-left text-xs text-slate-300 break-words hover:bg-ink-800'
-                        }
+                            ? 'border-red-800/70 bg-red-950/45 text-red-100'
+                            : 'border-ink-800/60 bg-ink-900/50 text-slate-200 hover:border-ink-700 hover:bg-ink-900'
+                        )}
                       >
-                        <Icon name={blocked ? 'ban' : 'check'} className="h-3 w-3" />
-                        {tool.label}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Icon name={blocked ? 'ban' : 'check'} className={classNames('h-3.5 w-3.5 shrink-0', blocked ? 'text-red-300' : 'text-emerald-400')} />
+                            <code className="font-mono text-[11px] font-semibold">{tool.name}</code>
+                            <span className="rounded bg-ink-950/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                              {tool.resource}:{tool.action}
+                            </span>
+                            {tool.isDestructive && (
+                              <span className="rounded border border-amber-800/60 bg-amber-950/40 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                destructive
+                              </span>
+                            )}
+                          </div>
+                          {tool.description && (
+                            <div className="mt-0.5 line-clamp-1 text-[11px] text-slate-400">{tool.description}</div>
+                          )}
+                        </div>
+                        <span className="shrink-0 text-[10px] font-medium uppercase">
+                          {blocked ? 'Blocked' : 'Allowed'}
+                        </span>
                       </button>
                     );
-                  })}
-                </div>
+                  })
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   className="input min-w-[14rem] flex-1 font-mono text-xs"
-                  placeholder="Block another MCP tool name (e.g. pull_image)…"
+                  placeholder="Block another MCP tool name manually (e.g. pull_image)…"
                   value={customBlockedTool}
                   onChange={(e) => setCustomBlockedTool(e.target.value)}
                   onKeyDown={(e) => {
@@ -524,7 +641,7 @@ export function AiSettingsView({
 
               <Field
                 label="Organization System Policy Instructions (optional, max 2,000 chars)"
-                hint="Appended to the AI Copilot system prompt across every chat turn."
+                hint="Appended to the AI Assistant system prompt across every chat turn."
               >
                 <textarea
                   rows={3}
@@ -541,11 +658,14 @@ export function AiSettingsView({
                 />
               </Field>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-3">
                 <button type="submit" disabled={saving} className="btn-primary text-xs">
                   <Icon name="check" className="h-4 w-4" />
                   {saving ? 'Saving guardrails…' : 'Save Guardrails & Limitations'}
                 </button>
+                {hasUnsavedChanges && (
+                  <span className="text-[11px] text-amber-300">Unsaved changes</span>
+                )}
               </div>
             </div>
           </Section>
@@ -554,7 +674,14 @@ export function AiSettingsView({
 
       {tab === 'usage' && <AiUsagePanel notify={notify} onOpenGuardrails={() => setTab('guardrails')} />}
 
-      {tab === 'providers' && <LlmProvidersPanel notify={notify} showMcpSnippet={false} />}
+      {tab === 'providers' && (
+        <LlmProvidersPanel
+          notify={notify}
+          showMcpSnippet={false}
+          createSignal={createProviderSignal}
+          onProvidersChanged={setProviders}
+        />
+      )}
 
       {tab === 'mcp' && (
         <div className="space-y-4">
@@ -564,12 +691,12 @@ export function AiSettingsView({
           >
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
               <pre className="min-w-0 w-full max-w-full flex-1 overflow-x-auto rounded-xl border border-ink-700 bg-ink-950/75 p-3 font-mono text-[11px] text-slate-200">
-                {claudeSnippet}
+                {mcpClientSnippet}
               </pre>
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(claudeSnippet);
+                  void navigator.clipboard?.writeText(mcpClientSnippet);
                   notify('MCP client config copied to clipboard.', 'success');
                 }}
                 className="btn-ghost shrink-0 text-xs"

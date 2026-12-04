@@ -1273,6 +1273,7 @@ export function YamlEditor({
   value,
   onChange,
   serverIssues = [],
+  vaultSecretNames,
   validate,
   className,
   ariaLabel = 'Compose YAML',
@@ -1281,6 +1282,7 @@ export function YamlEditor({
   value: string;
   onChange: (value: string) => void;
   serverIssues?: YamlIssue[];
+  vaultSecretNames?: string[];
   validate?: (value: string) => void;
   className?: string;
   ariaLabel?: string;
@@ -1294,7 +1296,7 @@ export function YamlEditor({
   const [selected, setSelected] = useState(0);
   const [popupTop, setPopupTop] = useState(YAML_PAD_TOP);
 
-  const suggestion = useMemo(() => suggest(value, caret), [value, caret]);
+  const suggestion = useMemo(() => suggest(value, caret, { vaultSecretNames }), [value, caret, vaultSecretNames]);
   const issues = useMemo(() => {
     const seen = new Set<string>();
     const all: YamlIssue[] = [];
@@ -1429,7 +1431,7 @@ export function YamlEditor({
     const el = ref.current;
     const position = el?.selectionStart ?? next.length;
     setCaret(position);
-    const next0 = suggest(next, position);
+    const next0 = suggest(next, position, { vaultSecretNames });
     setOpen((forced || (next0.auto && next0.prefix.length >= 1)) && next0.items.length > 0);
     setSelected(0);
   };

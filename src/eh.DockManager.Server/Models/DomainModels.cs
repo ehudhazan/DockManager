@@ -17,6 +17,10 @@ public static class EhConstants
     public static readonly string CertsDir = Path.Combine(DataDir, "certs");
     public static readonly string MasterKeyPath = Path.Combine(DataDir, ".master.key");
     public static readonly string KeysDir = Path.Combine(DataDir, "keys");
+    public static readonly string SecretsDir =
+        Environment.GetEnvironmentVariable("EHDM_SECRETS_DIR") is { Length: > 0 } sdir ? sdir : "/run/ehdm-secrets";
+    public static readonly string HostSecretsDir =
+        Environment.GetEnvironmentVariable("EHDM_HOST_SECRETS_DIR") is { Length: > 0 } hsdir ? hsdir : SecretsDir;
     public const string ActorLabel = "eh.dockmanager.actor";
     public const string ActorDetailLabel = "eh.dockmanager.actor_detail";
     public const string ConfigHashLabel = "eh.dockmanager.config_hash";
@@ -82,7 +86,8 @@ public enum ActorKind
     Mcp = 1,
     Updater = 2,
     Cli = 3,
-    System = 4
+    System = 4,
+    Container = 5
 }
 
 /// <summary>Webhook destination flavour.</summary>
@@ -761,3 +766,288 @@ public interface IEventNotifier
     Task NotifyAsync(string eventType, string title, string message, CancellationToken ct = default);
     Task NotifyAsync(string eventType, string title, string message, object? payload, CancellationToken ct = default);
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Built-in Secret Vault models & DTOs
+// ──────────────────────────────────────────────────────────────────────────────
+
+public enum VaultSecretKind
+{
+    Text = 0,
+    File = 1,
+    KeyValue = 2,
+    Template = 3
+}
+
+public enum VaultDeliveryTier
+{
+    Mount = 0,
+    PullApi = 1,
+    EnvBridge = 2
+}
+
+public enum VaultRotationHook
+{
+    None = 0,
+    Sighup = 1,
+    Sigusr1 = 2,
+    Restart = 3,
+    Recreate = 4
+}
+
+public enum VaultLeaseAuthType
+{
+    MtlsCert = 0,
+    WrappedToken = 1,
+    LeaseToken = 2
+}
+
+public enum VaultBackupConflictMode
+{
+    SkipExisting = 0,
+    OverwriteAsNewVersion = 1,
+    ReplaceAll = 2
+}
+
+public sealed class VaultKeyEnvelope
+{
+    public long Id { get; set; }
+    public string KekId { get; set; } = string.Empty;
+    public string Algorithm { get; set; } = "AES-256-GCM";
+    public bool SealedMode { get; set; }
+    [JsonIgnore] public string WrappedKek { get; set; } = string.Empty;
+    [JsonIgnore] public string? PassphraseSalt { get; set; }
+    [JsonIgnore] public string? PassphraseVerifier { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? RotatedAt { get; set; }
+}
+
+public sealed class VaultSecret
+{
+    public long Id { get; set; }
+    public string Scope { get; set; } = "global"; // "global" | "stack"
+    public string? StackName { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public VaultSecretKind Kind { get; set; } = VaultSecretKind.Text;
+    public string? Description { get; set; }
+    public string TagsJson { get; set; } = "[]";
+    public int CurrentVersion { get; set; } = 1;
+    public DateTimeOffset? ExpiresAt { get; set; }
+    public int? RotationIntervalDays { get; set; }
+    public DateTimeOffset? LastRotatedAt { get; set; }
+    public VaultRotationHook DefaultHook { get; set; } = VaultRotationHook.None;
+    public string? CreatedBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class VaultSecretVersion
+{
+    public long Id { get; set; }
+    public long SecretId { get; set; }
+    public int Version { get; set; }
+    [JsonIgnore] public string WrappedDek { get; set; } = string.Empty;
+    [JsonIgnore] public string EncryptedValue { get; set; } = string.Empty;
+    public string ValueSha256 { get; set; } = string.Empty;
+    public int ByteLength { get; set; }
+    public string? ChangeNote { get; set; }
+    public string? CreatedBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class VaultBinding
+{
+    public long Id { get; set; }
+    public long SecretId { get; set; }
+    public string StackName { get; set; } = string.Empty;
+    public string ServiceName { get; set; } = string.Empty;
+    public VaultDeliveryTier DeliveryTier { get; set; } = VaultDeliveryTier.Mount;
+    public string TargetPath { get; set; } = string.Empty;
+    public string? EnvVarName { get; set; }
+    public string FileMode { get; set; } = "0400";
+    public string? Uid { get; set; }
+    public string? Gid { get; set; }
+    public VaultRotationHook RotationHook { get; set; } = VaultRotationHook.None;
+    public int SyncedVersion { get; set; }
+    public DateTimeOffset? LastSyncedAt { get; set; }
+    public long? LastHostId { get; set; }
+}
+
+public sealed class VaultLease
+{
+    public string Id { get; set; } = string.Empty;
+    public string StackName { get; set; } = string.Empty;
+    public string ServiceName { get; set; } = string.Empty;
+    public string? ContainerId { get; set; }
+    public VaultLeaseAuthType AuthType { get; set; } = VaultLeaseAuthType.MtlsCert;
+    [JsonIgnore] public string? TokenHash { get; set; }
+    public string? CertSerial { get; set; }
+    public bool WrapConsumed { get; set; }
+    public string AllowedSecretIdsJson { get; set; } = "[]";
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? RevokedAt { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? LastAccessedAt { get; set; }
+    public long AccessCount { get; set; }
+}
+
+public sealed record VaultBindingSummaryDto(
+    long Id,
+    long SecretId,
+    string StackName,
+    string ServiceName,
+    VaultDeliveryTier DeliveryTier,
+    string TargetPath,
+    string? EnvVarName,
+    string FileMode,
+    string? Uid,
+    string? Gid,
+    VaultRotationHook RotationHook,
+    int SyncedVersion,
+    int CurrentVersion,
+    bool Drifted,
+    DateTimeOffset? LastSyncedAt,
+    long? LastHostId);
+
+public sealed record VaultSecretSummaryDto(
+    long Id,
+    string Scope,
+    string? StackName,
+    string Name,
+    VaultSecretKind Kind,
+    string? Description,
+    List<string> Tags,
+    int CurrentVersion,
+    string ValueSha256Prefix,
+    int ByteLength,
+    DateTimeOffset? ExpiresAt,
+    int? RotationIntervalDays,
+    DateTimeOffset? LastRotatedAt,
+    VaultRotationHook DefaultHook,
+    string? CreatedBy,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    int BindingCount,
+    int DriftedBindingCount,
+    bool IsExpired,
+    bool IsExpiringSoon,
+    bool IsRotationDue);
+
+public sealed record VaultSecretVersionDto(
+    long Id,
+    int Version,
+    string ValueSha256Prefix,
+    int ByteLength,
+    string? ChangeNote,
+    string? CreatedBy,
+    DateTimeOffset CreatedAt,
+    bool IsCurrent);
+
+public sealed record VaultSecretDetailDto(
+    VaultSecretSummaryDto Summary,
+    List<VaultSecretVersionDto> Versions,
+    List<VaultBindingSummaryDto> Bindings);
+
+public sealed record VaultCertInspectionDto(
+    bool IsCertificate,
+    string? Subject,
+    string? Issuer,
+    DateTimeOffset? NotBefore,
+    DateTimeOffset? NotAfter,
+    List<string> Sans,
+    string? Thumbprint);
+
+public sealed record VaultContentValidationDto(
+    bool Valid,
+    List<string> Errors,
+    List<string> Warnings,
+    List<string> TemplateReferences,
+    VaultCertInspectionDto? Certificate);
+
+public sealed record VaultGenerateRequest(
+    string Kind,
+    int? Length = null,
+    bool IncludeSymbols = true);
+
+public sealed record VaultGenerateResult(
+    string Kind,
+    string Value,
+    string? PublicKey);
+
+public sealed record VaultRevealResult(
+    long SecretId,
+    string Name,
+    string Scope,
+    string? StackName,
+    int Version,
+    VaultSecretKind Kind,
+    string Value,
+    VaultCertInspectionDto? Certificate);
+
+public sealed record VaultLeaseDto(
+    string Id,
+    string StackName,
+    string ServiceName,
+    string? ContainerId,
+    VaultLeaseAuthType AuthType,
+    string? CertSerial,
+    bool WrapConsumed,
+    List<long> AllowedSecretIds,
+    DateTimeOffset ExpiresAt,
+    DateTimeOffset? RevokedAt,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? LastAccessedAt,
+    long AccessCount,
+    bool IsActive);
+
+public sealed record VaultCaRotationStatusDto(
+    string CurrentCaSubject,
+    string CurrentCaThumbprint,
+    string CurrentCaSerial,
+    DateTimeOffset CurrentCaNotAfter,
+    bool DualCaActive,
+    string? PreviousCaThumbprint,
+    string? PreviousCaSerial,
+    DateTimeOffset? GraceExpiresAt);
+
+public sealed record VaultSettingsDto(
+    bool Kv2CompatEnabled,
+    int FetchAuditCoalesceSeconds,
+    bool RequireTotpForReveal,
+    bool WebhookOnReveal,
+    bool WebhookOnFetchDenied,
+    bool WebhookOnBackupExport,
+    bool WebhookOnDelete,
+    bool WebhookOnExpiring);
+
+public sealed record VaultStatusDto(
+    bool Sealed,
+    bool SealedMode,
+    string KekId,
+    string Algorithm,
+    DateTimeOffset? KekCreatedAt,
+    DateTimeOffset? KekRotatedAt,
+    int TotalSecrets,
+    int GlobalSecrets,
+    int StackSecrets,
+    int ActiveBindings,
+    int DriftedBindings,
+    int ExpiredSecrets,
+    int ExpiringSoonSecrets,
+    int ActiveLeases,
+    string SecretsDir,
+    string HostSecretsDir,
+    bool SecretsDirWritable,
+    bool SecretsDirIsRamBacked,
+    int VaultPort,
+    eh.DockManager.Server.Security.ServerCertificateInfo VaultTlsCertificate,
+    VaultCaRotationStatusDto CaStatus,
+    VaultSettingsDto Settings);
+
+public sealed record VaultSyncResult(
+    bool Success,
+    string StackName,
+    int MaterializedServices,
+    int SyncedBindings,
+    List<string> HooksExecuted,
+    List<string> Warnings);

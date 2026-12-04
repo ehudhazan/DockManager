@@ -161,6 +161,8 @@ public sealed class McpScopes
     private static bool MatchesAction(string granted, string requested)
     {
         if (granted == "*" || granted == requested) return true;
+        // Security invariant: `reveal`, `delete`, and `backup` are NEVER implied by `list`/`read`/`write`.
+        if (requested is "reveal" or "delete" or "backup") return false;
         return requested switch
         {
             "list" => granted is "read" or "write",
@@ -181,7 +183,7 @@ public sealed class McpScopes
     private static readonly string[] CanonicalResources =
     {
         "stack", "container", "exec", "image", "volume", "network",
-        "registry", "host", "cluster", "webhook", "portal", "user", "system", "audit", "convert"
+        "registry", "host", "cluster", "webhook", "portal", "user", "system", "audit", "convert", "vault"
     };
 
     /// <summary>Computes the effective intersection of two scope sets (used to cap AI tool permissions by both user RBAC and provider policy).</summary>
@@ -195,8 +197,11 @@ public sealed class McpScopes
         var parts = new List<string>();
         foreach (var res in CanonicalResources)
         {
+            var candidateActions = res == "vault"
+                ? new[] { "list", "read", "reveal", "write", "delete", "backup" }
+                : new[] { "list", "read", "write", "delete" };
             var actions = new List<string>();
-            foreach (var act in new[] { "list", "read", "write", "delete" })
+            foreach (var act in candidateActions)
             {
                 if (a.AllowsResourceAction(res, act) && b.AllowsResourceAction(res, act))
                     actions.Add(act);
@@ -362,6 +367,13 @@ public sealed class McpServer
         var resource = access.Resource;
         var action = access.Action;
         var target = access.TargetArg is null ? null : Arg(access.TargetArg);
+        // Hard-block MCP & AI access to plaintext secret reveal and Vault key/archive backups, even for '*:*' keys.
+        if (IsVaultActionBlockedForMcp(resource, action))
+        {
+            return Error(idNode, -32003,
+                $"Security policy forbids MCP/AI agents from executing 'vault:{action}', even with '*:*' keys.");
+        }
+
         // container_action can also remove a container; that needs the independent `delete` grant.
         if (toolName == "container_action" && string.Equals(Arg("action"), "remove", StringComparison.OrdinalIgnoreCase))
             action = "delete";
@@ -691,6 +703,44 @@ public sealed class McpServer
                     return TextResult(idNode, new K8sConverter().ToYaml(doc));
                 }
                 return TextResult(idNode, new K8sConverter().ToYaml(_parser.Parse(yaml, "converted")));
+            }
+
+            // ── Vault (strictly metadata-only & sync; never plaintext) ──────
+            case "list_vault_secrets":
+            {
+                var vaultSvc = OptionalService<Security.VaultService>();
+                if (vaultSvc is null) return Error(idNode, -32603, "Vault service is unavailable.");
+                var scopeFilter = Arg("scope");
+                var stackFilter = Arg("stack");
+                var healthFilter = Arg("health");
+                var list = await vaultSvc.ListSecretsAsync(
+                    string.IsNullOrWhiteSpace(scopeFilter) ? null : scopeFilter,
+                    string.IsNullOrWhiteSpace(stackFilter) ? null : stackFilter,
+                    null,
+                    string.IsNullOrWhiteSpace(healthFilter) ? null : healthFilter,
+                    Arg("query"),
+                    ct).ConfigureAwait(false);
+                if (scopes.TargetLimited("vault"))
+                {
+                    list = list.Where(s =>
+                    {
+                        var t = Security.RbacService.VaultTarget(s.Scope, s.StackName, s.Name);
+                        return scopes.Allows("vault", "list", t);
+                    }).ToList();
+                }
+                return TextResult(idNode, JsonSerializer.Serialize(list));
+            }
+
+            case "sync_stack_secrets":
+            {
+                var vaultSvc = OptionalService<Security.VaultService>();
+                if (vaultSvc is null) return Error(idNode, -32603, "Vault service is unavailable.");
+                var stack = Arg("stack");
+                if (string.IsNullOrWhiteSpace(stack))
+                    return Error(idNode, -32602, "Argument 'stack' is required.");
+                var res = await vaultSvc.SyncStackAsync(stack, ActorKind.Mcp, key.Name, requestedHostId,
+                    runHooks: true, ct: ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(res));
             }
 
             // ── Containers ───────────────────────────────────────────────────
@@ -3948,6 +3998,11 @@ public sealed class McpServer
         ["error"] = new JsonObject { ["code"] = code, ["message"] = message }
     };
 
+    public static bool IsVaultActionBlockedForMcp(string resource, string action)
+        => string.Equals(resource, "vault", StringComparison.OrdinalIgnoreCase)
+           && (string.Equals(action, "reveal", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(action, "backup", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Resource + required action for each tool, and which argument names the resource instance.</summary>
     private sealed record ToolAccess(string Resource, string Action, string? TargetArg);
 
@@ -4107,7 +4162,9 @@ public sealed class McpServer
         ["list_update_history"] = new("audit", "read", null),
         ["get_recommendations"] = new("system", "read", null),
         ["list_rbac_roles"] = new("user", "list", null),
-        ["list_rbac_teams"] = new("user", "list", null)
+        ["list_rbac_teams"] = new("user", "list", null),
+        ["list_vault_secrets"] = new("vault", "list", null),
+        ["sync_stack_secrets"] = new("vault", "write", "stack")
     };
 
     /// <summary>Looks up a tool's effective resource and action for policy/UI confirmation checks.</summary>
@@ -4307,7 +4364,9 @@ public sealed class McpServer
             ("list_update_history", Tool("list_update_history", "Query unified update/rollback/prune audit history across stacks, DockManager self-update, and containers.", new JsonObject { ["targetKind"] = Str("stack | self | container (optional)"), ["targetName"] = Str("Target name (optional)"), ["eventKind"] = Str("check | update | rollback | prune (optional)"), ["limit"] = Num("Max entries (1-200, default 100)") }, Req())),
             ("get_recommendations", Tool("get_recommendations", "Return contextual security, reliability, performance, and hygiene recommendations for a view or resource.", new JsonObject { ["view"] = Str("dashboard | monitor | stacks | containers | images | hosts | updates | security | users | settings | portal (optional)"), ["hostId"] = Num("Docker host id (optional)"), ["target"] = Str("Optional stack or container name") }, Req())),
             ("list_rbac_roles", Tool("list_rbac_roles", "List built-in and custom RBAC roles and their scope sets.", new JsonObject(), Req())),
-            ("list_rbac_teams", Tool("list_rbac_teams", "List enterprise teams, assigned roles, external SSO group mappings, and member user IDs.", new JsonObject(), Req()))
+            ("list_rbac_teams", Tool("list_rbac_teams", "List enterprise teams, assigned roles, external SSO group mappings, and member user IDs.", new JsonObject(), Req())),
+            ("list_vault_secrets", Tool("list_vault_secrets", "List Vault secret metadata, scopes, bindings, drift status, and expiry (never plaintext values).", new JsonObject { ["scope"] = Str("global | stack (optional)"), ["stack"] = Str("Stack name filter (optional)"), ["health"] = Str("drifted | expiring | expired | unused (optional)"), ["query"] = Str("Search text (optional)") }, Req())),
+            ("sync_stack_secrets", Tool("sync_stack_secrets", "Re-materialize bound Vault secrets to a stack's RAM /run/secrets tmpfs and run configured post-rotation hooks.", new JsonObject { ["stack"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)") }, Req("stack")))
         };
 
         var permitted = new JsonArray();

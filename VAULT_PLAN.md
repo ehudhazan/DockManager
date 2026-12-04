@@ -1,8 +1,8 @@
 # DockManager — Built-in Secret Vault Implementation Plan
 
-**Status:** draft — ready for phased execution  
+**Status:** completed — all 7 phases (`V1.1`–`V7.7`) implemented and verified  
 **Scope:** Replace plaintext container environment-variable secret injection (`${VAULT:NAME}` and raw `.env` / `environment:` secrets) with a full-featured, built-in Secret Vault using RAM-backed file mounts (`/run/secrets`), an internal-CA-isolated mTLS/token pull API, a legacy `--vault-exec` bridge, one-click stack env-to-vault migration (new & existing stacks), a dedicated `#vault` management page, enterprise RBAC roles, comprehensive audit logging, full certificate/key-change resilience, and portable Vault-only + full-system backup/restore.  
-**Constraint:** **Zero new NuGet packages** — strictly obeys [`okf/project/stack-constraints.md`](okf/project/stack-constraints.md). Reuses `CryptoVault` (AES-256-GCM), `CertificateManager` (ECDSA P-384 Root CA + P-256 leaf/client certs), Kestrel port `8443`, `SqliteWalStore`, `RbacService`, `McpScopes`, `AuditLogEnricher`, `SystemBackupService`, `StackRebootStartWorker`, and `EhAgent` (`--agent`).
+**Constraint:** **Zero new NuGet packages** — strictly obeys [`okf/project/stack-constraints.md`](okf/project/stack-constraints.md). Reuses `CryptoVault` (AES-256-GCM), `CertificateManager` (ECDSA P-384 Root CA + P-256 leaf/client certs), Kestrel port `8443` + dedicated isolated Vault listener `8444`, `SqliteWalStore`, `RbacService`, `McpScopes`, `AuditLogEnricher`, `SystemBackupService`, `StackRebootStartWorker`, and `EhAgent` (`--agent`).
 
 ---
 
@@ -10,13 +10,13 @@
 
 | Phase | Title | Status | Tasks | Effort |
 |---|---|---|---|---|
-| Phase 1 | Vault Core, Envelope Crypto & SQLite Schema | `[ ]` pending | `V1.1` – `V1.5` | M |
-| Phase 2 | 3-Tier Container Delivery (`tmpfs` `/run/secrets`, Pull API, `--vault-exec`) & Compose/K8s | `[ ]` pending | `V2.1` – `V2.7` | L |
-| Phase 3 | One-Click Stack Env-to-Vault Migration (New & Existing Stacks) | `[ ]` pending | `V3.1` – `V3.4` | M |
-| Phase 4 | Dedicated `#vault` UI Page & Compose YAML Autocomplete | `[ ]` pending | `V4.1` – `V4.5` | M |
-| Phase 5 | Enterprise RBAC Roles (`vault:*`), Scoped Reveal & Guardrails | `[ ]` pending | `V5.1` – `V5.4` | S |
-| Phase 6 | Full Operation Audit Logging & Webhook Alerts | `[ ]` pending | `V6.1` – `V6.4` | S |
-| Phase 7 | Certificate/Key Resilience, Portable Backup/Restore & Regression Tests | `[ ]` pending | `V7.1` – `V7.7` | M |
+| Phase 1 | Vault Core, Envelope Crypto & SQLite Schema | `[x]` done | `V1.1` – `V1.5` | M |
+| Phase 2 | 3-Tier Container Delivery (`tmpfs` `/run/secrets`, Pull API, `--vault-exec`) & Compose/K8s | `[x]` done | `V2.1` – `V2.7` | L |
+| Phase 3 | One-Click Stack Env-to-Vault Migration (New & Existing Stacks) | `[x]` done | `V3.1` – `V3.4` | M |
+| Phase 4 | Dedicated `#vault` UI Page & Compose YAML Autocomplete | `[x]` done | `V4.1` – `V4.5` | M |
+| Phase 5 | Enterprise RBAC Roles (`vault:*`), Scoped Reveal & Guardrails | `[x]` done | `V5.1` – `V5.4` | S |
+| Phase 6 | Full Operation Audit Logging & Webhook Alerts | `[x]` done | `V6.1` – `V6.4` | S |
+| Phase 7 | Certificate/Key Resilience, Portable Backup/Restore & Regression Tests | `[x]` done | `V7.1` – `V7.7` | M |
 
 Status legend: `[ ]` pending · `[~]` in progress · `[x]` done · `[-]` skipped/blocked  
 Effort bands: **S** ≤ 1 day · **M** 2–3 days · **L** 4–5 days

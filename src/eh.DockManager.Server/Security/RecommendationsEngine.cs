@@ -21,6 +21,7 @@ public sealed class RecommendationsEngine
     private readonly HostMetricsCollector _hostMetrics;
     private readonly SelfUpdateService _selfUpdate;
     private readonly CertificateManager _certs;
+    private readonly VaultService? _vaultService;
     private readonly ConcurrentDictionary<string, (DateTimeOffset Expires, List<RecommendationItem> Items)> _cache = new();
 
     private static readonly Regex SecretEnvRegex = new(
@@ -33,7 +34,8 @@ public sealed class RecommendationsEngine
         DockerClientFactory docker,
         HostMetricsCollector hostMetrics,
         SelfUpdateService selfUpdate,
-        CertificateManager certs)
+        CertificateManager certs,
+        VaultService? vaultService = null)
     {
         _store = store;
         _compose = compose;
@@ -41,6 +43,7 @@ public sealed class RecommendationsEngine
         _hostMetrics = hostMetrics;
         _selfUpdate = selfUpdate;
         _certs = certs;
+        _vaultService = vaultService;
     }
 
     public async Task<List<RecommendationItem>> GetRecommendationsAsync(
@@ -73,6 +76,9 @@ public sealed class RecommendationsEngine
 
             if (normView is "settings" or "portal")
                 await EvaluateSettingsSignalsAsync(items, t).ConfigureAwait(false);
+
+            if (normView is "vault" or "dashboard" or "security" or "stacks")
+                await EvaluateVaultSignalsAsync(normView, items, t).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
         catch { }
@@ -247,9 +253,25 @@ public sealed class RecommendationsEngine
                 items.Add(new RecommendationItem(
                     $"stk.plain-secrets.{stackName}", view, stackName, "warn", "security",
                     $"Plaintext secret-like env vars in '{stackName}': {string.Join(", ", plainSecrets.Take(3))}",
-                    "Move credentials into the encrypted Vault and reference them with ${VAULT:KEY_NAME}.",
+                    "Use Move Env Vars to Vault to mount credentials securely under RAM /run/secrets instead of Config.Env.",
                     "Open Stacks", "stacks",
                     $"Show how to migrate plaintext credentials in stack '{stackName}' to DockManager Vault secrets."));
+            }
+
+            var legacyVaultVars = doc.Services.Values
+                .SelectMany(s => s.Environment)
+                .Where(kv => kv.Value.StartsWith("${VAULT:", StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Key)
+                .Distinct()
+                .ToList();
+            if (legacyVaultVars.Count > 0)
+            {
+                items.Add(new RecommendationItem(
+                    $"stk.legacy-vault-env.{stackName}", view, stackName, "info", "security",
+                    $"Legacy ${{VAULT:...}} env injection in '{stackName}': {string.Join(", ", legacyVaultVars.Take(3))}",
+                    "Upgrade to /run/secrets file mounts (*_FILE or --vault-exec) so plaintext never appears in docker inspect Env.",
+                    "Open Stacks", "stacks",
+                    $"Upgrade legacy ${{VAULT:...}} variables in '{stackName}' to Compose secrets mounts."));
             }
         }
     }
@@ -416,6 +438,69 @@ public sealed class RecommendationsEngine
                 "Audit retention policy using default (90 days)",
                 "Configure explicit compliance retention days under Display & Compliance settings.",
                 "Settings", "settings",
+                null));
+        }
+    }
+
+    private async Task EvaluateVaultSignalsAsync(string view, List<RecommendationItem> items, CancellationToken ct)
+    {
+        if (_vaultService is null) return;
+        if (_vaultService.IsSealed)
+        {
+            items.Add(new RecommendationItem(
+                "vault.sealed", view, null, "critical", "security",
+                "Secret Vault is currently sealed",
+                "Unseal the Vault with your passphrase so secret-bound stacks can deploy and synchronize RAM secrets.",
+                "Open Vault", "vault",
+                null));
+            return;
+        }
+
+        var secrets = await _vaultService.ListSecretsAsync(ct: ct).ConfigureAwait(false);
+        var drifted = secrets.Where(s => s.DriftedBindingCount > 0).ToList();
+        if (drifted.Count > 0)
+        {
+            items.Add(new RecommendationItem(
+                "vault.drifted-bindings", view, null, "warn", "security",
+                $"{drifted.Count} Vault secret(s) have drifted container bindings",
+                $"Secrets ({string.Join(", ", drifted.Take(3).Select(s => s.Name))}) were rotated after the last container sync.",
+                "Open Vault", "vault",
+                "List Vault secrets with drifted bindings and explain which stacks should be synced."));
+        }
+
+        var expired = secrets.Where(s => s.IsExpired).ToList();
+        if (expired.Count > 0)
+        {
+            items.Add(new RecommendationItem(
+                "vault.expired-secrets", view, null, "critical", "security",
+                $"{expired.Count} expired Vault secret(s)",
+                $"Rotate expired secrets: {string.Join(", ", expired.Take(3).Select(s => s.Name))}.",
+                "Open Vault", "vault",
+                null));
+        }
+        else
+        {
+            var soon = secrets.Where(s => s.IsExpiringSoon || s.IsRotationDue).ToList();
+            if (soon.Count > 0)
+            {
+                items.Add(new RecommendationItem(
+                    "vault.expiring-secrets", view, null, "warn", "security",
+                    $"{soon.Count} Vault secret(s) expiring or due for rotation",
+                    $"Review rotation schedule for: {string.Join(", ", soon.Take(3).Select(s => s.Name))}.",
+                    "Open Vault", "vault",
+                    null));
+            }
+        }
+
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-30);
+        var unusedOld = secrets.Where(s => s.BindingCount == 0 && s.CreatedAt <= cutoff).ToList();
+        if (unusedOld.Count > 0)
+        {
+            items.Add(new RecommendationItem(
+                "vault.unused-secrets", view, null, "info", "hygiene",
+                $"{unusedOld.Count} unused Vault secret(s) older than 30 days",
+                $"Unbound secrets: {string.Join(", ", unusedOld.Take(3).Select(s => s.Name))}. Verify whether they can be archived or removed.",
+                "Open Vault", "vault",
                 null));
         }
     }

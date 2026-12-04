@@ -5,7 +5,24 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#06080d" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('ehdm.theme') || 'dark';
+          var d = localStorage.getItem('ehdm.density') || 'compact';
+          var eff = t === 'system'
+            ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+            : (t === 'light' ? 'light' : 'dark');
+          var root = document.documentElement;
+          root.classList.remove('dark', 'light');
+          root.classList.add(eff);
+          root.setAttribute('data-density', d === 'comfortable' ? 'comfortable' : 'compact');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', eff === 'light' ? '#f8fafc' : '#06080d');
+        } catch (e) {}
+      })();
+    </script>
     <title>eh.DockManager</title>
     <meta name="description" content="eh.DockManager — home-server and enterprise container/cluster control plane with a port-443 app portal, Docker and Kubernetes management, auto-updates and an MCP server." />
     <meta name="robots" content="noindex, nofollow" />

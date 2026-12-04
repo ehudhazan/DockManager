@@ -10,6 +10,10 @@ export interface SessionUser {
   role?: Role;
   provider?: string;
   amr?: string;
+  sessionId?: string;
+  customRole?: string | null;
+  teams?: string[];
+  effectiveScopes?: string;
   totpEnabled?: boolean;
   stepUpExpiresAt?: string | null;
 }
@@ -107,6 +111,15 @@ export interface WeeklyScheduleSlot {
   time: string; // HH:mm
 }
 
+export interface SelfRollbackImageInfo {
+  imageId: string;
+  repoTag?: string | null;
+  version?: string | null;
+  createdAt: string;
+  sizeBytes: number;
+  isCurrent: boolean;
+}
+
 export interface SelfUpdateStatus {
   supported: boolean;
   unsupportedReason?: string | null;
@@ -122,8 +135,14 @@ export interface SelfUpdateStatus {
   dailyTime: string;
   schedule: WeeklyScheduleSlot[];
   pruneOldImages: boolean;
+  keepRollbackImages: number;
   lastCheckedAt?: string | null;
+  lastUpdateFound?: boolean | null;
   lastUpdatedAt?: string | null;
+  lastRollbackAt?: string | null;
+  lastPreviousImageDeleted?: boolean | null;
+  lastPreviousImageDeletedAt?: string | null;
+  lastPreviousImageId?: string | null;
   lastError?: string | null;
 }
 
@@ -135,15 +154,74 @@ export interface StackSummary {
   autoUpdateIntervalMinutes: number;
   autoUpdateSchedule?: WeeklyScheduleSlot[] | null;
   pruneOldImages: boolean;
+  keepRollbackImages: number;
   rollbackOnFailure: boolean;
   startDelayAfterRebootSeconds?: number;
   lastDeployedAt?: string | null;
+  lastUpdateCheckAt?: string | null;
+  lastUpdateFound?: boolean | null;
   lastUpdatedAt?: string | null;
+  lastRollbackAt?: string | null;
+  lastPreviousImageDeleted?: boolean | null;
+  lastPreviousImageDeletedAt?: string | null;
+  lastPreviousImageId?: string | null;
   updateCount: number;
   rollbackCount: number;
   lastError?: string | null;
   hasContainerIssues?: boolean;
   containerIssueSummary?: string | null;
+}
+
+export interface StackServiceUpdateCheck {
+  serviceName: string;
+  containerName: string;
+  image?: string | null;
+  currentImageId?: string | null;
+  latestImageId?: string | null;
+  updateAvailable: boolean;
+  error?: string | null;
+}
+
+export interface StackUpdateCheckResult {
+  stackName: string;
+  checkedAt: string;
+  updateAvailable: boolean;
+  services: StackServiceUpdateCheck[];
+  error?: string | null;
+}
+
+export interface RetainedImageInfo {
+  imageId: string;
+  imageRef: string;
+  containerName: string;
+  capturedAt: string;
+  isCurrent: boolean;
+}
+
+export interface UpdateHistoryEntry {
+  id: number;
+  targetKind: 'stack' | 'self' | 'container' | string;
+  targetName: string;
+  hostId?: number | null;
+  eventKind: 'check' | 'apply' | 'rollback' | 'prune' | string;
+  checkedAt?: string | null;
+  updateAvailable?: boolean | null;
+  appliedAt?: string | null;
+  rolledBackAt?: string | null;
+  previousImageRef?: string | null;
+  previousImageId?: string | null;
+  newImageRef?: string | null;
+  newImageId?: string | null;
+  previousImageDeleted: boolean;
+  previousImageDeletedAt?: string | null;
+  deletedImagesJson?: string | null;
+  keptRollbackImagesJson?: string | null;
+  success: boolean;
+  outcome: string;
+  detail?: string | null;
+  actor: string;
+  actorDetail?: string | null;
+  createdAt: string;
 }
 
 export interface DockerContainerSummary {
@@ -227,9 +305,12 @@ export interface UserInfo {
   provider: string;
   approved: boolean;
   disabled: boolean;
+  customRoleId?: number | null;
+  teamIds?: number[];
   totpEnabled: boolean;
   createdAt: string;
   lastLoginAt?: string | null;
+  passkeys?: number;
 }
 
 export interface McpKeyInfo {
@@ -251,6 +332,23 @@ export interface AuditLogEntry {
   detail?: string | null;
   success: boolean;
   timestamp: string;
+  category?: string;
+  title?: string;
+  explanation?: string;
+  severity?: 'info' | 'warning' | 'critical' | string;
+}
+
+export interface AuditQueryResponse {
+  total: number;
+  offset: number;
+  limit: number;
+  items: AuditLogEntry[];
+  facets: {
+    total: number;
+    failures: number;
+    byActor: Record<string, number>;
+  };
+  categories: string[];
 }
 
 export interface PasskeyInfo {
@@ -346,6 +444,9 @@ export interface SystemSettings {
   portalDomainSource: string;
   portalDomainFromEnv: string;
   lanIp: string;
+  auditRetentionDays?: number;
+  defaultTheme?: 'dark' | 'light' | 'system';
+  defaultDensity?: 'compact' | 'comfortable';
   dataDirectory: string;
   version: string;
   certificate: CertificateInfo;
@@ -744,3 +845,134 @@ export type ViewKey =
   | 'security'
   | 'updates'
   | 'settings';
+
+export interface RecommendationItem {
+  id: string;
+  view: string;
+  target?: string | null;
+  severity: 'critical' | 'warning' | 'info' | string;
+  category: string;
+  title: string;
+  detail: string;
+  actionLabel?: string | null;
+  actionView?: ViewKey | string | null;
+  aiPrompt?: string | null;
+}
+
+export interface UserSessionInfo {
+  sessionId: string;
+  userId?: number;
+  username: string;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  authMethod: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  revokedAt?: string | null;
+  current?: boolean;
+}
+
+export interface CustomRoleInfo {
+  id: number;
+  name: string;
+  description: string;
+  scopes: string;
+  isBuiltIn: boolean;
+  createdAt: string;
+}
+
+export interface TeamInfo {
+  id: number;
+  name: string;
+  description: string;
+  roleId?: number | null;
+  scopes: string;
+  externalGroup?: string | null;
+  createdAt: string;
+  memberIds: number[];
+}
+
+export type LlmProviderKind = 'OpenAI' | 'Anthropic' | 'Gemini' | 'OpenRouter' | 'LiteLLM' | 'Ollama' | 'Bedrock';
+
+export interface LlmProviderInfo {
+  id: number;
+  name: string;
+  kind: LlmProviderKind | string;
+  baseUrl?: string | null;
+  model: string;
+  region?: string | null;
+  accessKeyId?: string | null;
+  hasApiKey?: boolean;
+  hasSecretKey?: boolean;
+  hasSessionToken?: boolean;
+  isDefault: boolean;
+  enabled: boolean;
+  allowToolExecution: boolean;
+  mcpScopeCap?: string;
+  maxToolSteps?: number;
+  createdAt?: string;
+  updatedAt?: string | null;
+}
+
+export interface AiPageContext {
+  view: string;
+  hostId?: number | null;
+  clusterId?: number | null;
+  selectedStack?: string | null;
+  selectedContainer?: string | null;
+  selectedApp?: string | null;
+  monitorTab?: string | null;
+  clientSummary?: string | null;
+}
+
+export interface AiInputMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AiToolTraceItem {
+  name: string;
+  argumentsJson: string;
+  isError: boolean;
+  approvedByUser: boolean;
+  outputPreview: string;
+}
+
+export interface AiPendingToolCall {
+  token: string;
+  toolName: string;
+  resource: string;
+  action: string;
+  isDestructive: boolean;
+  argumentsJson: string;
+  summary: string;
+}
+
+export interface AiChatResponse {
+  ok: boolean;
+  reply?: string | null;
+  providerName?: string | null;
+  model?: string | null;
+  toolTrace: AiToolTraceItem[];
+  pendingToolCall?: AiPendingToolCall | null;
+  error?: string | null;
+}
+
+export interface AiProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  model?: string | null;
+  message: string;
+}
+
+export interface TerminalSessionCreateRequest {
+  kind: 'docker' | 'k8s';
+  containerId?: string;
+  hostId?: number | null;
+  clusterId?: number;
+  namespace?: string;
+  pod?: string;
+  container?: string;
+  cmd?: string;
+}

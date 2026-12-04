@@ -1,0 +1,424 @@
+// File: src/eh.DockManager.Client/src/components/AiAssistantDrawer.tsx
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api';
+import { Icon } from '../icons';
+import type {
+  AiInputMessage,
+  AiPageContext,
+  AiPendingToolCall,
+  AiToolTraceItem,
+  LlmProviderInfo,
+  ViewKey
+} from '../types';
+import { classNames, type Notify } from '../ui';
+
+interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  provider?: string | null;
+  model?: string | null;
+  toolTrace?: AiToolTraceItem[];
+  pendingToolCall?: AiPendingToolCall | null;
+  error?: string | null;
+}
+
+const CONTEXT_PROMPTS: Record<string, string[]> = {
+  monitor: [
+    'Summarize host bottlenecks and check if any alerts are firing.',
+    'Explain what each top KPI metric means on this host.'
+  ],
+  stacks: [
+    'Check if this stack has pending updates or retained rollback images.',
+    'Explain recent stack update and cleanup events.'
+  ],
+  containers: [
+    'Inspect this container status, resource limits, and recent errors.',
+    'Check if there are contextual recommendations for this container.'
+  ],
+  audit: [
+    'Summarize recent failures, rollbacks, and auto-updater events.',
+    'Explain who changed critical settings in the last 24 hours.'
+  ],
+  updates: [
+    'Check whether a DockManager update is available and list rollback snapshots.',
+    'Review recent self-update history and image retention.'
+  ],
+  security: [
+    'Audit enabled authentication, RBAC roles, and session posture.',
+    'Suggest enterprise hardening improvements for this instance.'
+  ]
+};
+
+export function AiAssistantDrawer({
+  open,
+  onClose,
+  context,
+  initialPrompt,
+  onConsumedInitialPrompt,
+  onNavigate,
+  notify
+}: {
+  open: boolean;
+  onClose: () => void;
+  context: AiPageContext;
+  initialPrompt?: string | null;
+  onConsumedInitialPrompt?: () => void;
+  onNavigate?: (view: ViewKey) => void;
+  notify: Notify;
+}) {
+  const [providers, setProviders] = useState<LlmProviderInfo[]>([]);
+  const [providerId, setProviderId] = useState<number | ''>('');
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  const loadProviders = useCallback(async () => {
+    try {
+      const list = await api.aiProviders();
+      setProviders(list.filter((p) => p.enabled));
+      const def = list.find((p) => p.enabled && p.isDefault) ?? list.find((p) => p.enabled);
+      if (def) setProviderId((prev) => (prev === '' ? def.id : prev));
+    } catch {
+      setProviders([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) void loadProviders();
+  }, [open, loadProviders]);
+
+  useEffect(() => {
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' });
+  }, [turns, busy]);
+
+  const sendMessage = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || busy) return;
+      const userTurn: ChatTurn = {
+        id: `${Date.now()}-u`,
+        role: 'user',
+        content: trimmed
+      };
+      const historyPayload: AiInputMessage[] = [...turns, userTurn]
+        .filter((t) => t.content.trim().length > 0)
+        .slice(-16)
+        .map((t) => ({ role: t.role, content: t.content }));
+
+      setTurns((prev) => [...prev, userTurn]);
+      setDraft('');
+      setBusy(true);
+      try {
+        const res = await api.aiChat({
+          providerId: providerId === '' ? null : Number(providerId),
+          messages: historyPayload,
+          context
+        });
+        setTurns((prev) => [
+          ...prev,
+          {
+            id: `${Date.now()}-a`,
+            role: 'assistant',
+            content: res.reply || res.error || '(empty reply)',
+            provider: res.providerName,
+            model: res.model,
+            toolTrace: res.toolTrace,
+            pendingToolCall: res.pendingToolCall,
+            error: res.ok ? null : res.error
+          }
+        ]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setTurns((prev) => [
+          ...prev,
+          { id: `${Date.now()}-e`, role: 'assistant', content: msg, error: msg }
+        ]);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, turns, providerId, context]
+  );
+
+  useEffect(() => {
+    if (open && initialPrompt) {
+      void sendMessage(initialPrompt);
+      onConsumedInitialPrompt?.();
+    }
+  }, [open, initialPrompt, sendMessage, onConsumedInitialPrompt]);
+
+  const handleConfirm = async (turnId: string, token: string, approved: boolean) => {
+    setConfirmBusy(true);
+    try {
+      const res = await api.aiConfirm(token, approved);
+      setTurns((prev) =>
+        prev.map((t) => (t.id === turnId ? { ...t, pendingToolCall: null } : t)).concat({
+          id: `${Date.now()}-confirm`,
+          role: 'assistant',
+          content: res.reply || res.error || (approved ? 'Executed action.' : 'Cancelled action.'),
+          provider: res.providerName,
+          model: res.model,
+          toolTrace: res.toolTrace,
+          pendingToolCall: res.pendingToolCall,
+          error: res.ok ? null : res.error
+        })
+      );
+      if (approved && res.ok) notify('AI-proposed MCP action completed.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const quickPrompts = useMemo(
+    () => CONTEXT_PROMPTS[context.view] ?? CONTEXT_PROMPTS.security,
+    [context.view]
+  );
+
+  if (!open) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[1px]">
+      <div className="flex h-full w-full max-w-[460px] flex-col border-l border-ink-700 bg-ink-950 shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between gap-2 border-b border-ink-700 bg-ink-900/90 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-accent-soft/40 bg-accent-muted/40 text-accent">
+              <Icon name="bot" className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="truncate text-sm font-semibold">DockManager AI Copilot</div>
+              <div className="truncate text-[11px] text-slate-400">
+                Contextual · Read tools auto-run · Writes require approval
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTurns([])}
+              className="btn-ghost px-2 py-1 text-xs"
+              title="Clear conversation"
+            >
+              Clear
+            </button>
+            <button type="button" onClick={onClose} aria-label="Close AI Assistant" className="btn-ghost p-1.5">
+              <Icon name="x" className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Active context + Provider selector */}
+        <div className="space-y-2 border-b border-ink-800 bg-ink-900/50 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="rounded bg-ink-800 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+              view:{context.view}
+            </span>
+            {context.selectedStack && (
+              <span className="rounded bg-ink-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                stack:{context.selectedStack}
+              </span>
+            )}
+            {context.selectedContainer && (
+              <span className="rounded bg-ink-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                container:{context.selectedContainer.slice(0, 12)}
+              </span>
+            )}
+            {context.monitorTab && (
+              <span className="rounded bg-ink-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                tab:{context.monitorTab}
+              </span>
+            )}
+          </div>
+          {providers.length > 0 && (
+            <div className="flex items-center gap-2">
+              <label className="text-[11px] text-slate-400">Model:</label>
+              <select
+                value={providerId}
+                onChange={(e) => setProviderId(e.target.value ? Number(e.target.value) : '')}
+                className="input flex-1 py-1 text-xs"
+              >
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.kind} · {p.model})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* Body */}
+        <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+          {providers.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-ink-700 bg-ink-900/50 p-4 text-center">
+              <Icon name="bot" className="mx-auto h-7 w-7 text-slate-400" />
+              <div className="mt-2 text-sm font-semibold text-slate-200">No LLM Provider Configured</div>
+              <p className="mt-1 text-xs text-slate-400">
+                Connect OpenAI, Anthropic, Gemini, OpenRouter, LiteLLM, Ollama, or Amazon Bedrock under Security → AI &amp; MCP Connections.
+              </p>
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onNavigate('security');
+                    onClose();
+                  }}
+                  className="btn-primary mt-3 text-xs"
+                >
+                  Open Security → AI Providers
+                </button>
+              )}
+            </div>
+          ) : turns.length === 0 ? (
+            <div className="space-y-3">
+              <p className="text-slate-400">
+                Ask anything about the current view. Read-only MCP tools are queried automatically; state-changing actions pause here for your explicit approval.
+              </p>
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Suggested for {context.view}
+                </div>
+                {quickPrompts.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => void sendMessage(q)}
+                    className="block w-full rounded-lg border border-ink-700 bg-ink-900/60 px-3 py-2 text-left text-xs text-slate-200 hover:border-accent-soft/60 hover:bg-ink-850"
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            turns.map((t) => (
+              <div key={t.id} className={classNames('flex flex-col gap-1.5', t.role === 'user' ? 'items-end' : 'items-start')}>
+                <div
+                  className={classNames(
+                    'max-w-[92%] rounded-xl border px-3 py-2 leading-relaxed whitespace-pre-wrap break-words',
+                    t.role === 'user'
+                      ? 'border-accent-soft/40 bg-accent-muted/35 text-slate-100'
+                      : t.error
+                        ? 'border-red-900/60 bg-red-950/40 text-red-200'
+                        : 'border-ink-700 bg-ink-900/80 text-slate-200'
+                  )}
+                >
+                  {t.content}
+                </div>
+
+                {t.toolTrace && t.toolTrace.length > 0 && (
+                  <details className="w-full max-w-[92%] rounded-lg border border-ink-700 bg-ink-900/50 px-2.5 py-1.5 text-[11px] text-slate-300">
+                    <summary className="cursor-pointer font-medium text-slate-400">
+                      MCP tools used ({t.toolTrace.length})
+                    </summary>
+                    <div className="mt-1.5 space-y-1.5">
+                      {t.toolTrace.map((call, idx) => (
+                        <div key={`${call.name}-${idx}`} className="rounded bg-ink-950/70 p-1.5 font-mono text-[10px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-accent">{call.name}</span>
+                            <span className={call.isError ? 'text-red-400' : 'text-emerald-400'}>
+                              {call.approvedByUser ? 'approved' : 'auto'} · {call.isError ? 'error' : 'ok'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-slate-400">{call.argumentsJson}</div>
+                          <div className="mt-0.5 line-clamp-2 text-slate-300">{call.outputPreview}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+
+                {t.pendingToolCall && (
+                  <div className="w-full max-w-[92%] rounded-xl border border-amber-700/70 bg-amber-950/40 p-3 text-xs text-amber-100">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <Icon name="alertTriangle" className="h-4 w-4 text-amber-300" />
+                      Confirm MCP Write Action: {t.pendingToolCall.toolName}
+                    </div>
+                    <p className="mt-1 text-[11px] opacity-90">{t.pendingToolCall.summary}</p>
+                    <pre className="mt-1.5 max-h-28 overflow-auto rounded bg-ink-950/70 p-2 font-mono text-[10px] text-slate-200">
+                      {t.pendingToolCall.argumentsJson}
+                    </pre>
+                    {t.pendingToolCall.isDestructive && (
+                      <div className="mt-1 text-[10px] font-medium text-amber-300">
+                        Destructive action: your TOTP step-up code will be prompted if 2FA is enabled.
+                      </div>
+                    )}
+                    <div className="mt-2.5 flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={confirmBusy}
+                        onClick={() => void handleConfirm(t.id, t.pendingToolCall!.token, true)}
+                        className="btn-primary px-2.5 py-1 text-xs"
+                      >
+                        Approve &amp; Run
+                      </button>
+                      <button
+                        type="button"
+                        disabled={confirmBusy}
+                        onClick={() => void handleConfirm(t.id, t.pendingToolCall!.token, false)}
+                        className="btn-ghost px-2.5 py-1 text-xs"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {t.provider && (
+                  <span className="px-1 text-[10px] text-slate-500">
+                    {t.provider} ({t.model})
+                  </span>
+                )}
+              </div>
+            ))
+          )}
+          {busy && (
+            <div className="flex items-center gap-2 text-xs text-slate-400">
+              <Icon name="refreshCw" className="h-3.5 w-3.5 animate-spin text-accent" />
+              Thinking &amp; querying context tools…
+            </div>
+          )}
+        </div>
+
+        {/* Input */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendMessage(draft);
+          }}
+          className="border-t border-ink-700 bg-ink-900/90 p-3"
+        >
+          <div className="flex items-end gap-2">
+            <textarea
+              rows={2}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void sendMessage(draft);
+                }
+              }}
+              placeholder={providers.length === 0 ? 'Configure an LLM provider first…' : 'Ask about this page, logs, containers, stacks, or security…'}
+              disabled={providers.length === 0 || busy}
+              className="input min-h-[42px] resize-none text-xs"
+            />
+            <button
+              type="submit"
+              disabled={providers.length === 0 || busy || !draft.trim()}
+              className="btn-primary h-[42px] shrink-0 px-3"
+              aria-label="Send message"
+            >
+              <Icon name="send" className="h-4 w-4" />
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

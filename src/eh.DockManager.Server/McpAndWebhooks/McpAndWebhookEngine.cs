@@ -177,6 +177,46 @@ public sealed class McpScopes
         return System.Text.RegularExpressions.Regex.IsMatch(target.ToLowerInvariant(), pattern,
             System.Text.RegularExpressions.RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100));
     }
+
+    private static readonly string[] CanonicalResources =
+    {
+        "stack", "container", "exec", "image", "volume", "network",
+        "registry", "host", "cluster", "webhook", "portal", "user", "system", "audit", "convert"
+    };
+
+    /// <summary>Computes the effective intersection of two scope sets (used to cap AI tool permissions by both user RBAC and provider policy).</summary>
+    public static string IntersectScopes(McpScopes a, McpScopes b)
+    {
+        if (a._grants.Any(g => g.Resource == "*" && g.Action == "*" && g.Target == "*"))
+            return b.Raw;
+        if (b._grants.Any(g => g.Resource == "*" && g.Action == "*" && g.Target == "*"))
+            return a.Raw;
+
+        var parts = new List<string>();
+        foreach (var res in CanonicalResources)
+        {
+            var actions = new List<string>();
+            foreach (var act in new[] { "list", "read", "write", "delete" })
+            {
+                if (a.AllowsResourceAction(res, act) && b.AllowsResourceAction(res, act))
+                    actions.Add(act);
+            }
+            if (actions.Count == 0) continue;
+            var aTargets = a._grants.Where(g => MatchesResource(g, res)).Select(g => g.Target).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var bTargets = b._grants.Where(g => MatchesResource(g, res)).Select(g => g.Target).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (aTargets.Contains("*") && bTargets.Contains("*"))
+            {
+                parts.Add($"{res}:{string.Join('+', actions)}");
+            }
+            else
+            {
+                var restricted = aTargets.Contains("*") ? bTargets : aTargets;
+                foreach (var t in restricted)
+                    parts.Add($"{res}:{string.Join('+', actions)}:{t}");
+            }
+        }
+        return string.Join(';', parts);
+    }
 }
 
 /// <summary>JSON-RPC 2.0 Streamable HTTP endpoint implementing the Model Context Protocol tools surface.</summary>
@@ -570,11 +610,69 @@ public sealed class McpServer
                     meta.AutoUpdateIntervalMinutes = ArgInt("intervalMinutes");
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("pruneOldImages", out _))
                     meta.PruneOldImages = ArgBool("pruneOldImages");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("keepRollbackImages", out _))
+                    meta.KeepRollbackImages = Math.Clamp(ArgInt("keepRollbackImages"), 0, 10);
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("rollbackOnFailure", out _))
                     meta.RollbackOnFailure = ArgBool("rollbackOnFailure");
+                if (meta.AutoUpdateEnabled && meta.ScheduleBaselineAt is null)
+                    meta.ScheduleBaselineAt = DateTimeOffset.UtcNow;
                 await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
-                await Audit("stack.autoupdate", name, meta.AutoUpdateEnabled ? "enabled" : "disabled");
-                return TextResult(idNode, $"Auto-update for '{name}' set to {meta.AutoUpdateEnabled}.");
+                await Audit("stack.autoupdate", name, meta.AutoUpdateEnabled ? $"enabled (keepRollback={meta.KeepRollbackImages})" : "disabled");
+                return TextResult(idNode, JsonSerializer.Serialize(new { saved = true, name, meta.AutoUpdateEnabled, meta.KeepRollbackImages }));
+            }
+
+            case "check_stack_updates":
+            {
+                var name = Arg("name");
+                if (string.IsNullOrWhiteSpace(name)) return Error(idNode, -32602, "name is required.");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
+                var check = await _compose.CheckUpdatesAsync(name, ActorKind.Mcp, key.Name, requestedHostId, ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(check), check.Error is not null);
+            }
+
+            case "get_stack_update_history":
+            {
+                var name = Arg("name");
+                if (string.IsNullOrWhiteSpace(name)) return Error(idNode, -32602, "name is required.");
+                var limit = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("limit", out _)
+                    ? Math.Clamp(ArgInt("limit"), 1, 200) : 50;
+                var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false);
+                var history = await _store.QueryUpdateHistoryAsync("stack", name, null, limit, ct).ConfigureAwait(false);
+                var rollbackImages = await _compose.GetRetainedRollbackImagesAsync(name, requestedHostId, ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(new { name, meta, rollbackImages, history }));
+            }
+
+            case "rollback_stack":
+            {
+                var name = Arg("name");
+                if (string.IsNullOrWhiteSpace(name)) return Error(idNode, -32602, "name is required.");
+                if (requestedHostId.HasValue)
+                {
+                    var (_, hostErr) = await ResolveDockerAsync(requestedHostId, ct).ConfigureAwait(false);
+                    if (hostErr is not null) return Error(idNode, -32602, hostErr);
+                }
+                var imageId = string.IsNullOrWhiteSpace(Arg("imageId")) ? null : Arg("imageId");
+                var serviceName = string.IsNullOrWhiteSpace(Arg("serviceName")) ? null : Arg("serviceName");
+                if (!ArgBool("confirm"))
+                {
+                    var available = await _compose.GetRetainedRollbackImagesAsync(name, requestedHostId, ct).ConfigureAwait(false);
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "rollback_stack",
+                        name,
+                        imageId,
+                        serviceName,
+                        availableRollbackImages = available,
+                        message = $"Dry run: pass confirm: true to roll back stack '{name}'."
+                    }));
+                }
+                var ok = await _compose.RollbackAsync(name, ct, requestedHostId, imageId, serviceName, ActorKind.Mcp, key.Name).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(new { ok, name, imageId, serviceName }), !ok);
             }
 
             // ── Converters ───────────────────────────────────────────────────
@@ -2470,6 +2568,8 @@ public sealed class McpServer
                 }
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("pruneOldImages", out _))
                     cfg.PruneOldImages = ArgBool("pruneOldImages");
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("keepRollbackImages", out _))
+                    cfg.KeepRollbackImages = Math.Clamp(ArgInt("keepRollbackImages"), 0, 10);
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("schedule", out var schedElem)
                     && schedElem.ValueKind == JsonValueKind.Array)
                 {
@@ -2477,10 +2577,10 @@ public sealed class McpServer
                         new JsonSerializerOptions(JsonSerializerDefaults.Web));
                     if (parsed is not null) cfg.Schedule = parsed;
                 }
-                if (cfg.Enabled && cfg.LastCheckedAt is null && (cfg.IntervalMinutes == 1440 || cfg.IntervalMinutes == 10080))
-                    cfg.LastCheckedAt = DateTimeOffset.UtcNow;
+                if (cfg.Enabled && cfg.ScheduleBaselineAt is null && (cfg.IntervalMinutes == 1440 || cfg.IntervalMinutes == 10080))
+                    cfg.ScheduleBaselineAt = DateTimeOffset.UtcNow;
                 await su.SaveConfigAsync(cfg, ct).ConfigureAwait(false);
-                await Audit("system.self_update.config", "eh-dockmanager", cfg.Enabled ? $"enabled ({cfg.IntervalMinutes}m)" : "disabled");
+                await Audit("system.self_update.config", "eh-dockmanager", cfg.Enabled ? $"enabled ({cfg.IntervalMinutes}m, keep={cfg.KeepRollbackImages})" : "disabled");
                 return TextResult(idNode, JsonSerializer.Serialize(await su.GetStatusAsync(CurrentBuildVersion(), ct).ConfigureAwait(false)));
             }
 
@@ -2488,7 +2588,7 @@ public sealed class McpServer
             {
                 var su = OptionalService<SelfUpdateService>();
                 if (su is null) return Error(idNode, -32603, "SelfUpdateService is unavailable.");
-                return TextResult(idNode, JsonSerializer.Serialize(await su.CheckAsync(CurrentBuildVersion(), ct).ConfigureAwait(false)));
+                return TextResult(idNode, JsonSerializer.Serialize(await su.CheckAsync(CurrentBuildVersion(), ct, ActorKind.Mcp, key.Name).ConfigureAwait(false)));
             }
 
             case "apply_self_update":
@@ -2496,10 +2596,83 @@ public sealed class McpServer
                 var su = OptionalService<SelfUpdateService>();
                 if (su is null) return Error(idNode, -32603, "SelfUpdateService is unavailable.");
                 var res = await su.ApplyUpdateAsync(CurrentBuildVersion(), ActorKind.Mcp, key.Name, ct).ConfigureAwait(false);
-                await Audit("system.self_update.apply", "eh-dockmanager", res.Message, res.Started);
                 return res.Started
                     ? TextResult(idNode, JsonSerializer.Serialize(res))
                     : Error(idNode, -32603, res.Message ?? "Self-update failed to start.");
+            }
+
+            case "get_self_update_history":
+            {
+                var su = OptionalService<SelfUpdateService>();
+                if (su is null) return Error(idNode, -32603, "SelfUpdateService is unavailable.");
+                var limit = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("limit", out _)
+                    ? Math.Clamp(ArgInt("limit"), 1, 200) : 50;
+                var history = await _store.QueryUpdateHistoryAsync("self", null, null, limit, ct).ConfigureAwait(false);
+                var rollbackImages = await su.GetRollbackImagesAsync(ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(new { history, rollbackImages }));
+            }
+
+            case "rollback_self_update":
+            {
+                var su = OptionalService<SelfUpdateService>();
+                if (su is null) return Error(idNode, -32603, "SelfUpdateService is unavailable.");
+                var imageId = Arg("imageId");
+                if (string.IsNullOrWhiteSpace(imageId)) return Error(idNode, -32602, "imageId is required.");
+                if (!ArgBool("confirm"))
+                {
+                    var available = await su.GetRollbackImagesAsync(ct).ConfigureAwait(false);
+                    return TextResult(idNode, JsonSerializer.Serialize(new
+                    {
+                        dryRun = true,
+                        action = "rollback_self_update",
+                        imageId,
+                        availableRollbackImages = available,
+                        message = $"Dry run: pass confirm: true to roll back DockManager to '{imageId}'."
+                    }));
+                }
+                var res = await su.RollbackAsync(imageId, CurrentBuildVersion(), ActorKind.Mcp, key.Name, ct).ConfigureAwait(false);
+                return res.Started
+                    ? TextResult(idNode, JsonSerializer.Serialize(res))
+                    : Error(idNode, -32603, res.Message);
+            }
+
+            case "list_update_history":
+            {
+                var targetKind = string.IsNullOrWhiteSpace(Arg("targetKind")) ? null : Arg("targetKind");
+                var targetName = string.IsNullOrWhiteSpace(Arg("targetName")) ? null : Arg("targetName");
+                var eventKind = string.IsNullOrWhiteSpace(Arg("eventKind")) ? null : Arg("eventKind");
+                var limit = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("limit", out _)
+                    ? Math.Clamp(ArgInt("limit"), 1, 200) : 100;
+                var items = await _store.QueryUpdateHistoryAsync(targetKind, targetName, eventKind, limit, ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(items));
+            }
+
+            case "get_recommendations":
+            {
+                var engine = OptionalService<Security.RecommendationsEngine>();
+                if (engine is null) return Error(idNode, -32603, "RecommendationsEngine is unavailable.");
+                var view = string.IsNullOrWhiteSpace(Arg("view")) ? "dashboard" : Arg("view");
+                var targetArg = string.IsNullOrWhiteSpace(Arg("target")) ? null : Arg("target");
+                var recs = await engine.GetRecommendationsAsync(view, requestedHostId, targetArg, ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(recs));
+            }
+
+            case "list_rbac_roles":
+            {
+                var roles = await _store.GetCustomRolesAsync(ct).ConfigureAwait(false);
+                return TextResult(idNode, JsonSerializer.Serialize(roles));
+            }
+
+            case "list_rbac_teams":
+            {
+                var teams = await _store.GetTeamsAsync(ct).ConfigureAwait(false);
+                var detailed = new List<object>(teams.Count);
+                foreach (var t in teams)
+                {
+                    var members = await _store.GetTeamMemberIdsAsync(t.Id, ct).ConfigureAwait(false);
+                    detailed.Add(new { t.Id, t.Name, t.Description, t.RoleId, t.Scopes, t.ExternalGroup, t.CreatedAt, memberIds = members });
+                }
+                return TextResult(idNode, JsonSerializer.Serialize(detailed));
             }
 
             case "get_oidc_provider":
@@ -3911,8 +4084,37 @@ public sealed class McpServer
         ["save_stack_secret"] = new("stack", "write", "name"),
         ["get_host_alerts"] = new("host", "read", null),
         ["list_pending_users"] = new("user", "list", null),
-        ["set_stack_settings"] = new("stack", "write", "name")
+        ["set_stack_settings"] = new("stack", "write", "name"),
+        ["check_stack_updates"] = new("stack", "read", "name"),
+        ["get_stack_update_history"] = new("stack", "read", "name"),
+        ["rollback_stack"] = new("stack", "write", "name"),
+        ["get_self_update_history"] = new("system", "read", null),
+        ["rollback_self_update"] = new("system", "write", null),
+        ["list_update_history"] = new("audit", "read", null),
+        ["get_recommendations"] = new("system", "read", null),
+        ["list_rbac_roles"] = new("user", "list", null),
+        ["list_rbac_teams"] = new("user", "list", null)
     };
+
+    /// <summary>Looks up a tool's effective resource and action for policy/UI confirmation checks.</summary>
+    public static bool TryGetToolPolicy(string toolName, JsonElement? args, out string resource, out string action)
+    {
+        if (!Access.TryGetValue(toolName, out var access))
+        {
+            resource = "";
+            action = "";
+            return false;
+        }
+        resource = access.Resource;
+        action = access.Action;
+        if (toolName == "container_action" && args is { ValueKind: JsonValueKind.Object } obj
+            && obj.TryGetProperty("action", out var actEl)
+            && string.Equals(actEl.GetString(), "remove", StringComparison.OrdinalIgnoreCase))
+        {
+            action = "delete";
+        }
+        return true;
+    }
 
     private static JsonArray ToolDefinitions(McpScopes scopes)
     {
@@ -3944,7 +4146,7 @@ public sealed class McpServer
             ("save_stack", Tool("save_stack", "Save a compose stack's YAML. Last-write-wins unless expectedRevision is provided (from get_stack); optional hostId targets a remote Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["yaml"] = Str("Compose YAML"), ["hostId"] = Num("Docker host id (optional)"), ["expectedRevision"] = Str("Optional revision hash from get_stack for optimistic concurrency") }, Req("name", "yaml"))),
             ("delete_stack", Tool("delete_stack", "Delete a compose stack and its files. Returns a dry-run preview unless confirm: true. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)"), ["confirm"] = Bool("Set true to execute deletion; omit or false for dry-run preview") }, Req("name"))),
             ("stack_action", Tool("stack_action", "Run a lifecycle action on a stack.", new JsonObject { ["name"] = Str("Stack name"), ["action"] = Str("start | stop | restart | down | update"), ["hostId"] = Num("Docker host id (optional; defaults to local host)") }, Req("name", "action"))),
-            ("set_stack_autoupdate", Tool("set_stack_autoupdate", "Configure per-stack auto-update.", new JsonObject { ["name"] = Str("Stack name"), ["enabled"] = Bool("Enabled"), ["intervalMinutes"] = Num("Check interval"), ["pruneOldImages"] = Bool("Prune old images"), ["rollbackOnFailure"] = Bool("Roll back on failure") }, Req("name"))),
+            ("set_stack_autoupdate", Tool("set_stack_autoupdate", "Configure per-stack auto-update.", new JsonObject { ["name"] = Str("Stack name"), ["enabled"] = Bool("Enabled"), ["intervalMinutes"] = Num("Check interval"), ["pruneOldImages"] = Bool("Prune old images"), ["keepRollbackImages"] = Num("Old images to retain for rollback (0-10, default 2)"), ["rollbackOnFailure"] = Bool("Roll back on failure") }, Req("name"))),
             ("convert_docker_run", Tool("convert_docker_run", "Convert a 'docker run' command line into a compose document.", new JsonObject { ["command"] = Str("The docker run command") }, Req("command"))),
             ("convert_compose_to_k8s", Tool("convert_compose_to_k8s", "Convert compose YAML (or a saved stack) into Kubernetes manifests.", new JsonObject { ["yaml"] = Str("Compose YAML"), ["stack"] = Str("Existing stack name (alternative to yaml)") }, Req())),
             ("list_containers", Tool("list_containers", "List containers on a Docker host (defaults to the local host; capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["hostId"] = Num("Docker host id (optional)"), ["filter"] = Str("Name/ID/image substring filter (optional)"), ["status"] = Str("Container state filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
@@ -4022,7 +4224,7 @@ public sealed class McpServer
             ("update_acme_settings", Tool("update_acme_settings", "Update Let's Encrypt ACME configuration (enabled, domain, email, useStaging, directoryUrl).", new JsonObject { ["enabled"] = Bool("Enabled"), ["domain"] = Str("Comma-separated domain(s)"), ["email"] = Str("Contact email"), ["useStaging"] = Bool("Use Let's Encrypt staging directory"), ["directoryUrl"] = Str("Custom ACME directory URL (optional)") }, Req())),
             ("issue_acme_certificate", Tool("issue_acme_certificate", "Trigger an immediate Let's Encrypt ACME http-01 certificate issuance for the configured domain(s).", new JsonObject(), Req())),
             ("get_self_update", Tool("get_self_update", "Read DockManager self-update configuration and update check status.", new JsonObject(), Req())),
-            ("update_self_update", Tool("update_self_update", "Configure DockManager self-update schedule and image pruning.", new JsonObject { ["enabled"] = Bool("Enabled"), ["intervalMinutes"] = Num("Check interval in minutes (1440=daily, 10080=weekly)"), ["dailyTime"] = Str("Daily HH:mm UTC/local"), ["pruneOldImages"] = Bool("Prune old images after update"), ["schedule"] = new JsonObject { ["type"] = "array", ["description"] = "Weekly schedule slots [{day, time}]" } }, Req())),
+            ("update_self_update", Tool("update_self_update", "Configure DockManager self-update schedule and image pruning.", new JsonObject { ["enabled"] = Bool("Enabled"), ["intervalMinutes"] = Num("Check interval in minutes (1440=daily, 10080=weekly)"), ["dailyTime"] = Str("Daily HH:mm UTC/local"), ["pruneOldImages"] = Bool("Prune old images after update"), ["keepRollbackImages"] = Num("Old DockManager images to retain for rollback (0-10, default 2)"), ["schedule"] = new JsonObject { ["type"] = "array", ["description"] = "Weekly schedule slots [{day, time}]" } }, Req())),
             ("check_self_update", Tool("check_self_update", "Check if a newer DockManager container image is available.", new JsonObject(), Req())),
             ("apply_self_update", Tool("apply_self_update", "Start a self-update of DockManager to the latest pulled image.", new JsonObject(), Req())),
             ("get_oidc_provider", Tool("get_oidc_provider", "Read OIDC provider configuration (never returns the client secret).", new JsonObject { ["provider"] = Str("Provider id (e.g. google, microsoft)") }, Req("provider"))),
@@ -4082,7 +4284,16 @@ public sealed class McpServer
             ("list_k8s_httproutes", Tool("list_k8s_httproutes", "List Gateway API HTTPRoutes in a namespace (capped at 500; supports filter, limit, cursor).", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace"), ["filter"] = Str("Name/namespace substring filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
             ("get_k8s_pod_logs", Tool("get_k8s_pod_logs", "Fetch recent logs from a pod.", new JsonObject { ["cluster"] = Str("Cluster name (optional)"), ["namespace"] = Str("Namespace"), ["pod"] = Str("Pod name"), ["container"] = Str("Container (optional)"), ["tail"] = Num("Lines") }, Req("pod"))),
             ("save_stack_secret", Tool("save_stack_secret", "Store an encrypted secret for stacks. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["secretName"] = Str("Secret name"), ["value"] = Str("Secret value"), ["hostId"] = Num("Docker host id (optional)") }, Req("name", "secretName", "value"))),
-            ("set_stack_settings", Tool("set_stack_settings", "Update per-stack settings such as startDelayAfterRebootSeconds (0-86400s). Accepts either top-level fields or a nested settings object.", new JsonObject { ["name"] = Str("Stack name"), ["startDelayAfterRebootSeconds"] = Num("Delay in seconds after host reboot before starting the stack (0-86400)"), ["settings"] = new JsonObject { ["type"] = "object", ["description"] = "Optional nested settings object { startDelayAfterRebootSeconds? }" } }, Req("name")))
+            ("set_stack_settings", Tool("set_stack_settings", "Update per-stack settings such as startDelayAfterRebootSeconds (0-86400s). Accepts either top-level fields or a nested settings object.", new JsonObject { ["name"] = Str("Stack name"), ["startDelayAfterRebootSeconds"] = Num("Delay in seconds after host reboot before starting the stack (0-86400)"), ["settings"] = new JsonObject { ["type"] = "object", ["description"] = "Optional nested settings object { startDelayAfterRebootSeconds? }" } }, Req("name"))),
+            ("check_stack_updates", Tool("check_stack_updates", "Check registries for newer images for a compose stack without restarting containers, recording check timestamp and audit log.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)") }, Req("name"))),
+            ("get_stack_update_history", Tool("get_stack_update_history", "Return structured update check/apply/rollback/image-deletion history and retained rollback images for a compose stack.", new JsonObject { ["name"] = Str("Stack name"), ["limit"] = Num("Max history entries (1-200, default 50)"), ["hostId"] = Num("Docker host id (optional)") }, Req("name"))),
+            ("rollback_stack", Tool("rollback_stack", "Roll back a compose stack to a retained previous image snapshot (dry-run preview unless confirm: true).", new JsonObject { ["name"] = Str("Stack name"), ["imageId"] = Str("Specific retained rollback image ID (optional; defaults to latest snapshot)"), ["serviceName"] = Str("Optional single service name"), ["confirm"] = Bool("Set true to execute rollback"), ["hostId"] = Num("Docker host id (optional)") }, Req("name"))),
+            ("get_self_update_history", Tool("get_self_update_history", "Return DockManager self-update history (checks, applies, rollbacks, image deletions) and retained rollback images.", new JsonObject { ["limit"] = Num("Max entries (1-200, default 50)") }, Req())),
+            ("rollback_self_update", Tool("rollback_self_update", "Roll back DockManager itself to a retained local image ID (dry-run unless confirm: true).", new JsonObject { ["imageId"] = Str("Target local DockManager image ID"), ["confirm"] = Bool("Set true to execute rollback") }, Req("imageId"))),
+            ("list_update_history", Tool("list_update_history", "Query unified update/rollback/prune audit history across stacks, DockManager self-update, and containers.", new JsonObject { ["targetKind"] = Str("stack | self | container (optional)"), ["targetName"] = Str("Target name (optional)"), ["eventKind"] = Str("check | update | rollback | prune (optional)"), ["limit"] = Num("Max entries (1-200, default 100)") }, Req())),
+            ("get_recommendations", Tool("get_recommendations", "Return contextual security, reliability, performance, and hygiene recommendations for a view or resource.", new JsonObject { ["view"] = Str("dashboard | monitor | stacks | containers | images | hosts | updates | security | users | settings | portal (optional)"), ["hostId"] = Num("Docker host id (optional)"), ["target"] = Str("Optional stack or container name") }, Req())),
+            ("list_rbac_roles", Tool("list_rbac_roles", "List built-in and custom RBAC roles and their scope sets.", new JsonObject(), Req())),
+            ("list_rbac_teams", Tool("list_rbac_teams", "List enterprise teams, assigned roles, external SSO group mappings, and member user IDs.", new JsonObject(), Req()))
         };
 
         var permitted = new JsonArray();

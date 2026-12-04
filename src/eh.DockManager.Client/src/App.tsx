@@ -1,14 +1,20 @@
 // File: src/eh.DockManager.Client/src/App.tsx
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { api, setStepUpHandler } from './api';
 import { Icon, type IconName } from './icons';
+import { useDensity, useTheme, type DensityMode, type ThemeMode } from './theme';
+import { UpdateTimeline } from './components/UpdateTimeline';
+import { RecommendationsBar } from './components/RecommendationsBar';
+import { LlmProvidersPanel } from './components/LlmProvidersPanel';
+import { MySessionsPanel, RbacManagementPanel } from './components/SessionAndRbacPanels';
 import {
   Callout,
   ConfirmButton,
+  DonutGauge,
   EmptyState,
   Field,
   InfoTip,
@@ -34,6 +40,7 @@ import {
   counterRate,
   formatBytes,
   formatDuration,
+  formatExactTimestamp,
   formatNumber,
   formatPercent,
   formatRate,
@@ -47,9 +54,11 @@ import { lintEnums, mergeIssues, type YamlIssue } from './yaml';
 import { downloadTextFile, exceededDragThreshold, formatPullEvent, getPortalOpenMeta, isSensitiveEnvKey, parseAnsiSegments } from './utils';
 import type {
   AcmeSettings,
+  AiPageContext,
   AuditLogEntry,
   CertificateInfo,
   ContainerNetworkHistory,
+  CustomRoleInfo,
   CveFinding,
   CveScanResult,
   DashboardContainerInfo,
@@ -57,6 +66,8 @@ import type {
   ExtendedContainerMetric,
   HealthInfo,
   NetworkSummary,
+  RetainedImageInfo,
+  SelfRollbackImageInfo,
   StackSecretMeta,
   StackStats,
   DockerContainerSummary,
@@ -81,13 +92,26 @@ import type {
   SelfUpdateStatus,
   SessionUser,
   StackSummary,
+  StackUpdateCheckResult,
   SystemInfo,
   SystemSettings,
   TarEntryInfo,
+  TerminalSessionCreateRequest,
+  UpdateHistoryEntry,
   UserInfo,
   ViewKey,
   WebhookInfo
 } from './types';
+
+const AiAssistantDrawer = lazy(() =>
+  import('./components/AiAssistantDrawer').then((m) => ({ default: m.AiAssistantDrawer }))
+);
+
+interface AuditFilterRequest {
+  target?: string;
+  category?: string;
+  tab?: 'audit' | 'updates';
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Navigation model
@@ -207,6 +231,13 @@ export default function App() {
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [eventsOpen, setEventsOpen] = useState(false);
+  const [serverDefaults, setServerDefaults] = useState<{ theme?: ThemeMode; density?: DensityMode }>({});
+  const { mode: themeMode, setMode: setThemeMode, cycleMode: cycleThemeMode } = useTheme(serverDefaults.theme);
+  const { density, toggleDensity } = useDensity(serverDefaults.density);
+  const [sidebarCollapsed, setSidebarCollapsed] = usePersistentState<boolean>('ehdm.sidebar.collapsed', false);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState<string | null>(null);
+  const [auditFilterRequest, setAuditFilterRequest] = useState<AuditFilterRequest | null>(null);
 
   // ── Server connection + version watch ───────────────────────────────────────
   // Polls the anonymous health endpoint: a failed poll raises the "disconnected" banner,
@@ -342,8 +373,14 @@ export default function App() {
         setCommandOpen((open) => !open);
         return;
       }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'j') {
+        event.preventDefault();
+        setAiOpen((open) => !open);
+        return;
+      }
       if (event.key === 'Escape') {
         setCommandOpen(false);
+        setAiOpen(false);
         return;
       }
       if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -365,6 +402,9 @@ export default function App() {
   useEffect(() => {
     if (!isAdmin) return;
     api.hosts().then(setHosts).catch(() => setHosts([]));
+    api.systemSettings()
+      .then((s) => setServerDefaults({ theme: s.defaultTheme, density: s.defaultDensity }))
+      .catch(() => undefined);
   }, [isAdmin]);
 
   const openTerminal = useCallback<OpenTerminal>((title, url) => {
@@ -386,6 +426,26 @@ export default function App() {
     setView('stacks');
   }, []);
 
+  const openAskAi = useCallback((prompt?: string) => {
+    setAiPrompt(prompt ?? null);
+    setAiOpen(true);
+  }, []);
+
+  const openAuditWithFilter = useCallback((opts?: AuditFilterRequest) => {
+    setAuditFilterRequest(opts ?? null);
+    setView('audit');
+  }, []);
+
+  const aiContext = useMemo<AiPageContext>(
+    () => ({
+      view,
+      hostId: activeHost ?? null,
+      selectedStack: requestedStack ?? undefined,
+      selectedContainer: inspector?.id ?? undefined
+    }),
+    [view, activeHost, requestedStack, inspector?.id]
+  );
+
   const logout = useCallback(async () => {
     await api.logout();
     await refreshSession();
@@ -396,7 +456,15 @@ export default function App() {
 
   return (
     <div className="flex min-h-[100dvh] bg-ink-950 text-slate-100">
-      <Sidebar view={view} setView={setView} nav={visibleNav} session={session} appVersion={serverVersion} />
+      <Sidebar
+        view={view}
+        setView={setView}
+        nav={visibleNav}
+        session={session}
+        appVersion={serverVersion}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
+      />
 
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar
@@ -413,6 +481,11 @@ export default function App() {
           terminalOpen={terminalOpen}
           onOpenTerminals={() => setTerminalOpen(true)}
           onOpenEvents={() => setEventsOpen(true)}
+          themeMode={themeMode}
+          onCycleTheme={cycleThemeMode}
+          density={density}
+          onToggleDensity={toggleDensity}
+          onOpenAi={() => setAiOpen((o) => !o)}
           onNavigate={setView}
           onLogout={logout}
         />
@@ -439,9 +512,24 @@ export default function App() {
             />
           )}
           {view === 'monitor' && isAdmin && (
-            <MonitorView hosts={hosts} activeHost={activeHost} setActiveHost={setActiveHost} notify={notify} inspect={openInspector} />
+            <MonitorView
+              hosts={hosts}
+              activeHost={activeHost}
+              setActiveHost={setActiveHost}
+              notify={notify}
+              inspect={openInspector}
+              onNavigate={setView}
+              onAskAi={openAskAi}
+            />
           )}
-          {view === 'audit' && isAdmin && <AuditLogsView notify={notify} />}
+          {view === 'audit' && isAdmin && (
+            <AuditLogsView
+              notify={notify}
+              initialFilter={auditFilterRequest}
+              onConsumedFilter={() => setAuditFilterRequest(null)}
+              onAskAi={openAskAi}
+            />
+          )}
           {view === 'stacks' && (
             <StacksView
               activeHost={activeHost}
@@ -450,6 +538,9 @@ export default function App() {
               openTerminal={openTerminal}
               requestedStack={requestedStack}
               onConsumedRequestedStack={() => setRequestedStack(null)}
+              onNavigate={setView}
+              onAskAi={openAskAi}
+              onOpenAudit={openAuditWithFilter}
             />
           )}
           {view === 'containers' && (
@@ -468,12 +559,29 @@ export default function App() {
           )}
           {view === 'users' && <UsersView notify={notify} session={session} />}
           {view === 'security' && <SecurityAndSsoView notify={notify} />}
-          {view === 'updates' && <UpdatesView notify={notify} />}
-          {view === 'settings' && <SettingsView notify={notify} />}
+          {view === 'updates' && <UpdatesView notify={notify} onNavigate={setView} onAskAi={openAskAi} onOpenAudit={openAuditWithFilter} />}
+          {view === 'settings' && (
+            <SettingsView
+              notify={notify}
+              onServerDefaultsUpdated={(theme, dens) => setServerDefaults({ theme, density: dens })}
+            />
+          )}
         </main>
       </div>
 
-      <BottomNav view={view} setView={setView} nav={visibleNav} session={session} onInstall={installApp} appVersion={serverVersion} />
+      <BottomNav
+        view={view}
+        setView={setView}
+        nav={visibleNav}
+        session={session}
+        onInstall={installApp}
+        appVersion={serverVersion}
+        themeMode={themeMode}
+        onSetTheme={setThemeMode}
+        density={density}
+        onToggleDensity={toggleDensity}
+        onOpenAi={() => setAiOpen(true)}
+      />
 
       {commandOpen && (
         <CommandPalette
@@ -518,7 +626,30 @@ export default function App() {
             setInspector(null);
             openStackByName(stackName);
           }}
+          onNavigate={(targetView) => {
+            setInspector(null);
+            setView(targetView);
+          }}
+          onAskAi={(prompt) => openAskAi(prompt)}
+          onOpenAudit={(opts) => {
+            setInspector(null);
+            openAuditWithFilter(opts);
+          }}
         />
+      )}
+
+      {aiOpen && (
+        <Suspense fallback={null}>
+          <AiAssistantDrawer
+            open={aiOpen}
+            onClose={() => setAiOpen(false)}
+            context={aiContext}
+            initialPrompt={aiPrompt}
+            onConsumedInitialPrompt={() => setAiPrompt(null)}
+            onNavigate={setView}
+            notify={notify}
+          />
+        </Suspense>
       )}
 
       {stepUpPrompt && (
@@ -536,6 +667,7 @@ export default function App() {
         onOpenChange={setTerminalOpen}
         onClose={(id) => setTerminals((tabs) => tabs.filter((t) => t.id !== id))}
         onReconnect={reconnectTerminal}
+        sidebarCollapsed={sidebarCollapsed}
       />
 
       {eventsOpen && <EventsDrawerModal onClose={() => setEventsOpen(false)} notify={notify} />}
@@ -718,39 +850,75 @@ function Toast({ toast, onClose }: { toast: ToastState; onClose: () => void }) {
   );
 }
 
-function Sidebar({ view, setView, nav, session, appVersion }: { view: ViewKey; setView: (v: ViewKey) => void; nav: NavItem[]; session: SessionUser; appVersion?: string | null }) {
+function Sidebar({
+  view,
+  setView,
+  nav,
+  session,
+  appVersion,
+  collapsed,
+  onToggleCollapse
+}: {
+  view: ViewKey;
+  setView: (v: ViewKey) => void;
+  nav: NavItem[];
+  session: SessionUser;
+  appVersion?: string | null;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+}) {
   return (
-    <aside className="sticky top-0 hidden h-[100dvh] w-60 shrink-0 flex-col border-r border-ink-800 bg-ink-900/50 p-3 md:flex">
-      <div className="mb-5 flex items-center gap-2.5 px-1">
-        <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-ink-700 bg-ink-850 text-accent">
+    <aside
+      className={classNames(
+        'sticky top-0 hidden h-[100dvh] shrink-0 flex-col border-r border-ink-800 bg-ink-900/50 p-3 transition-[width] duration-150 md:flex',
+        collapsed ? 'w-16 items-center px-2' : 'w-60'
+      )}
+    >
+      <div className={classNames('mb-5 flex items-center gap-2', collapsed ? 'flex-col' : 'px-1')}>
+        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-ink-700 bg-ink-850 text-accent">
           <Icon name="box" className="h-5 w-5" />
         </span>
-        <div className="min-w-0">
-          <div className="truncate text-sm font-semibold">eh.DockManager</div>
-          <div className="text-[10px] uppercase tracking-wider text-slate-400">Control Plane</div>
-        </div>
+        {!collapsed && (
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-semibold">eh.DockManager</div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">Control Plane</div>
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-ink-800 hover:text-slate-200"
+        >
+          <Icon name={collapsed ? 'panelLeftOpen' : 'panelLeftClose'} className="h-4 w-4" />
+        </button>
       </div>
 
-      <nav className="flex flex-1 flex-col gap-4 overflow-y-auto">
+      <nav className="flex w-full flex-1 flex-col gap-4 overflow-y-auto">
         {NAV_GROUPS.map((group) => {
           const items = nav.filter((item) => item.group === group);
           if (items.length === 0) return null;
           return (
             <div key={group} className="flex flex-col gap-1">
-              <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">{group}</div>
+              {!collapsed && (
+                <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">{group}</div>
+              )}
               {items.map((item) => (
                 <button
                   key={item.key}
                   type="button"
                   onClick={() => setView(item.key)}
                   aria-current={view === item.key ? 'page' : undefined}
+                  title={collapsed ? item.label : undefined}
                   className={classNames(
-                    'flex items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors',
+                    'flex items-center rounded-lg py-2 text-sm transition-colors',
+                    collapsed ? 'justify-center px-2' : 'gap-3 px-3',
                     view === item.key ? 'bg-accent-muted/50 font-medium text-white' : 'text-slate-400 hover:bg-ink-800 hover:text-slate-200'
                   )}
                 >
-                  <Icon name={item.icon} className="h-4 w-4" />
-                  {item.label}
+                  <Icon name={item.icon} className="h-4 w-4 shrink-0" />
+                  {!collapsed && item.label}
                 </button>
               ))}
             </div>
@@ -758,21 +926,23 @@ function Sidebar({ view, setView, nav, session, appVersion }: { view: ViewKey; s
         })}
       </nav>
 
-      <div className="mt-3 overflow-hidden rounded-xl border border-ink-800 bg-ink-900/60">
-        <div className="flex items-center gap-2 p-2.5">
-          <span className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300">
+      <div className={classNames('mt-3 w-full overflow-hidden rounded-xl border border-ink-800 bg-ink-900/60', collapsed && 'border-0 bg-transparent')}>
+        <div className={classNames('flex items-center gap-2', collapsed ? 'justify-center p-1' : 'p-2.5')}>
+          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300" title={session.username}>
             <Icon name="user" className="h-4 w-4" />
           </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 truncate text-xs font-medium text-slate-200">{session.username}</span>
-              <span className="shrink-0">
-                <RoleBadge role={session.role} withLabel={false} />
-              </span>
+          {!collapsed && (
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="min-w-0 truncate text-xs font-medium text-slate-200">{session.username}</span>
+                <span className="shrink-0">
+                  <RoleBadge role={session.role} withLabel={false} />
+                </span>
+              </div>
             </div>
-          </div>
+          )}
         </div>
-        {appVersion && (
+        {!collapsed && appVersion && (
           <div
             className="border-t border-ink-800 px-2.5 py-1.5 text-center font-mono text-[10px] text-slate-400"
             title={`Application version (build): ${appVersion}`}
@@ -799,6 +969,11 @@ function TopBar({
   terminalOpen,
   onOpenTerminals,
   onOpenEvents,
+  themeMode,
+  onCycleTheme,
+  density,
+  onToggleDensity,
+  onOpenAi,
   onNavigate,
   onLogout
 }: {
@@ -815,6 +990,11 @@ function TopBar({
   terminalOpen: boolean;
   onOpenTerminals: () => void;
   onOpenEvents: () => void;
+  themeMode: ThemeMode;
+  onCycleTheme: () => void;
+  density: DensityMode;
+  onToggleDensity: () => void;
+  onOpenAi: () => void;
   onNavigate: (v: ViewKey) => void;
   onLogout: () => void;
 }) {
@@ -898,6 +1078,36 @@ function TopBar({
         )}
         <button
           type="button"
+          className="btn-ghost hidden px-2 py-1.5 text-xs sm:inline-flex"
+          onClick={onToggleDensity}
+          title={`Layout density: ${density === 'compact' ? 'Compact (click for Airy)' : 'Airy (click for Compact)'}`}
+          aria-label="Toggle layout density"
+        >
+          <Icon name={density === 'compact' ? 'rows' : 'layoutGrid'} className="h-4 w-4" />
+          <span className="hidden lg:inline">{density === 'compact' ? 'Compact' : 'Airy'}</span>
+        </button>
+        <button
+          type="button"
+          className="btn-ghost px-2 py-1.5 text-xs"
+          onClick={onCycleTheme}
+          title={`Theme: ${themeMode} (click to switch Dark / Light / System)`}
+          aria-label={`Switch theme (currently ${themeMode})`}
+        >
+          <Icon name={themeMode === 'light' ? 'sun' : themeMode === 'system' ? 'monitor' : 'moon'} className="h-4 w-4" />
+          <span className="hidden lg:inline capitalize">{themeMode}</span>
+        </button>
+        <button
+          type="button"
+          className="btn-ghost border-accent-soft/40 bg-accent-muted/20 px-2 py-1.5 text-xs text-accent"
+          onClick={onOpenAi}
+          title="Contextual AI Assistant (Ctrl/⌘+J)"
+          aria-label="Open AI Assistant"
+        >
+          <Icon name="bot" className="h-4 w-4" />
+          <span className="hidden sm:inline">Ask AI</span>
+        </button>
+        <button
+          type="button"
           className="btn-ghost px-2 py-1.5 text-xs"
           onClick={onCommand}
           title="Command palette — jump to any view or run an action (Ctrl/⌘+K)"
@@ -956,7 +1166,12 @@ function BottomNav({
   nav,
   session,
   onInstall,
-  appVersion
+  appVersion,
+  themeMode,
+  onSetTheme,
+  density,
+  onToggleDensity,
+  onOpenAi
 }: {
   view: ViewKey;
   setView: (v: ViewKey) => void;
@@ -964,6 +1179,11 @@ function BottomNav({
   session: SessionUser;
   onInstall: () => void;
   appVersion?: string | null;
+  themeMode: ThemeMode;
+  onSetTheme: (m: ThemeMode) => void;
+  density: DensityMode;
+  onToggleDensity: () => void;
+  onOpenAi: () => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const primary = PRIMARY_MOBILE.map((key) => nav.find((item) => item.key === key)).filter(Boolean) as NavItem[];
@@ -999,6 +1219,11 @@ function BottomNav({
           onNavigate={(key) => { setView(key); setMoreOpen(false); }}
           onInstall={onInstall}
           appVersion={appVersion}
+          themeMode={themeMode}
+          onSetTheme={onSetTheme}
+          density={density}
+          onToggleDensity={onToggleDensity}
+          onOpenAi={() => { setMoreOpen(false); onOpenAi(); }}
         />
       )}
     </>
@@ -1012,7 +1237,12 @@ function MoreSheet({
   onClose,
   onNavigate,
   onInstall,
-  appVersion
+  appVersion,
+  themeMode,
+  onSetTheme,
+  density,
+  onToggleDensity,
+  onOpenAi
 }: {
   nav: NavItem[];
   view: ViewKey;
@@ -1021,11 +1251,16 @@ function MoreSheet({
   onNavigate: (key: ViewKey) => void;
   onInstall: () => void;
   appVersion?: string | null;
+  themeMode: ThemeMode;
+  onSetTheme: (m: ThemeMode) => void;
+  density: DensityMode;
+  onToggleDensity: () => void;
+  onOpenAi: () => void;
 }) {
   const standalone = typeof window !== 'undefined' && window.matchMedia('(display-mode: standalone)').matches;
   return (
     <div className="fixed inset-0 z-50 flex items-end bg-black/60 md:hidden" onClick={onClose}>
-      <div className="w-full rounded-t-2xl border-t border-ink-700 bg-ink-900 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]" onClick={(event) => event.stopPropagation()}>
+      <div className="max-h-[85dvh] w-full overflow-y-auto rounded-t-2xl border-t border-ink-700 bg-ink-900 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]" onClick={(event) => event.stopPropagation()}>
         <div className="mb-3 flex items-center gap-2">
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold">All views</div>
@@ -1051,6 +1286,33 @@ function MoreSheet({
             </button>
           ))}
         </div>
+
+        <div className="mt-3 grid grid-cols-2 gap-2 border-t border-ink-800 pt-3">
+          <button type="button" onClick={onOpenAi} className="btn-primary text-xs">
+            <Icon name="bot" className="h-4 w-4" /> Ask AI Assistant
+          </button>
+          <button type="button" onClick={onToggleDensity} className="btn-ghost text-xs">
+            <Icon name={density === 'compact' ? 'rows' : 'layoutGrid'} className="h-4 w-4" />
+            Density: {density === 'compact' ? 'Compact' : 'Airy'}
+          </button>
+        </div>
+        <div className="mt-2 grid grid-cols-3 gap-1.5">
+          {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => onSetTheme(t)}
+              className={classNames(
+                'flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs capitalize',
+                themeMode === t ? 'border-accent-soft bg-accent-muted/40 font-semibold text-accent' : 'border-ink-800 bg-ink-850/60 text-slate-400'
+              )}
+            >
+              <Icon name={t === 'light' ? 'sun' : t === 'system' ? 'monitor' : 'moon'} className="h-3.5 w-3.5" />
+              {t}
+            </button>
+          ))}
+        </div>
+
         {!standalone && (
           <button type="button" className="btn-ghost mt-3 w-full" onClick={onInstall}>
             <Icon name="download" className="h-4 w-4" /> Install app (PWA)
@@ -2778,17 +3040,31 @@ function PortalAvailableDialog({
 // ────────────────────────────────────────────────────────────────────────────
 // Shared SSE hook
 // ────────────────────────────────────────────────────────────────────────────
-function useEventSource<T>(url: string | null, onMessage: (data: T) => void) {
+function useEventSource<T>(url: string | null, onMessage: (data: T) => void, onFallback?: () => void) {
   const handlerRef = useRef(onMessage);
+  const fallbackRef = useRef(onFallback);
   handlerRef.current = onMessage;
+  fallbackRef.current = onFallback;
   useEffect(() => {
     if (!url) return undefined;
+    let errors = 0;
     const source = new EventSource(url, { withCredentials: true });
+    source.onopen = () => {
+      errors = 0;
+    };
     source.onmessage = (event) => {
+      errors = 0;
       try {
         handlerRef.current(JSON.parse(event.data) as T);
       } catch {
         /* ignore malformed frames */
+      }
+    };
+    source.onerror = () => {
+      errors += 1;
+      if (errors >= 3) {
+        source.close();
+        fallbackRef.current?.();
       }
     };
     return () => source.close();
@@ -3508,13 +3784,17 @@ function MonitorView({
   activeHost,
   setActiveHost,
   notify,
-  inspect
+  inspect,
+  onNavigate,
+  onAskAi
 }: {
   hosts: DockerHostInfo[];
   activeHost?: number;
   setActiveHost: (id?: number) => void;
   notify: Notify;
   inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
+  onNavigate: (v: ViewKey) => void;
+  onAskAi: (prompt?: string) => void;
 }) {
   const hostId = activeHost ?? 0;
   const [sample, setSample] = useState<HostMetricsSample | null>(null);
@@ -3527,6 +3807,7 @@ function MonitorView({
   const setRange = (next: HostHistoryRange) => setStoredRange(next);
   const [tab, setTab] = useState<'cpu' | 'memory' | 'disk' | 'network' | 'sensors' | 'processes' | 'containers'>('cpu');
   const [paused, setPaused] = useState(false);
+  const [sseFallback, setSseFallback] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.monitor', 2);
   const [procSort, setProcSort] = useState<'name' | 'pid' | 'user' | 'cpu' | 'mem' | 'rss' | 'threads'>('name');
   const [procSortDir, setProcSortDir] = useState<'asc' | 'desc'>('asc');
@@ -3564,30 +3845,43 @@ function MonitorView({
   }, [loadSnapshot, hostId]);
 
   useEffect(() => {
-    if (paused) return undefined;
+    if (paused || sseFallback) return undefined;
+    let errCount = 0;
     const es = new EventSource(`/api/events/stream?hostId=${hostId}`);
     const onHost = (evt: MessageEvent) => {
+      errCount = 0;
       try {
         const data = JSON.parse(evt.data) as { hostId: number; sample: HostMetricsSample };
         if (data.sample) setSample(data.sample);
       } catch { }
+    };
+    es.onerror = () => {
+      errCount += 1;
+      if (errCount >= 3) {
+        es.close();
+        setSseFallback(true);
+      }
     };
     es.addEventListener('host.metrics', onHost as EventListener);
     return () => {
       es.removeEventListener('host.metrics', onHost as EventListener);
       es.close();
     };
-  }, [hostId, paused]);
+  }, [hostId, paused, sseFallback]);
 
   useEffect(() => {
-    if (paused || refresh <= 0) return undefined;
-    const effective = Math.max(2, refresh);
+    if (paused) return undefined;
+    if (!sseFallback && refresh <= 0) return undefined;
+    const effective = Math.max(2, refresh > 0 ? refresh : 5);
     const timer = window.setInterval(() => {
-      void api.hostHistory(hostId, range).then((h) => setHistory(h.points ?? [])).catch(() => undefined);
-      void api.network(activeHost).then(setNetSummary).catch(() => undefined);
+      if (sseFallback) void loadSnapshot();
+      else {
+        void api.hostHistory(hostId, range).then((h) => setHistory(h.points ?? [])).catch(() => undefined);
+        void api.network(activeHost).then(setNetSummary).catch(() => undefined);
+      }
     }, effective * 1000);
     return () => window.clearInterval(timer);
-  }, [hostId, activeHost, range, paused, refresh]);
+  }, [hostId, activeHost, range, paused, refresh, sseFallback, loadSnapshot]);
 
   const caps = sample?.capabilities;
   const cpu = sample?.cpu;
@@ -3714,10 +4008,17 @@ function MonitorView({
         </Callout>
       )}
       {cpu?.model && (
-        <div className="text-xs text-slate-400">
-          Source: <span className="font-mono text-slate-300">{caps?.sourceKind ?? '—'}</span> · CPU: {cpu.model} ({cpu.logicalCores} logical / {cpu.physicalCores} physical{cpu.currentMhz ? ` @ ${cpu.currentMhz} MHz` : ''})
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+          <span>
+            Source: <span className="font-mono text-slate-300">{caps?.sourceKind ?? '—'}</span> · CPU: {cpu.model} ({cpu.logicalCores} logical / {cpu.physicalCores} physical{cpu.currentMhz ? ` @ ${cpu.currentMhz} MHz` : ''})
+          </span>
+          <span className={classNames('badge border text-[10px]', sseFallback ? 'border-amber-800/60 bg-amber-950/50 text-amber-300' : 'border-emerald-800/60 bg-emerald-950/50 text-emerald-300')}>
+            {paused ? 'Paused' : sseFallback ? 'HTTP Poll' : 'Live SSE'}
+          </span>
         </div>
       )}
+
+      <RecommendationsBar view="monitor" hostId={hostId} onNavigate={onNavigate} onAskAi={(p) => onAskAi(p)} />
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
         <StatTile
@@ -3727,6 +4028,8 @@ function MonitorView({
           hint={cpu ? `${cpu.logicalCores} cores` : (caps?.cpu.reason ?? 'Unavailable')}
           icon="cpu"
           tone={cpu && cpu.total >= rules.cpuWarnPercent ? 'warn' : 'accent'}
+          active={tab === 'cpu'}
+          onClick={() => setTab('cpu')}
         />
         <StatTile
           compact
@@ -3735,6 +4038,8 @@ function MonitorView({
           hint={mem ? `${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}` : (caps?.memory.reason ?? 'Unavailable')}
           icon="hardDrive"
           tone={mem && mem.usedPercent >= rules.memWarnPercent ? 'warn' : 'ok'}
+          active={tab === 'memory'}
+          onClick={() => setTab('memory')}
         />
         <StatTile
           compact
@@ -3743,6 +4048,8 @@ function MonitorView({
           hint={mem ? (mem.swapTotalBytes > 0 ? `${formatBytes(mem.swapUsedBytes)} / ${formatBytes(mem.swapTotalBytes)}` : 'No swap') : (caps?.memory.reason ?? 'Unavailable')}
           icon="layers"
           tone={mem && mem.swapTotalBytes > 0 && mem.swapPercent >= rules.swapWarnPercent ? 'warn' : undefined}
+          active={tab === 'memory'}
+          onClick={() => setTab('memory')}
         />
         <StatTile
           compact
@@ -3751,6 +4058,8 @@ function MonitorView({
           hint={busiestMount ? busiestMount.path : (caps?.mounts.reason ?? 'Unavailable')}
           icon="disc"
           tone={busiestMount?.crit ? 'bad' : busiestMount?.warn ? 'warn' : undefined}
+          active={tab === 'disk'}
+          onClick={() => setTab('disk')}
         />
         <StatTile
           compact
@@ -3770,6 +4079,8 @@ function MonitorView({
                 : (caps?.network.reason ?? 'Unavailable')
           }
           icon="network"
+          active={tab === 'network'}
+          onClick={() => setTab('network')}
         />
         <StatTile
           compact
@@ -3778,6 +4089,8 @@ function MonitorView({
           hint={sensors.length > 0 ? `${sensors.length} sensor(s)` : (caps?.sensors.reason ?? 'No sensors')}
           icon="activity"
           tone={maxTemp !== null && maxTemp >= rules.tempWarnCelsius ? 'warn' : undefined}
+          active={tab === 'sensors'}
+          onClick={() => setTab('sensors')}
         />
       </div>
 
@@ -3786,6 +4099,24 @@ function MonitorView({
       {tab === 'cpu' && (
         <div className="space-y-4">
           <Section title={`CPU utilization (${range})`} info="Host-wide /proc/stat delta across user, system, iowait and steal.">
+            {cpu && (
+              <div className="mb-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <DonutGauge
+                  value={cpu.total}
+                  label="Total CPU"
+                  sublabel={`${cpu.logicalCores} logical cores`}
+                  color={cpu.total >= rules.cpuWarnPercent ? '#fbbf24' : '#38bdf8'}
+                />
+                {mem && (
+                  <DonutGauge
+                    value={mem.usedPercent}
+                    label="Memory Used"
+                    sublabel={`${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}`}
+                    color={mem.usedPercent >= rules.memWarnPercent ? '#fbbf24' : '#34d399'}
+                  />
+                )}
+              </div>
+            )}
             {cpuSeries.length > 1 ? (
               <div>
                 <InteractiveChart
@@ -3798,6 +4129,7 @@ function MonitorView({
                   timestamps={timestamps}
                   strokeWidth={1.8}
                   yAxisLabel="CPU utilization (%)"
+                  thresholds={[{ value: rules.cpuWarnPercent, label: `Warn ${rules.cpuWarnPercent}%`, color: '#f59e0b' }]}
                 />
                 <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-400">
                   <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-sky-400" /> Total</span>
@@ -3858,6 +4190,7 @@ function MonitorView({
                 timestamps={timestamps}
                 strokeWidth={1.8}
                 yAxisLabel="Memory & Swap (%)"
+                thresholds={[{ value: rules.memWarnPercent, label: `Warn ${rules.memWarnPercent}%`, color: '#34d399' }]}
               />
               <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-400">
                 <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" /> Memory %</span>
@@ -4122,6 +4455,7 @@ function MonitorView({
                     timestamps={tempTimestamps}
                     strokeWidth={1.8}
                     yAxisLabel="Temperature (°C)"
+                    thresholds={[{ value: rules.tempWarnCelsius, label: `Warn ${rules.tempWarnCelsius}°C`, color: '#fb923c' }]}
                   />
                   <div className="mt-1.5 flex items-center gap-3 text-[10px] text-slate-400">
                     <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-orange-400" /> Max temp</span>
@@ -4372,271 +4706,389 @@ function MonitorView({
   );
 }
 
-function AuditLogsView({ notify }: { notify: Notify }) {
+function AuditLogsView({
+  notify,
+  initialFilter,
+  onConsumedFilter,
+  onAskAi
+}: {
+  notify: Notify;
+  initialFilter?: AuditFilterRequest | null;
+  onConsumedFilter?: () => void;
+  onAskAi?: (prompt: string) => void;
+}) {
+  const [subTab, setSubTab] = useState<'audit' | 'updates'>('audit');
   const [events, setEvents] = useState<AuditLogEntry[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [facets, setFacets] = useState<{ total: number; failures: number; byActor: Record<string, number> }>({
+    total: 0, failures: 0, byActor: {}
+  });
+  const [categories, setCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
-  const [limit, setLimit] = useState(200);
-  const [actorFilter, setActorFilter] = useState<'all' | 'webui' | 'mcp' | 'updater' | 'other'>('all');
-  const [actorDetailFilter, setActorDetailFilter] = useState<string>('all');
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [pageSize] = useState(100);
+  const [actorFilter, setActorFilter] = useState<'all' | 'webui' | 'mcp' | 'updater' | 'cli' | 'system'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('');
+  const [targetFilter, setTargetFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ok' | 'fail'>('all');
-  const [query, setQuery] = useState('');
+  const [dateWindow, setDateWindow] = useState<'all' | '24h' | '7d' | '30d'>('all');
+  const [queryInput, setQueryInput] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [expandedId, setExpandedId] = useState<number | null>(null);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.audit', 30);
 
-  const load = useCallback(() => {
-    api.audit(limit)
-      .then(setEvents)
-      .catch((e) => notify((e as Error).message, 'error'))
-      .finally(() => setLoading(false));
-  }, [limit, notify]);
+  // Updates & Rollbacks history tab state
+  const [updateEntries, setUpdateEntries] = useState<UpdateHistoryEntry[]>([]);
+  const [updateFilterInput, setUpdateFilterInput] = useState('');
+  const [updateTargetKind, setUpdateTargetKind] = useState<'' | 'stack' | 'self' | 'container'>('');
 
-  useEffect(load, [load]);
+  useEffect(() => {
+    if (!initialFilter) return;
+    if (initialFilter.tab) setSubTab(initialFilter.tab);
+    if (initialFilter.category !== undefined) setCategoryFilter(initialFilter.category);
+    if (initialFilter.target !== undefined) setTargetFilter(initialFilter.target);
+    onConsumedFilter?.();
+  }, [initialFilter, onConsumedFilter]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQuery(queryInput.trim()), 250);
+    return () => window.clearTimeout(t);
+  }, [queryInput]);
+
+  const fromIso = useMemo(() => {
+    if (dateWindow === 'all') return undefined;
+    const hours = dateWindow === '24h' ? 24 : dateWindow === '7d' ? 24 * 7 : 24 * 30;
+    return new Date(Date.now() - hours * 3600 * 1000).toISOString();
+  }, [dateWindow]);
+
+  const queryParams = useMemo(
+    () => ({
+      limit: pageSize,
+      actor: actorFilter === 'all' ? undefined : actorFilter,
+      category: categoryFilter || undefined,
+      target: targetFilter || undefined,
+      filter: debouncedQuery || undefined,
+      success: statusFilter === 'all' ? undefined : statusFilter === 'ok',
+      from: fromIso
+    }),
+    [pageSize, actorFilter, categoryFilter, targetFilter, debouncedQuery, statusFilter, fromIso]
+  );
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.auditQuery({ ...queryParams, offset: 0 });
+      setEvents(res.items);
+      setTotalCount(res.total);
+      setFacets(res.facets);
+      if (res.categories.length > 0) setCategories(res.categories);
+    } catch (e) {
+      notify((e as Error).message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [queryParams, notify]);
+
+  const loadMore = async () => {
+    setLoadingMore(true);
+    try {
+      const res = await api.auditQuery({ ...queryParams, offset: events.length });
+      setEvents((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...res.items.filter((x) => !seen.has(x.id))];
+      });
+      setTotalCount(res.total);
+    } catch (e) {
+      notify((e as Error).message, 'error');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const loadUpdates = useCallback(async () => {
+    try {
+      const list = await api.updateHistory({
+        targetKind: updateTargetKind || undefined,
+        filter: updateFilterInput.trim() || undefined,
+        limit: 150
+      });
+      setUpdateEntries(list);
+    } catch (e) {
+      notify((e as Error).message, 'error');
+    }
+  }, [updateTargetKind, updateFilterInput, notify]);
+
+  useEffect(() => {
+    if (subTab === 'audit') void load();
+    else void loadUpdates();
+  }, [subTab, load, loadUpdates]);
 
   useEffect(() => {
     if (refresh <= 0) return undefined;
-    const timer = window.setInterval(load, refresh * 1000);
+    const timer = window.setInterval(() => {
+      if (subTab === 'audit') void load();
+      else void loadUpdates();
+    }, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [load, refresh]);
+  }, [subTab, load, loadUpdates, refresh]);
 
-  useEventSource<AuditLogEntry>('/api/events/stream', (entry) =>
-    setEvents((prev) => [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, limit))
-  );
-
-  const counts = useMemo(() => {
-    let users = 0;
-    let mcp = 0;
-    let failed = 0;
-    for (const ev of events) {
-      const a = ev.actor.toLowerCase();
-      if (a === 'webui') users++;
-      else if (a === 'mcp') mcp++;
-      if (!ev.success) failed++;
+  useEventSource<AuditLogEntry>(subTab === 'audit' ? '/api/events/stream' : null, (entry) => {
+    if (actorFilter !== 'all' && entry.actor.toLowerCase() !== actorFilter) return;
+    if (statusFilter === 'ok' && !entry.success) return;
+    if (statusFilter === 'fail' && entry.success) return;
+    if (categoryFilter && entry.category && entry.category !== categoryFilter) return;
+    if (targetFilter && !(entry.target ?? '').toLowerCase().includes(targetFilter.toLowerCase())) return;
+    if (debouncedQuery) {
+      const blob = `${entry.actor} ${entry.actorDetail ?? ''} ${entry.action} ${entry.target ?? ''} ${entry.detail ?? ''}`.toLowerCase();
+      if (!blob.includes(debouncedQuery.toLowerCase())) return;
     }
-    return { total: events.length, users, mcp, failed };
-  }, [events]);
+    setEvents((prev) => [entry, ...prev.filter((item) => item.id !== entry.id)]);
+    setTotalCount((n) => n + 1);
+  });
 
-  const actorDetails = useMemo(() => {
-    const set = new Set<string>();
-    for (const ev of events) {
-      const a = ev.actor.toLowerCase();
-      if (actorFilter === 'webui' && a !== 'webui') continue;
-      if (actorFilter === 'mcp' && a !== 'mcp') continue;
-      if (actorFilter === 'updater' && a !== 'autoupdater') continue;
-      if (actorFilter === 'other' && (a === 'webui' || a === 'mcp' || a === 'autoupdater')) continue;
-      if (ev.actorDetail) set.add(ev.actorDetail);
-    }
-    return [...set].sort((a, b) => a.localeCompare(b));
-  }, [events, actorFilter]);
-
-  useEffect(() => {
-    if (actorDetailFilter !== 'all' && !actorDetails.includes(actorDetailFilter)) {
-      setActorDetailFilter('all');
-    }
-  }, [actorDetailFilter, actorDetails]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return events.filter((ev) => {
-      const a = ev.actor.toLowerCase();
-      if (actorFilter === 'webui' && a !== 'webui') return false;
-      if (actorFilter === 'mcp' && a !== 'mcp') return false;
-      if (actorFilter === 'updater' && a !== 'autoupdater') return false;
-      if (actorFilter === 'other' && (a === 'webui' || a === 'mcp' || a === 'autoupdater')) return false;
-      if (actorDetailFilter !== 'all' && ev.actorDetail !== actorDetailFilter) return false;
-      if (statusFilter === 'ok' && !ev.success) return false;
-      if (statusFilter === 'fail' && ev.success) return false;
-      if (!q) return true;
-      return `${ev.actor} ${ev.actorDetail ?? ''} ${ev.action} ${ev.target} ${ev.detail ?? ''}`.toLowerCase().includes(q);
-    });
-  }, [events, actorFilter, actorDetailFilter, statusFilter, query]);
+  const updaterCount = facets.byActor.Updater ?? facets.byActor.updater ?? 0;
+  const webUiCount = facets.byActor.WebUi ?? facets.byActor.webui ?? 0;
+  const mcpCount = facets.byActor.Mcp ?? facets.byActor.mcp ?? 0;
 
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Activity logs"
+        title="Activity & Audit Logs"
         icon="activity"
-        subtitle="Live audit trail of user actions, MCP tool calls, auto-updates and system events."
-        info="Every action performed via the Web UI (tagged with username), MCP (tagged with key name), auto-updater, or CLI is recorded here in real time."
+        subtitle="Server-side searchable, plain-English audit log across Web UI, MCP agents, auto-updater, CLI, and system operations."
+        info="Every server mutation records its actor, exact timestamp, category, target, and self-explained summary in SQLite WAL."
         actions={
           <>
-            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
-            <select
-              className="input w-28 py-1 text-xs"
-              value={limit}
-              onChange={(e) => setLimit(Number(e.target.value))}
-              aria-label="Log entry limit"
-            >
-              <option value={200}>Last 200</option>
-              <option value={500}>Last 500</option>
-              <option value={1000}>Last 1000</option>
-            </select>
-            <button
-              type="button"
-              className="btn-ghost"
-              disabled={filtered.length === 0}
-              onClick={() =>
-                downloadTextFile(
-                  'dockmanager-activity.log',
-                  filtered.map((e) => `${e.timestamp} [${e.actor}${e.actorDetail ? `:${e.actorDetail}` : ''}] ${e.success ? 'OK' : 'FAIL'} ${e.action} ${e.target}${e.detail ? ` — ${e.detail}` : ''}`).join('\n')
-                )
-              }
-            >
-              <Icon name="download" className="h-4 w-4" /> <span className="hidden sm:inline">Export</span>
-            </button>
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) void load(); }} />
+            <a href={api.auditExportUrl('csv', queryParams)} download="dockmanager-audit.csv" className="btn-ghost text-xs">
+              <Icon name="fileSpreadsheet" className="h-4 w-4" /> CSV
+            </a>
+            <a href={api.auditExportUrl('jsonl', queryParams)} download="dockmanager-audit.jsonl" className="btn-ghost text-xs">
+              <Icon name="download" className="h-4 w-4" /> JSONL
+            </a>
           </>
         }
       />
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile
-          label="All events"
-          value={formatNumber(counts.total)}
-          icon="activity"
-          onClick={() => { setActorFilter('all'); setStatusFilter('all'); }}
-        />
-        <StatTile
-          label="Users work"
-          value={formatNumber(counts.users)}
-          icon="users"
-          onClick={() => { setActorFilter('webui'); setStatusFilter('all'); }}
-        />
-        <StatTile
-          label="MCP work"
-          value={formatNumber(counts.mcp)}
-          icon="key"
-          onClick={() => { setActorFilter('mcp'); setStatusFilter('all'); }}
-        />
-        <StatTile
-          label="Failed actions"
-          value={formatNumber(counts.failed)}
-          icon="alertTriangle"
-          tone={counts.failed > 0 ? 'warn' : 'ok'}
-          onClick={() => { setActorFilter('all'); setStatusFilter('fail'); }}
-        />
-      </div>
+      <Tabs
+        value={subTab}
+        onChange={setSubTab}
+        tabs={[
+          { key: 'audit', label: 'All Operations Audit', icon: 'activity', badge: facets.total },
+          { key: 'updates', label: 'Updates & Rollbacks', icon: 'history' }
+        ]}
+      />
 
-      <div className="card space-y-3 p-3.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {([
-              ['all', 'All'],
-              ['webui', 'Users work'],
-              ['mcp', 'MCP work'],
-              ['updater', 'Updater'],
-              ['other', 'CLI / System']
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setActorFilter(key)}
-                className={classNames(
-                  'rounded-full border px-3 py-1 text-xs transition-colors',
-                  actorFilter === key ? 'border-accent-soft/60 bg-accent-muted/40 text-white' : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
-                )}
-              >
-                {label}
-              </button>
-            ))}
+      {subTab === 'audit' ? (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            <StatTile label="Total logged" value={formatNumber(facets.total)} icon="activity" active={actorFilter === 'all' && statusFilter === 'all'} onClick={() => { setActorFilter('all'); setStatusFilter('all'); }} />
+            <StatTile label="Web UI users" value={formatNumber(webUiCount)} icon="users" active={actorFilter === 'webui'} onClick={() => { setActorFilter('webui'); setStatusFilter('all'); }} />
+            <StatTile label="MCP agents" value={formatNumber(mcpCount)} icon="key" active={actorFilter === 'mcp'} onClick={() => { setActorFilter('mcp'); setStatusFilter('all'); }} />
+            <StatTile label="Auto-Updater" value={formatNumber(updaterCount)} icon="refreshCw" active={actorFilter === 'updater'} onClick={() => { setActorFilter('updater'); setStatusFilter('all'); }} />
+            <StatTile
+              label="Failed actions"
+              value={formatNumber(facets.failures)}
+              icon="alertTriangle"
+              tone={facets.failures > 0 ? 'warn' : 'ok'}
+              active={statusFilter === 'fail'}
+              onClick={() => { setActorFilter('all'); setStatusFilter('fail'); }}
+            />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-            {actorDetails.length > 0 && (
-              <select
-                className="input w-40 py-1 text-xs"
-                value={actorDetailFilter}
-                onChange={(e) => setActorDetailFilter(e.target.value)}
-                aria-label="Filter by user or MCP key"
-              >
-                <option value="all">
-                  {actorFilter === 'webui' ? 'All users' : actorFilter === 'mcp' ? 'All MCP keys' : 'All actors'}
-                </option>
-                {actorDetails.map((name) => (
-                  <option key={name} value={name}>{name}</option>
+          <div className="card space-y-3 dense-card">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {([
+                  ['all', 'All'],
+                  ['webui', 'Users'],
+                  ['mcp', 'MCP'],
+                  ['updater', 'Auto-Updater'],
+                  ['cli', 'CLI'],
+                  ['system', 'System']
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setActorFilter(key)}
+                    className={classNames(
+                      'rounded-full border px-3 py-1 text-xs transition-colors',
+                      actorFilter === key ? 'border-accent-soft/60 bg-accent-muted/40 text-white font-medium' : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    {label}
+                  </button>
                 ))}
-              </select>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                <select
+                  className="input w-44 py-1 text-xs"
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  aria-label="Filter by category"
+                >
+                  <option value="">All categories</option>
+                  {categories.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+                <select
+                  className="input w-28 py-1 text-xs"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value as 'all' | 'ok' | 'fail')}
+                  aria-label="Filter by result"
+                >
+                  <option value="all">All results</option>
+                  <option value="ok">Success</option>
+                  <option value="fail">Failed</option>
+                </select>
+                <select
+                  className="input w-28 py-1 text-xs"
+                  value={dateWindow}
+                  onChange={(e) => setDateWindow(e.target.value as 'all' | '24h' | '7d' | '30d')}
+                  aria-label="Filter by date range"
+                >
+                  <option value="all">All dates</option>
+                  <option value="24h">Last 24h</option>
+                  <option value="7d">Last 7 days</option>
+                  <option value="30d">Last 30 days</option>
+                </select>
+                <div className="relative min-w-[12rem] flex-1 sm:w-60 sm:flex-none">
+                  <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    data-search-input
+                    className="input w-full py-1 pl-8 text-xs"
+                    placeholder="Search all SQLite logs… (/)"
+                    value={queryInput}
+                    onChange={(e) => setQueryInput(e.target.value)}
+                    aria-label="Search audit logs"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {targetFilter && (
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <span>Filtered by target:</span>
+                <span className="inline-flex items-center gap-1 rounded-full border border-accent-soft/50 bg-accent-muted/30 px-2.5 py-0.5 font-mono text-[11px] text-accent">
+                  {targetFilter}
+                  <button type="button" onClick={() => setTargetFilter('')} aria-label="Clear target filter">
+                    <Icon name="x" className="h-3 w-3" />
+                  </button>
+                </span>
+              </div>
             )}
-            <select
-              className="input w-28 py-1 text-xs"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as 'all' | 'ok' | 'fail')}
-              aria-label="Filter by result"
-            >
-              <option value="all">All results</option>
-              <option value="ok">Success</option>
-              <option value="fail">Failed</option>
-            </select>
-            <div className="relative min-w-[11rem] flex-1 sm:w-56 sm:flex-none">
-              <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+
+            <div className="space-y-2">
+              {events.map((ev) => {
+                const isExpanded = expandedId === ev.id;
+                return (
+                  <div
+                    key={`${ev.id}-${ev.timestamp}`}
+                    className={classNames(
+                      'rounded-lg border p-3 text-xs transition-colors',
+                      !ev.success
+                        ? 'border-red-900/60 bg-red-950/20'
+                        : ev.severity === 'warning'
+                          ? 'border-amber-800/50 bg-ink-900/60'
+                          : 'border-ink-800 bg-ink-900/50 hover:border-ink-700'
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusPill status={ev.success ? 'ok' : 'failed'} />
+                      <span className="font-semibold text-slate-100">{ev.title || ev.action}</span>
+                      {ev.category && (
+                        <span className="rounded bg-ink-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                          {ev.category}
+                        </span>
+                      )}
+                      <ActorBadge actor={ev.actor} />
+                      {ev.actorDetail && <span className="font-medium text-slate-300">{ev.actorDetail}</span>}
+                      <span className="ml-auto font-mono text-[11px] tabular-nums text-slate-400" title={ev.timestamp}>
+                        {formatExactTimestamp(ev.timestamp)} · {formatRelative(ev.timestamp)}
+                      </span>
+                    </div>
+
+                    <p className="mt-1.5 text-xs leading-relaxed text-slate-200">
+                      {ev.explanation || `${ev.action}${ev.target ? ` on ${ev.target}` : ''}${ev.detail ? ` — ${ev.detail}` : ''}`}
+                    </p>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                      <span className="font-mono">{ev.action}</span>
+                      {ev.target && <span className="rounded bg-ink-950/70 px-1.5 py-0.5 font-mono text-slate-300">target: {ev.target}</span>}
+                      <div className="ml-auto flex items-center gap-2">
+                        {onAskAi && (
+                          <button
+                            type="button"
+                            onClick={() => onAskAi(`Explain this audit log event and suggest next steps if needed: [${formatExactTimestamp(ev.timestamp)}] ${ev.action} target=${ev.target ?? '-'} actor=${ev.actor}(${ev.actorDetail ?? '-'}) success=${ev.success} detail=${ev.detail ?? '-'}`)}
+                            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-accent hover:bg-ink-800"
+                          >
+                            <Icon name="bot" className="h-3 w-3" /> Ask AI
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setExpandedId(isExpanded ? null : ev.id)}
+                          className="rounded px-2 py-0.5 text-[11px] text-slate-400 hover:bg-ink-800 hover:text-slate-200"
+                        >
+                          {isExpanded ? 'Hide raw' : 'Details'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <pre className="mt-2 overflow-x-auto rounded bg-ink-950/80 p-2 font-mono text-[11px] text-slate-300">
+                        {JSON.stringify(ev, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {!loading && events.length === 0 && (
+              <EmptyState icon="activity" title="No matching activity logs" hint="Try widening the date range or clearing search filters." />
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-800 pt-2 text-xs text-slate-400">
+              <span>Showing {events.length} of {formatNumber(totalCount)} matching events</span>
+              {events.length < totalCount && (
+                <button type="button" disabled={loadingMore} onClick={() => void loadMore()} className="btn-ghost px-3 py-1 text-xs">
+                  {loadingMore ? 'Loading…' : `Load more (${totalCount - events.length} remaining)`}
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        <Section
+          title="Complete Update & Rollback Timeline"
+          description="Every update check, applied image pull, 25-second health guard rollback, and superseded image deletion across stacks and DockManager itself."
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={updateTargetKind}
+                onChange={(e) => setUpdateTargetKind(e.target.value as '' | 'stack' | 'self' | 'container')}
+                className="input w-36 py-1 text-xs"
+                aria-label="Filter update target type"
+              >
+                <option value="">All targets</option>
+                <option value="stack">Stacks</option>
+                <option value="self">DockManager Self</option>
+                <option value="container">Containers</option>
+              </select>
               <input
-                data-search-input
-                className="input w-full py-1 pl-8 text-xs"
-                placeholder="Filter logs… (/)"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                aria-label="Filter activity logs"
+                value={updateFilterInput}
+                onChange={(e) => setUpdateFilterInput(e.target.value)}
+                placeholder="Search stack, image ID, tag…"
+                className="input w-56 py-1 text-xs"
               />
             </div>
-          </div>
-        </div>
-
-        <div className="hidden overflow-x-auto md:block">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-ink-800 text-[11px] uppercase tracking-wider text-slate-400">
-              <tr>
-                <th className="py-2 pr-3">Time</th>
-                <th className="py-2 pr-3">Source</th>
-                <th className="py-2 pr-3">Who</th>
-                <th className="py-2 pr-3">Action</th>
-                <th className="py-2 pr-3">Target</th>
-                <th className="py-2 pr-3">Detail</th>
-                <th className="py-2 text-right">Result</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-ink-800/60">
-              {filtered.map((ev) => (
-                <tr key={`${ev.id}-${ev.timestamp}`} className="hover:bg-ink-800/30">
-                  <td className="whitespace-nowrap py-2 pr-3 text-slate-400" title={new Date(ev.timestamp).toLocaleString()}>
-                    {formatRelative(ev.timestamp)}
-                  </td>
-                  <td className="whitespace-nowrap py-2 pr-3">
-                    <ActorBadge actor={ev.actor} />
-                  </td>
-                  <td className="whitespace-nowrap py-2 pr-3 font-medium text-slate-200">
-                    {ev.actorDetail || '—'}
-                  </td>
-                  <td className="whitespace-nowrap py-2 pr-3 font-mono text-slate-200">{ev.action}</td>
-                  <td className="max-w-[14rem] truncate py-2 pr-3 font-mono text-slate-300" title={ev.target ?? undefined}>{ev.target || '—'}</td>
-                  <td className="max-w-[22rem] truncate py-2 pr-3 text-slate-400" title={ev.detail ?? undefined}>{ev.detail || '—'}</td>
-                  <td className="whitespace-nowrap py-2 text-right">
-                    <StatusPill status={ev.success ? 'ok' : 'failed'} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="space-y-2 md:hidden">
-          {filtered.map((ev) => (
-            <div key={`${ev.id}-${ev.timestamp}`} className="rounded-lg border border-ink-800 bg-ink-900/50 p-2.5 text-xs">
-              <div className="flex items-center gap-2">
-                <ActorBadge actor={ev.actor} />
-                <span className="truncate font-medium text-slate-200">{ev.actorDetail || '—'}</span>
-                <span className="ml-auto text-[11px] text-slate-400">{formatRelative(ev.timestamp)}</span>
-              </div>
-              <div className="mt-1 flex items-center justify-between gap-2">
-                <span className="font-mono text-slate-200">{ev.action}</span>
-                <StatusPill status={ev.success ? 'ok' : 'failed'} />
-              </div>
-              {ev.target && <div className="mt-0.5 truncate font-mono text-[11px] text-slate-400">{ev.target}</div>}
-              {ev.detail && <div className="mt-0.5 text-[11px] text-slate-400">{ev.detail}</div>}
-            </div>
-          ))}
-        </div>
-
-        {!loading && filtered.length === 0 && (
-          <EmptyState icon="activity" title="No matching activity logs" hint="Try clearing a filter or performing an action via Web UI or MCP." />
-        )}
-      </div>
+          }
+        >
+          <UpdateTimeline showTarget entries={updateEntries} />
+        </Section>
+      )}
     </div>
   );
 }
@@ -4647,7 +5099,10 @@ function StacksView({
   inspect,
   openTerminal,
   requestedStack,
-  onConsumedRequestedStack
+  onConsumedRequestedStack,
+  onNavigate,
+  onAskAi,
+  onOpenAudit
 }: {
   activeHost?: number;
   notify: Notify;
@@ -4655,6 +5110,9 @@ function StacksView({
   openTerminal: OpenTerminal;
   requestedStack?: string | null;
   onConsumedRequestedStack?: () => void;
+  onNavigate: (v: ViewKey) => void;
+  onAskAi: (prompt?: string) => void;
+  onOpenAudit: (opts?: AuditFilterRequest) => void;
 }) {
   const [stacks, setStacks] = useState<StackSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -4683,8 +5141,24 @@ function StacksView({
   const [saveOutputName, setSaveOutputName] = useState('');
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.stacks', 30);
   const [stats, setStats] = useState<StackStats | null>(null);
+  const [stackHistory, setStackHistory] = useState<UpdateHistoryEntry[]>([]);
+  const [stackRollbackImages, setStackRollbackImages] = useState<RetainedImageInfo[]>([]);
+  const [lastCheckResult, setLastCheckResult] = useState<StackUpdateCheckResult | null>(null);
+  const [rollbackBusy, setRollbackBusy] = useState(false);
   const [serverIssues, setServerIssues] = useState<YamlIssue[]>([]);
   const [validation, setValidation] = useState<{ valid: boolean; name?: string | null; serviceCount: number } | null>(null);
+
+  const loadUpdateHistory = useCallback((name: string) => {
+    api.stackUpdateHistory(name, activeHost, 40)
+      .then((res) => {
+        setStackHistory(res.history ?? []);
+        setStackRollbackImages(res.rollbackImages ?? []);
+      })
+      .catch(() => {
+        setStackHistory([]);
+        setStackRollbackImages([]);
+      });
+  }, [activeHost]);
 
   const dirty = selected !== null && (yaml !== original || envText !== originalEnv);
 
@@ -4725,14 +5199,16 @@ function StacksView({
         setEditorTab('yaml');
         setEditorOpen(Boolean(options?.expandEditor));
         setServerIssues([]);
+        setLastCheckResult(null);
         api.stackStats(name, activeHost).then(setStats).catch(() => setStats(null));
+        loadUpdateHistory(name);
         loadSecrets(name);
         validateYaml(result.yaml);
       } catch (error) {
         notify((error as Error).message, 'error');
       }
     },
-    [activeHost, loadSecrets, notify, validateYaml]
+    [activeHost, loadSecrets, loadUpdateHistory, notify, validateYaml]
   );
 
   const requestOpen = useCallback(
@@ -4748,8 +5224,11 @@ function StacksView({
   );
 
   useEffect(() => {
-    if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => setStats(null));
-  }, [activeHost, selected]);
+    if (selected) {
+      api.stackStats(selected, activeHost).then(setStats).catch(() => setStats(null));
+      loadUpdateHistory(selected);
+    }
+  }, [activeHost, selected, loadUpdateHistory]);
 
   useEffect(() => {
     if (requestedStack) {
@@ -4766,7 +5245,10 @@ function StacksView({
         throw new Error((res as { error?: string }).error || 'Operation failed.');
       }
       load();
-      if (selected) api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
+      if (selected) {
+        api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
+        loadUpdateHistory(selected);
+      }
       notify(successMsg, 'success');
     } catch (error) {
       notify((error as Error).message, 'error');
@@ -5145,6 +5627,37 @@ function StacksView({
                   busy={busyAction === 'down'}
                   onConfirm={() => runStackOp('down', () => api.stackAction(selected, 'down', activeHost), `Stack ${selected} torn down`)}
                 />
+                <button
+                  type="button"
+                  className="btn-ghost px-2.5 py-1.5 text-xs"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setBusyAction('check');
+                    try {
+                      const res = await api.checkStackUpdates(selected, activeHost);
+                      setLastCheckResult(res);
+                      load();
+                      loadUpdateHistory(selected);
+                      notify(
+                        res.error ? res.error : res.updateAvailable ? `Update available for ${selected}` : `${selected} is up to date`,
+                        res.error ? 'error' : res.updateAvailable ? 'info' : 'success'
+                      );
+                    } catch (e) {
+                      notify((e as Error).message, 'error');
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  <Icon name="search" className="h-3.5 w-3.5" /> {busyAction === 'check' ? 'Checking…' : 'Check updates'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost px-2.5 py-1.5 text-xs"
+                  onClick={() => onOpenAudit({ target: selected, category: 'Updates & Rollbacks', tab: 'audit' })}
+                >
+                  <Icon name="history" className="h-3.5 w-3.5" /> View logs
+                </button>
                 {validation && (
                   <span className="text-[11px] text-slate-400">
                     schema {validation.valid ? 'valid' : 'has errors'} · {validation.serviceCount} service{validation.serviceCount === 1 ? '' : 's'}
@@ -5168,6 +5681,77 @@ function StacksView({
                 />
               </div>
 
+              {(() => {
+                const summary = stacks.find((s) => s.name === selected);
+                if (!summary) return null;
+                return (
+                  <div className="mt-3 rounded-lg border border-ink-700 bg-ink-900/50 p-3 text-xs">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-200">Update Check, Apply &amp; Image Retention Status</span>
+                      <span className="text-[11px] text-slate-400">
+                        Old containers removed immediately · Keeping up to {summary.keepRollbackImages ?? 2} rollback image(s)
+                      </span>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+                      <div>
+                        <div className="text-[10px] uppercase tracking-wide text-slate-500">Last Update Check</div>
+                        <div className="font-mono text-[11px] text-slate-200 tabular-nums">
+                          {formatExactTimestamp(lastCheckResult?.checkedAt ?? summary.lastUpdateCheckAt)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] uppercase tracking-wide text-slate-500">Update Existed?</div>
+                        <div className="text-[11px] font-medium">
+                          {(lastCheckResult ? lastCheckResult.updateAvailable : summary.lastUpdateFound) === true ? (
+                            <span className="text-amber-300">Yes (update found)</span>
+                          ) : (lastCheckResult ? lastCheckResult.updateAvailable : summary.lastUpdateFound) === false ? (
+                            <span className="text-emerald-300">No (up to date)</span>
+                          ) : (
+                            <span className="text-slate-400">Not checked yet</span>
+                          )}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] uppercase tracking-wide text-slate-500">Actual Update Applied</div>
+                        <div className="font-mono text-[11px] text-slate-200 tabular-nums">
+                          {formatExactTimestamp(summary.lastUpdatedAt)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] uppercase tracking-wide text-slate-500">Last Rollback</div>
+                        <div className="font-mono text-[11px] text-slate-200 tabular-nums">
+                          {formatExactTimestamp(summary.lastRollbackAt)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] uppercase tracking-wide text-slate-500">Previous Image Deleted?</div>
+                        <div className="text-[11px]">
+                          {summary.lastPreviousImageDeleted === true ? (
+                            <span className="font-medium text-amber-300">
+                              Yes · {formatExactTimestamp(summary.lastPreviousImageDeletedAt)}
+                            </span>
+                          ) : summary.lastPreviousImageDeleted === false ? (
+                            <span className="text-slate-300">No (retained for rollback)</span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="mt-3">
+                <RecommendationsBar
+                  view="stacks"
+                  hostId={activeHost}
+                  target={selected}
+                  onNavigate={onNavigate}
+                  onAskAi={(p) => onAskAi(p)}
+                />
+              </div>
+
               <StackStatsPanel
                 stats={stats}
                 activeHost={activeHost}
@@ -5183,12 +5767,40 @@ function StacksView({
                   try {
                     await api.setAutoUpdate(selected, payload);
                     load();
+                    loadUpdateHistory(selected);
                     notify('Auto-update saved', 'success');
                   } catch (error) {
                     notify((error as Error).message, 'error');
                   }
                 }}
               />
+
+              <Expand title={`Update & Rollback History (${stackHistory.length})`} hint="exact check, apply, rollback & image deletion times" defaultOpen={false}>
+                <UpdateTimeline
+                  entries={stackHistory}
+                  rollbackCandidates={stackRollbackImages.map((img) => ({
+                    imageId: img.imageId,
+                    label: `${img.containerName}: ${img.imageRef}`,
+                    detail: formatExactTimestamp(img.capturedAt),
+                    isCurrent: img.isCurrent
+                  }))}
+                  rollbackBusy={rollbackBusy}
+                  onRollback={async (imageId) => {
+                    setRollbackBusy(true);
+                    try {
+                      await api.rollbackStack(selected, { imageId }, activeHost);
+                      load();
+                      loadUpdateHistory(selected);
+                      api.stackStats(selected, activeHost).then(setStats).catch(() => undefined);
+                      notify(`Rolled back stack ${selected}.`, 'success');
+                    } catch (e) {
+                      notify((e as Error).message, 'error');
+                    } finally {
+                      setRollbackBusy(false);
+                    }
+                  }}
+                />
+              </Expand>
 
               <StackSettingsConfig
                 stack={stacks.find((s) => s.name === selected)}
@@ -5694,6 +6306,7 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
     stack?.autoUpdateSchedule && stack.autoUpdateSchedule.length > 0 ? stack.autoUpdateSchedule : DEFAULT_WEEKLY_SCHEDULE
   );
   const [prune, setPrune] = useState(stack?.pruneOldImages ?? true);
+  const [keepRollbackImages, setKeepRollbackImages] = useState(stack?.keepRollbackImages ?? 2);
   const [rollback, setRollback] = useState(stack?.rollbackOnFailure ?? true);
 
   useEffect(() => {
@@ -5701,6 +6314,7 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
     setInterval(stack?.autoUpdateIntervalMinutes ?? 1440);
     setSchedule(stack?.autoUpdateSchedule && stack.autoUpdateSchedule.length > 0 ? stack.autoUpdateSchedule : DEFAULT_WEEKLY_SCHEDULE);
     setPrune(stack?.pruneOldImages ?? true);
+    setKeepRollbackImages(stack?.keepRollbackImages ?? 2);
     setRollback(stack?.rollbackOnFailure ?? true);
   }, [stack]);
 
@@ -5760,6 +6374,18 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
         <label className="flex items-center gap-2">
           <Toggle checked={prune} onChange={setPrune} label="Prune old images" /> Prune old images
         </label>
+        <div className="flex items-center gap-1.5" title="Number of superseded stack images to keep for 1-click rollback (old containers are always removed)">
+          <span className="text-xs text-slate-300">Keep rollback images</span>
+          <input
+            type="number"
+            min={0}
+            max={10}
+            className="input w-16 py-1 text-xs"
+            aria-label="Keep rollback images count"
+            value={keepRollbackImages}
+            onChange={(e) => setKeepRollbackImages(Math.max(0, Math.min(10, Number(e.target.value) || 0)))}
+          />
+        </div>
         <label className="flex items-center gap-2">
           <Toggle checked={rollback} onChange={setRollback} label="Rollback on failure" /> Rollback on failure
         </label>
@@ -5770,6 +6396,7 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
             intervalMinutes: interval,
             schedule: interval === 10080 ? schedule : null,
             pruneOldImages: prune,
+            keepRollbackImages,
             rollbackOnFailure: rollback
           })}
         >
@@ -6613,7 +7240,10 @@ function ContainerInspector({
   onClose,
   notify,
   openTerminal,
-  onOpenStack
+  onOpenStack,
+  onNavigate,
+  onAskAi,
+  onOpenAudit
 }: {
   id: string;
   name?: string;
@@ -6623,6 +7253,9 @@ function ContainerInspector({
   notify: Notify;
   openTerminal: OpenTerminal;
   onOpenStack?: (stackName: string) => void;
+  onNavigate?: (v: ViewKey) => void;
+  onAskAi?: (prompt?: string) => void;
+  onOpenAudit?: (opts?: AuditFilterRequest) => void;
 }) {
   const [tab, setTab] = useState<'overview' | 'stats' | 'logs' | 'files'>(initialTab ?? 'overview');
   const [inspectData, setInspectData] = useState<Record<string, unknown> | null>(null);
@@ -6854,6 +7487,26 @@ function ContainerInspector({
             <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(displayName, api.execUrl(id, shell, hostId))}>
               <Icon name="terminal" className="h-3.5 w-3.5" /> Exec
             </button>
+            {onOpenAudit && (
+              <button
+                type="button"
+                className="btn-ghost px-2 py-1 text-xs"
+                onClick={() => onOpenAudit({ target: displayName, tab: 'audit' })}
+                title="View audit logs for this container"
+              >
+                <Icon name="history" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Audit</span>
+              </button>
+            )}
+            {onAskAi && (
+              <button
+                type="button"
+                className="btn-ghost px-2 py-1 text-xs text-accent"
+                onClick={() => onAskAi(`Inspect container '${displayName}' (${id.slice(0, 12)}), summarize its health/resources/logs, and recommend any fixes.`)}
+                title="Ask AI about this container"
+              >
+                <Icon name="bot" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Ask AI</span>
+              </button>
+            )}
             <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={onClose} aria-label="Close inspector">
               <Icon name="x" className="h-4 w-4" />
             </button>
@@ -6875,6 +7528,13 @@ function ContainerInspector({
         <div className="flex-1 overflow-y-auto p-4">
           {tab === 'overview' && (
             <div className="space-y-4">
+              <RecommendationsBar
+                view="containers"
+                hostId={hostId}
+                target={id}
+                onNavigate={onNavigate}
+                onAskAi={onAskAi}
+              />
               {!inspectData ? (
                 <Skeleton className="h-40 w-full" />
               ) : (
@@ -9398,11 +10058,13 @@ const ROLES = ['Admin', 'Viewer'];
 function UsersView({ notify, session }: { notify: Notify; session: SessionUser }) {
   const [users, setUsers] = useState<UserInfo[]>([]);
   const [pending, setPending] = useState<UserInfo[]>([]);
+  const [roles, setRoles] = useState<CustomRoleInfo[]>([]);
   const [addOpen, setAddOpen] = useState(false);
 
   const load = useCallback(() => {
     api.users().then(setUsers).catch(() => undefined);
     api.pendingUsers().then(setPending).catch(() => undefined);
+    api.rbacRoles().then(setRoles).catch(() => undefined);
   }, []);
 
   useEffect(load, [load]);
@@ -9482,6 +10144,25 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
                   <select className="input w-32 py-1 text-xs" aria-label={`Role for ${user.username}`} value={ROLES.includes(user.role) ? user.role : 'Viewer'} disabled={isSelf} onChange={(e) => setRole(user.id, e.target.value)}>
                     {ROLES.map((role) => (<option key={role} value={role}>{role}</option>))}
                   </select>
+                  {roles.length > 0 && (
+                    <select
+                      className="input w-36 py-1 text-xs"
+                      aria-label={`Custom RBAC role for ${user.username}`}
+                      value={user.customRoleId ?? ''}
+                      onChange={async (e) => {
+                        const raw = e.target.value;
+                        const crId = raw ? Number(raw) : null;
+                        await api.updateUser(user.id, crId ? { customRoleId: crId } : { clearCustomRole: true });
+                        notify('Custom RBAC role updated', 'success');
+                        load();
+                      }}
+                    >
+                      <option value="">No custom role</option>
+                      {roles.map((r) => (
+                        <option key={r.id} value={r.id}>{r.name}</option>
+                      ))}
+                    </select>
+                  )}
                   <label className="flex items-center gap-1.5 text-xs text-slate-400">
                     <Toggle checked={!user.disabled} onChange={(value) => api.updateUser(user.id, { disabled: !value }).then(load)} label="Enabled" />
                     {user.disabled ? 'Disabled' : 'Enabled'}
@@ -9496,6 +10177,8 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
       </Section>
 
       {addOpen && <AddUserModal onClose={() => setAddOpen(false)} onSaved={() => { setAddOpen(false); load(); }} notify={notify} />}
+
+      <RbacManagementPanel users={users} notify={notify} />
     </div>
   );
 }
@@ -10492,6 +11175,10 @@ function SecurityAndSsoView({ notify }: { notify: Notify }) {
           <McpTokenModal name={rotatedKey.name} token={rotatedKey.token} onClose={() => setRotatedKey(null)} notify={notify} />
         )}
       </div>
+
+      <MySessionsPanel notify={notify} />
+
+      <LlmProvidersPanel notify={notify} />
     </div>
   );
 }
@@ -10508,15 +11195,37 @@ function certCovers(cert: CertificateInfo | undefined, domain: string): boolean 
   return dns.includes(`*.${parts.slice(1).join('.')}`);
 }
 
-function UpdatesView({ notify }: { notify: Notify }) {
+function UpdatesView({
+  notify,
+  onNavigate,
+  onAskAi,
+  onOpenAudit
+}: {
+  notify: Notify;
+  onNavigate?: (v: ViewKey) => void;
+  onAskAi?: (prompt?: string) => void;
+  onOpenAudit?: (opts?: AuditFilterRequest) => void;
+}) {
   return (
     <div className="space-y-4">
       <PageHeader
         title="Updates"
         icon="download"
-        subtitle="Check for newer DockManager versions and configure automatic self-updates."
-        info="Pulls the configured DockManager image via the local Docker socket and recreates this container using a short-lived helper container from the new image. The UI reloads automatically once the new container is healthy."
+        subtitle="Check for newer DockManager versions, configure self-updates, inspect image retention, and roll back cleanly."
+        info="Pulls the configured DockManager image via the local Docker socket and recreates this container cleanly using a short-lived helper container with a 25s health guard."
+        actions={
+          onOpenAudit && (
+            <button
+              type="button"
+              className="btn-ghost text-xs"
+              onClick={() => onOpenAudit({ category: 'Updates & Rollbacks', tab: 'updates' })}
+            >
+              <Icon name="history" className="h-4 w-4" /> Full update logs
+            </button>
+          )
+        }
       />
+      <RecommendationsBar view="updates" onNavigate={onNavigate} onAskAi={onAskAi} />
       <SelfUpdateSection notify={notify} />
     </div>
   );
@@ -10525,11 +11234,15 @@ function UpdatesView({ notify }: { notify: Notify }) {
 /** Grouped display preferences (kept in localStorage, applied by every relevant view). */
 function SelfUpdateSection({ notify }: { notify: Notify }) {
   const [status, setStatus] = useState<SelfUpdateStatus | null>(null);
+  const [history, setHistory] = useState<UpdateHistoryEntry[]>([]);
+  const [rollbackImages, setRollbackImages] = useState<SelfRollbackImageInfo[]>([]);
   const [enabled, setEnabled] = useState(false);
   const [interval, setInterval] = useState(1440);
   const [dailyTime, setDailyTime] = useState('04:00');
   const [schedule, setSchedule] = useState<{ day: number; time: string }[]>(DEFAULT_WEEKLY_SCHEDULE);
   const [prune, setPrune] = useState(true);
+  const [keepRollbackImages, setKeepRollbackImages] = useState(2);
+  const [rollbackBusy, setRollbackBusy] = useState(false);
   const [busy, setBusy] = useState<'check' | 'apply' | 'save' | null>(null);
 
   const syncFrom = useCallback((s: SelfUpdateStatus) => {
@@ -10539,11 +11252,22 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
     setDailyTime(s.dailyTime || '04:00');
     setSchedule(s.schedule && s.schedule.length > 0 ? s.schedule : DEFAULT_WEEKLY_SCHEDULE);
     setPrune(s.pruneOldImages);
+    setKeepRollbackImages(s.keepRollbackImages ?? 2);
+  }, []);
+
+  const loadHistory = useCallback(() => {
+    api.selfUpdateHistory(50)
+      .then((res) => {
+        setHistory(res.history ?? []);
+        setRollbackImages(res.rollbackImages ?? []);
+      })
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
     api.selfUpdateStatus().then(syncFrom).catch(() => undefined);
-  }, [syncFrom]);
+    loadHistory();
+  }, [syncFrom, loadHistory]);
 
   const toggleDay = (day: number) => {
     setSchedule((prev) => {
@@ -10561,6 +11285,7 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
     try {
       const next = await api.checkSelfUpdate();
       syncFrom(next);
+      loadHistory();
       if (next.lastError) notify(next.lastError, 'error');
       else notify(next.updateAvailable ? 'A new DockManager image is available' : 'DockManager is up to date', next.updateAvailable ? 'info' : 'success');
     } catch (error) {
@@ -10590,7 +11315,8 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
         intervalMinutes: interval,
         dailyTime,
         schedule: interval === 10080 ? schedule : DEFAULT_WEEKLY_SCHEDULE,
-        pruneOldImages: prune
+        pruneOldImages: prune,
+        keepRollbackImages
       });
       syncFrom(next);
       notify('Self-update schedule saved', 'success');
@@ -10617,19 +11343,61 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
         <span className="text-slate-400">
           Last check:{' '}
           {status?.lastCheckedAt ? (
-            <span className="text-slate-300" title={new Date(status.lastCheckedAt).toLocaleString()}>
-              {formatRelative(status.lastCheckedAt)} ({new Date(status.lastCheckedAt).toLocaleString()})
+            <span className="text-slate-300 font-mono tabular-nums" title={status.lastCheckedAt}>
+              {formatExactTimestamp(status.lastCheckedAt)} ({formatRelative(status.lastCheckedAt)})
             </span>
           ) : (
             'Never'
           )}
         </span>
         {status?.lastUpdatedAt && (
-          <span className="text-slate-400" title={new Date(status.lastUpdatedAt).toLocaleString()}>
-            Last updated: <span className="text-slate-300">{formatRelative(status.lastUpdatedAt)}</span>
+          <span className="text-slate-400" title={status.lastUpdatedAt}>
+            Last updated: <span className="font-mono text-slate-300 tabular-nums">{formatExactTimestamp(status.lastUpdatedAt)}</span>
+          </span>
+        )}
+        {status?.lastRollbackAt && (
+          <span className="text-slate-400" title={status.lastRollbackAt}>
+            Last rollback: <span className="font-mono text-amber-300 tabular-nums">{formatExactTimestamp(status.lastRollbackAt)}</span>
           </span>
         )}
       </div>
+
+      {status && (
+        <div className="mt-3 grid grid-cols-2 gap-2 rounded-lg border border-ink-800 bg-ink-900/40 p-2.5 text-xs sm:grid-cols-4">
+          <div>
+            <div className="text-[10px] uppercase tracking-wide text-slate-500">Update Existed on Last Check?</div>
+            <div className="font-medium">
+              {status.lastUpdateFound === true ? (
+                <span className="text-amber-300">Yes (update existed)</span>
+              ) : status.lastUpdateFound === false ? (
+                <span className="text-emerald-300">No (already latest)</span>
+              ) : (
+                <span className="text-slate-400">Not checked yet</span>
+              )}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-wide text-slate-500">Previous Image Deleted?</div>
+            <div className="font-medium">
+              {status.lastPreviousImageDeleted === true ? (
+                <span className="text-amber-300">Yes · {formatExactTimestamp(status.lastPreviousImageDeletedAt)}</span>
+              ) : status.lastPreviousImageDeleted === false ? (
+                <span className="text-slate-200">No (retained for rollback)</span>
+              ) : (
+                <span className="text-slate-400">—</span>
+              )}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-wide text-slate-500">Old Containers Policy</div>
+            <div className="text-slate-200">Removed immediately after 25s health check</div>
+          </div>
+          <div>
+            <div className="text-[10px] uppercase tracking-wide text-slate-500">Rollback Image Retention</div>
+            <div className="text-slate-200">Keep last {status.keepRollbackImages ?? 2} image(s)</div>
+          </div>
+        </div>
+      )}
 
       <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
         <div className="rounded-lg border border-ink-800 bg-ink-900/60 px-3 py-2">
@@ -10745,6 +11513,18 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
           <label className="flex items-center gap-2">
             <Toggle checked={prune} onChange={setPrune} label="Prune old DockManager images" /> Prune old images
           </label>
+          <div className="flex items-center gap-1.5" title="Number of superseded DockManager images to retain for 1-click rollback (0–10)">
+            <span className="text-xs text-slate-300">Keep rollback images</span>
+            <input
+              type="number"
+              min={0}
+              max={10}
+              className="input w-16 py-1 text-xs"
+              aria-label="Keep DockManager rollback images"
+              value={keepRollbackImages}
+              onChange={(e) => setKeepRollbackImages(Math.max(0, Math.min(10, Number(e.target.value) || 0)))}
+            />
+          </div>
           <button type="button" className="btn-primary w-full justify-center px-3 py-1.5 text-xs sm:w-auto" disabled={busy !== null} onClick={saveSchedule}>
             {busy === 'save' ? 'Saving…' : 'Save schedule'}
           </button>
@@ -10794,6 +11574,30 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
           </div>
         )}
       </div>
+
+      <div className="mt-4 border-t border-ink-800/80 pt-3">
+        <UpdateTimeline
+          entries={history}
+          rollbackCandidates={rollbackImages.map((img) => ({
+            imageId: img.imageId,
+            label: img.version ? `v${img.version}` : (img.repoTag ?? img.imageId.slice(0, 12)),
+            detail: `${img.repoTag ?? ''} · ${formatBytes(img.sizeBytes)}`,
+            isCurrent: img.isCurrent
+          }))}
+          rollbackBusy={rollbackBusy}
+          onRollback={async (imageId) => {
+            setRollbackBusy(true);
+            try {
+              const res = await api.rollbackSelfUpdate(imageId);
+              notify(res.message || 'DockManager rollback started; restarting…', 'success', 8000);
+            } catch (e) {
+              notify((e as Error).message, 'error');
+            } finally {
+              setRollbackBusy(false);
+            }
+          }}
+        />
+      </div>
     </Section>
   );
 }
@@ -10840,11 +11644,20 @@ function DisplaySettings() {
   );
 }
 
-function SettingsView({ notify }: { notify: Notify }) {
+function SettingsView({
+  notify,
+  onServerDefaultsUpdated
+}: {
+  notify: Notify;
+  onServerDefaultsUpdated?: (theme: ThemeMode, density: DensityMode) => void;
+}) {
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [info, setInfo] = useState<SystemInfo | null>(null);
   const [domain, setDomain] = useState('');
   const [lanIp, setLanIp] = useState('');
+  const [auditRetentionDays, setAuditRetentionDays] = useState(90);
+  const [defaultTheme, setDefaultTheme] = useState<ThemeMode>('dark');
+  const [defaultDensity, setDefaultDensity] = useState<DensityMode>('compact');
   const [regenerate, setRegenerate] = useState(true);
   const [busy, setBusy] = useState(false);
   const [acme, setAcme] = useState<AcmeSettings | null>(null);
@@ -10871,7 +11684,14 @@ function SettingsView({ notify }: { notify: Notify }) {
   }, []);
 
   const load = useCallback(() => {
-    api.systemSettings().then((value) => { setSettings(value); setDomain(value.portalDomain); setLanIp(value.lanIp); }).catch((e) => notify((e as Error).message, 'error'));
+    api.systemSettings().then((value) => {
+      setSettings(value);
+      setDomain(value.portalDomain);
+      setLanIp(value.lanIp);
+      setAuditRetentionDays(value.auditRetentionDays ?? 90);
+      setDefaultTheme((value.defaultTheme as ThemeMode) ?? 'dark');
+      setDefaultDensity((value.defaultDensity as DensityMode) ?? 'compact');
+    }).catch((e) => notify((e as Error).message, 'error'));
     api.systemInfo().then(setInfo).catch(() => undefined);
     loadAcme();
   }, [notify, loadAcme]);
@@ -10924,8 +11744,21 @@ function SettingsView({ notify }: { notify: Notify }) {
   const apply = async () => {
     setBusy(true);
     try {
-      await api.saveSystemSettings({ portalDomain: domain, lanIp, regenerateCertificate: regenerate });
-      notify('Settings applied', 'success');
+      const saved = await api.saveSystemSettings({
+        portalDomain: domain,
+        lanIp,
+        regenerateCertificate: regenerate,
+        auditRetentionDays,
+        defaultTheme,
+        defaultDensity
+      });
+      if (saved.defaultTheme || saved.defaultDensity) {
+        onServerDefaultsUpdated?.(
+          (saved.defaultTheme as ThemeMode) ?? defaultTheme,
+          (saved.defaultDensity as DensityMode) ?? defaultDensity
+        );
+      }
+      notify('Settings applied (including audit retention & org UI defaults)', 'success');
       load();
     } catch (error) {
       notify((error as Error).message, 'error');
@@ -10965,6 +11798,31 @@ function SettingsView({ notify }: { notify: Notify }) {
             <Field label="LAN IP address" hint="Used for the certificate and Wake-on-LAN guidance.">
               <input className="input font-mono" value={lanIp} onChange={(e) => setLanIp(e.target.value)} placeholder="10.10.1.1" />
             </Field>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label="Audit Retention (days)" hint="7–3650 days">
+                <input
+                  type="number"
+                  min={7}
+                  max={3650}
+                  className="input"
+                  value={auditRetentionDays}
+                  onChange={(e) => setAuditRetentionDays(Math.max(7, Math.min(3650, Number(e.target.value) || 90)))}
+                />
+              </Field>
+              <Field label="Org Default Theme">
+                <select className="input" value={defaultTheme} onChange={(e) => setDefaultTheme(e.target.value as ThemeMode)}>
+                  <option value="dark">Dark</option>
+                  <option value="light">Light</option>
+                  <option value="system">System</option>
+                </select>
+              </Field>
+              <Field label="Org Default Density">
+                <select className="input" value={defaultDensity} onChange={(e) => setDefaultDensity(e.target.value as DensityMode)}>
+                  <option value="compact">Compact</option>
+                  <option value="comfortable">Airy (Comfortable)</option>
+                </select>
+              </Field>
+            </div>
             <label className="flex items-start gap-2 text-sm">
               <input type="checkbox" className="mt-1" checked={regenerate} onChange={(e) => setRegenerate(e.target.checked)} />
               <span>Regenerate the TLS certificate for this domain (recommended)<span className="block text-[11px] text-slate-400">Adds <code>{domain || 'domain'}</code> and <code>*.{domain || 'domain'}</code> to the certificate SANs and hot-swaps it with no downtime.</span></span>
@@ -11244,24 +12102,68 @@ function EventsDrawerModal({ onClose, notify }: { onClose: () => void; notify: N
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Terminal drawer + mobile touch bar
+// Terminal drawer + automatic WS -> HTTP-SSE -> HTTP-LongPoll downgrade
 // ────────────────────────────────────────────────────────────────────────────
+type TerminalTransportKind = 'WS' | 'HTTP-SSE' | 'HTTP-Poll';
+
+function parseTerminalTarget(rawUrl: string): TerminalSessionCreateRequest | null {
+  try {
+    const parsed = new URL(rawUrl, typeof window !== 'undefined' ? window.location.href : 'https://localhost');
+    if (parsed.pathname.startsWith('/ws/exec/')) {
+      const containerId = decodeURIComponent(parsed.pathname.slice('/ws/exec/'.length));
+      if (!containerId) return null;
+      const hostRaw = parsed.searchParams.get('hostId');
+      return {
+        kind: 'docker',
+        containerId,
+        cmd: parsed.searchParams.get('cmd') || '/bin/sh',
+        hostId: hostRaw ? Number(hostRaw) : null
+      };
+    }
+    if (parsed.pathname.startsWith('/ws/k8s-exec/')) {
+      const rest = parsed.pathname.slice('/ws/k8s-exec/'.length).split('/');
+      if (rest.length >= 3) {
+        return {
+          kind: 'k8s',
+          clusterId: Number(rest[0]),
+          namespace: decodeURIComponent(rest[1]),
+          pod: decodeURIComponent(rest[2]),
+          container: parsed.searchParams.get('container') || undefined
+        };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function decodeBase64Bytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
 function TerminalDrawer({
   tabs,
   open,
   onOpenChange,
   onClose,
-  onReconnect
+  onReconnect,
+  sidebarCollapsed = false
 }: {
   tabs: TerminalTab[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onClose: (id: string) => void;
   onReconnect: (id: string) => void;
+  sidebarCollapsed?: boolean;
 }) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [closedIds, setClosedIds] = useState<Set<string>>(new Set());
+  const [transports, setTransports] = useState<Record<string, TerminalTransportKind>>({});
   const writersRef = useRef<Map<string, (data: string) => void>>(new Map());
   const previousCount = useRef(tabs.length);
 
@@ -11287,6 +12189,9 @@ function TerminalDrawer({
       return next;
     });
   }, []);
+  const handleTransport = useCallback((id: string, transport: TerminalTransportKind) => {
+    setTransports((prev) => (prev[id] === transport ? prev : { ...prev, [id]: transport }));
+  }, []);
 
   if (tabs.length === 0) return null;
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0];
@@ -11296,30 +12201,43 @@ function TerminalDrawer({
   return (
     <div
       className={classNames(
-        'fixed inset-x-0 bottom-0 z-40 flex flex-col border-t border-ink-700 bg-ink-950 md:bottom-0 md:left-60',
+        'terminal-surface fixed inset-x-0 bottom-0 z-40 flex flex-col border-t border-ink-700 bg-ink-950 md:bottom-0',
+        sidebarCollapsed ? 'md:left-16' : 'md:left-60',
         expanded ? 'h-[85vh]' : 'h-[55vh]',
         !open && 'hidden'
       )}
     >
       <div className="flex items-center gap-1 overflow-x-auto border-b border-ink-800 px-2 py-1">
         <Icon name="terminal" className="ml-1 h-4 w-4 shrink-0 text-slate-400" />
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            className={classNames('flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-xs', tab.id === active.id ? 'bg-ink-800 text-white' : 'text-slate-400 hover:bg-ink-800/60')}
-            onClick={() => setActiveId(tab.id)}
-          >
-            <span className={classNames('h-1.5 w-1.5 rounded-full', closedIds.has(tab.id) ? 'bg-red-400' : 'bg-emerald-400')} />
-            {tab.title}
-            <span
-              className="text-slate-400 hover:text-red-300"
-              onClick={(event) => { event.stopPropagation(); onClose(tab.id); }}
+        {tabs.map((tab) => {
+          const tx = transports[tab.id] ?? 'WS';
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              className={classNames('flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-xs', tab.id === active.id ? 'bg-ink-800 text-white' : 'text-slate-400 hover:bg-ink-800/60')}
+              onClick={() => setActiveId(tab.id)}
             >
-              <Icon name="x" className="h-3 w-3" />
-            </span>
-          </button>
-        ))}
+              <span className={classNames('h-1.5 w-1.5 rounded-full', closedIds.has(tab.id) ? 'bg-red-400' : 'bg-emerald-400')} />
+              {tab.title}
+              <span
+                className={classNames(
+                  'rounded px-1 py-0 text-[9px] font-mono',
+                  tx === 'WS' ? 'bg-emerald-950/60 text-emerald-300' : 'bg-amber-950/60 text-amber-300'
+                )}
+                title={tx === 'WS' ? 'Connected via WebSocket' : `Auto-downgraded to ${tx} (WebSocket blocked by network proxy)`}
+              >
+                {tx}
+              </span>
+              <span
+                className="text-slate-400 hover:text-red-300"
+                onClick={(event) => { event.stopPropagation(); onClose(tab.id); }}
+              >
+                <Icon name="x" className="h-3 w-3" />
+              </span>
+            </button>
+          );
+        })}
         <span className="ml-auto flex shrink-0 items-center gap-1">
           {closedIds.has(active.id) && (
             <button
@@ -11364,6 +12282,7 @@ function TerminalDrawer({
             expanded={expanded}
             onRegisterWriter={registerWriter}
             onClosedChange={markClosed}
+            onTransportChange={handleTransport}
           />
         ))}
       </div>
@@ -11377,13 +12296,15 @@ function TerminalPane({
   visible,
   expanded,
   onRegisterWriter,
-  onClosedChange
+  onClosedChange,
+  onTransportChange
 }: {
   tab: TerminalTab;
   visible: boolean;
   expanded: boolean;
   onRegisterWriter: (id: string, writer: ((data: string) => void) | null) => void;
   onClosedChange: (id: string, closed: boolean) => void;
+  onTransportChange: (id: string, transport: TerminalTransportKind) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -11405,23 +12326,163 @@ function TerminalPane({
     fitRef.current = fit;
     termRef.current = terminal;
 
+    let disposed = false;
+    let wsOpened = false;
+    let fallbackStarted = false;
+    let httpSessionId: string | null = null;
+    let lastSeq = 0;
+    let sseSource: EventSource | null = null;
+    let wsTimer: number | null = null;
+    let sseTimer: number | null = null;
+    let sendChain = Promise.resolve();
+
+    const activeWriterRef = { current: (_data: string) => {} };
+    const dispatchInput = (data: string) => activeWriterRef.current(data);
+    terminal.onData((data) => dispatchInput(data));
+    onRegisterWriter(tab.id, dispatchInput);
+    onClosedChange(tab.id, false);
+    onTransportChange(tab.id, 'WS');
+
+    const startLongPolling = async (sid: string) => {
+      if (disposed) return;
+      onTransportChange(tab.id, 'HTTP-Poll');
+      terminal.write('\r\n\x1b[90m[transport] Using HTTP long-poll fallback.\x1b[0m\r\n');
+      while (!disposed) {
+        try {
+          const res = await api.terminalPoll(sid, lastSeq);
+          for (const ch of res.chunks) {
+            lastSeq = Math.max(lastSeq, ch.seq);
+            terminal.write(decodeBase64Bytes(ch.b64));
+          }
+          if (res.closed) {
+            onClosedChange(tab.id, true);
+            break;
+          }
+        } catch {
+          if (disposed) break;
+          await new Promise((r) => window.setTimeout(r, 1000));
+        }
+      }
+    };
+
+    const startHttpFallback = async () => {
+      if (fallbackStarted || disposed) return;
+      fallbackStarted = true;
+      const target = parseTerminalTarget(tab.url);
+      if (!target) {
+        onClosedChange(tab.id, true);
+        terminal.write('\r\n\x1b[31m[WebSocket blocked and HTTP fallback target unavailable]\x1b[0m\r\n');
+        return;
+      }
+
+      try {
+        terminal.write('\x1b[90m[transport] WebSocket unavailable — downgrading to HTTP-SSE…\x1b[0m\r\n');
+        const created = await api.createTerminalSession(target);
+        if (disposed) {
+          void api.closeTerminalSession(created.sessionId).catch(() => undefined);
+          return;
+        }
+        httpSessionId = created.sessionId;
+        const sid = created.sessionId;
+
+        activeWriterRef.current = (data: string) => {
+          sendChain = sendChain
+            .then(() => api.terminalInput(sid, data).then(() => undefined))
+            .catch(() => undefined);
+        };
+
+        let sseOpened = false;
+        let sseDowngraded = false;
+        onTransportChange(tab.id, 'HTTP-SSE');
+        sseSource = new EventSource(api.terminalStreamUrl(sid, 0), { withCredentials: true });
+        sseSource.onopen = () => {
+          sseOpened = true;
+          if (sseTimer !== null) {
+            window.clearTimeout(sseTimer);
+            sseTimer = null;
+          }
+          fit.fit();
+        };
+        sseSource.addEventListener('data', (evt: MessageEvent) => {
+          try {
+            const chunk = JSON.parse(evt.data) as { seq: number; b64: string };
+            lastSeq = Math.max(lastSeq, chunk.seq);
+            terminal.write(decodeBase64Bytes(chunk.b64));
+          } catch { }
+        });
+        sseSource.addEventListener('close', () => {
+          sseSource?.close();
+          sseSource = null;
+          onClosedChange(tab.id, true);
+        });
+        const downgradeToPoll = () => {
+          if (sseDowngraded || disposed) return;
+          sseDowngraded = true;
+          if (sseTimer !== null) {
+            window.clearTimeout(sseTimer);
+            sseTimer = null;
+          }
+          sseSource?.close();
+          sseSource = null;
+          void startLongPolling(sid);
+        };
+        sseSource.onerror = () => {
+          if (!sseOpened) downgradeToPoll();
+        };
+        sseTimer = window.setTimeout(() => {
+          if (!sseOpened) downgradeToPoll();
+        }, 3000);
+      } catch (err) {
+        onClosedChange(tab.id, true);
+        terminal.write(`\r\n\x1b[31m[fallback failed: ${err instanceof Error ? err.message : String(err)}]\x1b[0m\r\n`);
+      }
+    };
+
     const socket = new WebSocket(tab.url);
     socket.binaryType = 'arraybuffer';
-    const write = (data: string) => {
+    activeWriterRef.current = (data: string) => {
       if (socket.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data));
     };
-    onRegisterWriter(tab.id, write);
-    onClosedChange(tab.id, false);
+
+    wsTimer = window.setTimeout(() => {
+      if (!wsOpened && !disposed) {
+        try { socket.close(); } catch { }
+        void startHttpFallback();
+      }
+    }, 3500);
 
     socket.onmessage = (event) => {
       if (typeof event.data === 'string') terminal.write(event.data);
       else terminal.write(new Uint8Array(event.data as ArrayBuffer));
     };
     socket.onopen = () => {
-      terminal.onData((data) => write(data));
+      wsOpened = true;
+      if (wsTimer !== null) {
+        window.clearTimeout(wsTimer);
+        wsTimer = null;
+      }
       fit.fit();
     };
+    socket.onerror = () => {
+      if (!wsOpened) {
+        if (wsTimer !== null) {
+          window.clearTimeout(wsTimer);
+          wsTimer = null;
+        }
+        try { socket.close(); } catch { }
+        void startHttpFallback();
+      }
+    };
     socket.onclose = (event) => {
+      if (wsTimer !== null) {
+        window.clearTimeout(wsTimer);
+        wsTimer = null;
+      }
+      if (!wsOpened && !disposed) {
+        void startHttpFallback();
+        return;
+      }
+      if (fallbackStarted) return;
       onClosedChange(tab.id, true);
       // 1000 = clean close; 4001 = the server already explained the failure in-band.
       if (event.code === 1000 || event.code === 4001) return;
@@ -11432,14 +12493,19 @@ function TerminalPane({
     const onResize = () => fit.fit();
     window.addEventListener('resize', onResize);
     return () => {
+      disposed = true;
+      if (wsTimer !== null) window.clearTimeout(wsTimer);
+      if (sseTimer !== null) window.clearTimeout(sseTimer);
       window.removeEventListener('resize', onResize);
       onRegisterWriter(tab.id, null);
+      sseSource?.close();
       socket.close();
+      if (httpSessionId) void api.closeTerminalSession(httpSessionId).catch(() => undefined);
       terminal.dispose();
       fitRef.current = null;
       termRef.current = null;
     };
-  }, [tab.id, tab.url, tab.nonce, onRegisterWriter, onClosedChange]);
+  }, [tab.id, tab.url, tab.nonce, onRegisterWriter, onClosedChange, onTransportChange]);
 
   useEffect(() => {
     if (!visible) return;

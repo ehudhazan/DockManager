@@ -38,6 +38,15 @@ export function formatBytes(bytes: number | null | undefined, digits = 1): strin
   return `${scaled.toFixed(index === 0 ? 0 : digits)} ${units[index]}`;
 }
 
+/** Exact local timestamp such as "2026-12-04 14:23:05"; returns "Never" when empty. */
+export function formatExactTimestamp(input: string | number | null | undefined): string {
+  if (input === null || input === undefined || input === '') return 'Never';
+  const date = typeof input === 'number' ? new Date(input * 1000) : new Date(input);
+  if (Number.isNaN(date.getTime())) return 'Never';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`;
+}
+
 /** Relative time such as "3h ago"; falls back to a locale date for older values. */
 export function formatRelative(input: string | number | null | undefined): string {
   if (input === null || input === undefined || input === '') return 'never';
@@ -299,7 +308,7 @@ export function Section({
   className?: string;
 }) {
   return (
-    <section className={classNames('card p-4', className)}>
+    <section className={classNames('card dense-card', className)}>
       {(title || actions) && (
         <div className="mb-3 flex flex-wrap items-start gap-2">
           {title && (
@@ -330,6 +339,7 @@ export function StatTile({
   tone = 'accent',
   info,
   onClick,
+  active = false,
   compact = false
 }: {
   label: string;
@@ -339,6 +349,7 @@ export function StatTile({
   tone?: 'accent' | 'ok' | 'warn' | 'bad' | 'violet';
   info?: ReactNode;
   onClick?: () => void;
+  active?: boolean;
   compact?: boolean;
 }) {
   const tones: Record<string, string> = {
@@ -392,8 +403,10 @@ export function StatTile({
         <button
           type="button"
           onClick={onClick}
+          aria-pressed={active}
           className={classNames(
-            'card group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-colors hover:bg-ink-850 hover:outline-accent-soft/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
+            'card group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-all hover:bg-ink-850 hover:outline-accent-soft/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
+            active && 'border-accent-soft/80 bg-accent-muted/25 ring-1 ring-accent/60',
             pad
           )}
         >
@@ -424,6 +437,12 @@ export function EmptyState({ icon = 'sparkles', title, hint, action }: { icon?: 
   );
 }
 
+export interface ChartThreshold {
+  value: number;
+  label: string;
+  color: string;
+}
+
 export interface ChartSeries {
   label: string;
   data: number[];
@@ -432,7 +451,7 @@ export interface ChartSeries {
   formatValue?: (value: number) => string;
 }
 
-/** Shared interactive SVG line chart with pointing line, series markers, and portalled hover tooltip. */
+/** Shared interactive SVG line chart with pointing line, series markers, optional threshold lines, and portalled hover tooltip. */
 export function InteractiveChart({
   series,
   height = 30,
@@ -440,7 +459,8 @@ export function InteractiveChart({
   strokeWidth = 1.6,
   showAxes,
   yAxisLabel,
-  xAxisLabel
+  xAxisLabel,
+  thresholds
 }: {
   series: ChartSeries[];
   height?: number;
@@ -449,6 +469,7 @@ export function InteractiveChart({
   showAxes?: boolean;
   yAxisLabel?: string;
   xAxisLabel?: string;
+  thresholds?: ChartThreshold[];
 }) {
   const length = Math.max(0, ...series.map((s) => s.data.length));
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -496,8 +517,9 @@ export function InteractiveChart({
   if (length < 2) return null;
 
   const allValues = series.flatMap((s) => s.data);
+  const thresholdValues = (thresholds ?? []).map((t) => t.value).filter((v) => Number.isFinite(v));
   const min = Math.min(...allValues, 0);
-  const max = Math.max(...allValues, 1);
+  const max = Math.max(...allValues, ...thresholdValues, 1);
   const range = max - min || 1;
   const width = 600;
   const padY = Math.min(3, height * 0.1);
@@ -563,6 +585,25 @@ export function InteractiveChart({
           ) : null
         )}
       </svg>
+
+      {thresholds?.map((th, idx) => {
+        if (!Number.isFinite(th.value)) return null;
+        const topPct = Math.max(0, Math.min(100, (yFor(th.value) / height) * 100));
+        return (
+          <div
+            key={`th-${idx}-${th.label}`}
+            className="pointer-events-none absolute inset-x-0 border-t border-dashed"
+            style={{ top: `${topPct}%`, borderColor: th.color }}
+          >
+            <span
+              className="absolute right-1 -top-4 rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide bg-ink-950/85"
+              style={{ color: th.color }}
+            >
+              {th.label}
+            </span>
+          </div>
+        );
+      })}
 
       {activeIndex !== null && (
         <>
@@ -705,6 +746,56 @@ export function Sparkline({
       yAxisLabel={yAxisLabel}
       xAxisLabel={xAxisLabel}
     />
+  );
+}
+
+/** Circular donut utilization ring for KPI and monitor cards. */
+export function DonutGauge({
+  value,
+  max = 100,
+  label,
+  sublabel,
+  color = 'rgb(var(--accent))',
+  size = 76
+}: {
+  value: number;
+  max?: number;
+  label: string;
+  sublabel?: string;
+  color?: string;
+  size?: number;
+}) {
+  const pct = max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0;
+  const radius = 30;
+  const circumference = 2 * Math.PI * radius;
+  const offset = circumference * (1 - pct / 100);
+  return (
+    <div className="flex items-center gap-3">
+      <div className="relative shrink-0" style={{ width: size, height: size }}>
+        <svg viewBox="0 0 76 76" className="h-full w-full -rotate-90">
+          <circle cx="38" cy="38" r={radius} fill="none" stroke="rgb(var(--ink-700))" strokeWidth="7" />
+          <circle
+            cx="38"
+            cy="38"
+            r={radius}
+            fill="none"
+            stroke={color}
+            strokeWidth="7"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={offset}
+            className="transition-[stroke-dashoffset] duration-300"
+          />
+        </svg>
+        <div className="absolute inset-0 flex items-center justify-center text-xs font-semibold tabular-nums">
+          {Math.round(pct)}%
+        </div>
+      </div>
+      <div className="min-w-0">
+        <div className="truncate text-xs font-semibold text-slate-200">{label}</div>
+        {sublabel && <div className="truncate text-[11px] text-slate-400">{sublabel}</div>}
+      </div>
+    </div>
   );
 }
 

@@ -31,6 +31,7 @@ public static class EhClaims
     public const string Role = "eh:role";
     public const string Provider = "eh:provider";
     public const string Amr = "eh:amr";
+    public const string SessionId = "eh:sid";
     public const string Name = ClaimTypes.Name;
     public const string RoleClaim = ClaimTypes.Role;
 }
@@ -1219,7 +1220,7 @@ public sealed class AuthService
         return (LoginOutcome.Success, user);
     }
 
-    public ClaimsPrincipal BuildPrincipal(User user, string authenticationMethod)
+    public ClaimsPrincipal BuildPrincipal(User user, string authenticationMethod, string? sessionId = null)
     {
         var claims = new List<Claim>
         {
@@ -1232,6 +1233,8 @@ public sealed class AuthService
             new(ClaimTypes.Name, user.DisplayName ?? user.Username),
             new(ClaimTypes.Role, user.Role.ToString())
         };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+            claims.Add(new Claim(EhClaims.SessionId, sessionId));
         var identity = new ClaimsIdentity(claims, "eh.cookie");
         return new ClaimsPrincipal(identity);
     }
@@ -1252,6 +1255,80 @@ public sealed class AuthService
             Timestamp = DateTimeOffset.UtcNow
         }, ct).ConfigureAwait(false);
         return true;
+    }
+}
+
+/// <summary>Tracks and validates revocable user sessions backed by SQLite.</summary>
+public sealed class SessionService
+{
+    private readonly SqliteWalStore _store;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _revoked = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastTouch = new();
+    private readonly ConcurrentDictionary<long, DateTimeOffset> _userRevokedAfter = new();
+
+    public SessionService(SqliteWalStore store) => _store = store;
+
+    public async Task<string> CreateSessionAsync(User user, string? ipAddress, string? userAgent,
+        string authMethod, CancellationToken ct = default)
+    {
+        var sid = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        var now = DateTimeOffset.UtcNow;
+        var session = new UserSession
+        {
+            SessionId = sid,
+            UserId = user.Id,
+            Username = user.Username,
+            IpAddress = ipAddress,
+            UserAgent = userAgent is { Length: > 240 } ? userAgent[..240] : userAgent,
+            AuthMethod = authMethod,
+            CreatedAt = now,
+            LastSeenAt = now,
+            ExpiresAt = now.AddHours(12)
+        };
+        await _store.AddUserSessionAsync(session, ct).ConfigureAwait(false);
+        return sid;
+    }
+
+    public async Task<bool> ValidateSessionAsync(string sessionId, long userId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return true;
+        if (_revoked.ContainsKey(sessionId)) return false;
+
+        var session = await _store.GetUserSessionAsync(sessionId, ct).ConfigureAwait(false);
+        if (session is null || session.UserId != userId || session.RevokedAt is not null || session.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            _revoked[sessionId] = DateTimeOffset.UtcNow;
+            return false;
+        }
+        if (_userRevokedAfter.TryGetValue(userId, out var cut) && session.CreatedAt <= cut)
+            return false;
+
+        var user = await _store.GetUserByIdAsync(userId, ct).ConfigureAwait(false);
+        if (user is null || user.Disabled || user.Role == UserRole.Pending || !user.Approved)
+            return false;
+
+        var now = DateTimeOffset.UtcNow;
+        if (!_lastTouch.TryGetValue(sessionId, out var last) || (now - last).TotalSeconds >= 60)
+        {
+            _lastTouch[sessionId] = now;
+            try { await _store.TouchUserSessionAsync(sessionId, now, now.AddHours(12), ct).ConfigureAwait(false); }
+            catch { }
+        }
+        return true;
+    }
+
+    public async Task<bool> RevokeSessionAsync(string sessionId, CancellationToken ct = default)
+    {
+        _revoked[sessionId] = DateTimeOffset.UtcNow;
+        _lastTouch.TryRemove(sessionId, out _);
+        return await _store.RevokeUserSessionAsync(sessionId, ct).ConfigureAwait(false) > 0;
+    }
+
+    public async Task<int> RevokeAllUserSessionsAsync(long userId, string? exceptSessionId = null, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(exceptSessionId))
+            _userRevokedAfter[userId] = DateTimeOffset.UtcNow;
+        return await _store.RevokeAllUserSessionsAsync(userId, exceptSessionId, ct).ConfigureAwait(false);
     }
 }
 

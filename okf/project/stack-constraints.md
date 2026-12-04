@@ -4,7 +4,7 @@ title: Stack constraints
 description: Binding dependency, build, container, port, and storage constraints for eh.DockManager, including the audited NuGet allowlist and banned packages.
 tags: [constraints, dependencies, build, security]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-12-01T17:12:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T08:45:30Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -25,6 +25,8 @@ Target `.NET 11` (`net11.0`), published with:
 | `TieredPGO` | `true` |
 | `PublishSingleFile` | `true` |
 | `InvariantGlobalization` | `true` |
+| `DebugType` / `DebugSymbols` (`Release`) | `none` / `false` (paired with Stage 2 stripping of `*.pdb`/`*.xml`/`*.dbg` in `Dockerfile`, keeping `UseSystemResourceKeys` unset so exception messages remain readable) |
+| `DebuggerSupport` / `MetadataUpdaterSupport` (`Release`) | `false` / `false` (shrinks trimmed single-file distroless image to `93.2 MB`) |
 
 `global.json` pins the SDK to `11.0.100` with `rollForward: latestMajor` and
 `allowPrerelease: true`.[^prompt-md]
@@ -118,7 +120,11 @@ the users table is empty.
 | `Microsoft.IdentityModel.Tokens.Saml` | `8.23.0` | SAML token handling (patched against CVE-2026-50653) |
 
 **Banned:** `Docker.DotNet`, `Sustainsys.Saml2`, `Newtonsoft.Json`, and any third-party TOTP
-package (TOTP must be a pure RFC 6238 implementation).[^prompt-md]
+package (TOTP must be a pure RFC 6238 implementation, and Amazon Bedrock requests use the pure-C#
+`AwsSigV4Signer` with zero AWS SDK NuGets). On the Vite/React 19 client (`src/eh.DockManager.Client/package.json`),
+`lucide-react` (`^1.87.0`) was added cleanly for enterprise iconography alongside React 19 and `@xterm/xterm`
+(`npm audit` reports 0 vulnerabilities), bundled with Vite `manualChunks` (`vendor-react`, `vendor-xterm`,
+`vendor-icons`).[^prompt-md]
 
 # Code generation rules
 

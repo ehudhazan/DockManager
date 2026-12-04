@@ -656,7 +656,20 @@ public sealed class DockerSocketClient : IDisposable
                 if (!runningNow)
                     throw new InvalidOperationException("Recreated container exited immediately after start.");
             }
-            await RemoveContainerAsync(origId, force: true, ct: ct).ConfigureAwait(false);
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    await RemoveContainerAsync(origId, force: true, volumes: false, ct: ct).ConfigureAwait(false);
+                    break;
+                }
+                catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { break; }
+                catch (Exception ex) when (attempt == 0)
+                {
+                    _log.LogWarning(ex, "Retrying removal of replaced container {BackupName} ({OrigId}).", backupName, origId);
+                    await Task.Delay(300, ct).ConfigureAwait(false);
+                }
+            }
             return (createdId, backupName, wasRunning);
         }
         catch

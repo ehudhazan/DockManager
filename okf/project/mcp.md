@@ -4,7 +4,7 @@ title: MCP server permissions & audit
 description: How the built-in MCP server authenticates scoped bearer keys, the resource:action[:target] scope grammar it enforces, the tool surface it exposes, and how every MCP action is attributed in the audit log.
 tags: [mcp, security, permissions, audit, api, scopes]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-12-02T10:18:30Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T08:45:30Z }
 sources:
   - id: mcp-src
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
@@ -86,7 +86,7 @@ provenance feed shows who changed which key. Because the key **name** is what ap
 
 # Tool surface
 
-**146 tools** cover the control plane, grouped by resource. Every Docker-backed container, image, and
+**155 tools** cover the control plane, grouped by resource. Every Docker-backed container, image, and
 stack-runtime tool (`list_containers`, `get_container`, `container_action`, `get_container_logs`,
 `exec_command`, `create_container`, `list_container_files`, `read_container_file`, `write_container_file`,
 `download_container_file`, `get_container_stats`, `get_container_metrics`, `get_container_network`,
@@ -119,7 +119,7 @@ never return stored secrets or signing passwords.
 
 | Resource | Tools |
 |----------|-------|
-| `stack` | list, get, **`validate_stack`** (read-only schema check), save, delete, deploy, action, auto-update, `set_stack_settings`, `import_stack`, `get_stack_stats`, `list_stack_secrets`, `save_stack_secret`, `delete_stack_secret`, convert (`docker run` ↔ Compose ↔ K8s) |
+| `stack` | list, get, **`validate_stack`** (read-only schema check), save, delete, deploy, action, auto-update, `set_stack_settings`, `check_stack_updates`, `get_stack_update_history`, `rollback_stack`, `import_stack`, `get_stack_stats`, `list_stack_secrets`, `save_stack_secret`, `delete_stack_secret`, convert (`docker run` ↔ Compose ↔ K8s) |
 | `container` | list, get, action (start/stop/restart/pause/unpause/remove), `create_container`, `recreate_container`, logs, `get_container_stats`, `get_container_metrics`, `get_container_network`, `scan_container_cves`, `export_container_compose`, `list_container_files`, `read_container_file`, `write_container_file`, `download_container_file` |
 | `exec` | `exec_command` |
 | `image` | list, `get_image`, pull, `build_image`, `tag_image`, `push_image`, remove, prune |
@@ -130,9 +130,9 @@ never return stored secrets or signing passwords.
 | `cluster` | list, `save_cluster`, `delete_cluster` (dry-run without `confirm`), `test_cluster`, namespaces, `create_k8s_namespace`, pods, `delete_pod`, deployments, `delete_deployment`, `set_deployment_image`, services, `list_k8s_httproutes`, `list_k8s_statefulsets`, `restart_statefulset`, `list_k8s_daemonsets`, `list_k8s_jobs`, `list_k8s_cronjobs`, `list_k8s_configmaps`, `list_k8s_secrets` (metadata only), `list_k8s_ingresses`, `list_k8s_nodes`, `list_k8s_pvcs`, `list_k8s_events`, `get_k8s_pod_logs`, restart, scale, apply manifest |
 | `webhook` | list, save, delete, test |
 | `portal` | list, save, delete, refresh, `list_portal_candidates`, `bulk_add_portal_apps`, `reorder_portal_apps`, `get_portal_app_logs` (read-only; log clearing/deletion is excluded from MCP), `get_portal_landing` |
-| `user` | `list_users`, `list_pending_users`, `get_user`, `create_user`, `update_user` (disable-only; cannot activate/enable, approve, or delete users) — **all non-admin users only** |
-| `system` | `get_settings`, `update_settings` (deprecated flat aliases delegating to `get_system_settings`/`update_system_settings`), `get_system_settings`, `update_system_settings` (full `/api/system/settings` shape), `create_backup` (writes to `EHDM_BACKUP_DIR`, returns `{path, bytes, sha256}`, auto-pruned after 1 h unless pinned), `restore_backup` (dry-run without `confirm`, pre-restore copy + restart), `get_system_info`, `get_system_health`, `get_system_dashboard`, `get_system_network`, `regenerate_certificate`, `get_certificate_download`, `get_acme_settings`, `update_acme_settings`, `issue_acme_certificate`, `get_self_update`, `update_self_update`, `check_self_update`, `apply_self_update`, `get_oidc_provider`, `save_oidc_provider`, `test_oidc_provider`, `get_saml_sp`, `save_saml_sp`, `test_saml_sp`, `get_saml_idp`, `save_saml_idp` |
-| `audit` | `list_audit`, `get_events` |
+| `user` | `list_users`, `list_pending_users`, `get_user`, `create_user`, `update_user` (disable-only; cannot activate/enable, approve, or delete users), **`list_rbac_roles`**, **`list_rbac_teams`** (read-only RBAC inspection; role/team writes & session routes are excluded from MCP) — **all non-admin users only** |
+| `system` | `get_settings`, `update_settings` (deprecated flat aliases delegating to `get_system_settings`/`update_system_settings`), `get_system_settings`, `update_system_settings` (full `/api/system/settings` shape), **`get_recommendations`**, **`list_update_history`**, `create_backup` (writes to `EHDM_BACKUP_DIR`, returns `{path, bytes, sha256}`, auto-pruned after 1 h unless pinned), `restore_backup` (dry-run without `confirm`, pre-restore copy + restart), `get_system_info`, `get_system_health`, `get_system_dashboard`, `get_system_network`, `regenerate_certificate`, `get_certificate_download`, `get_acme_settings`, `update_acme_settings`, `issue_acme_certificate`, `get_self_update`, `update_self_update`, `check_self_update`, `apply_self_update`, **`get_self_update_history`**, **`rollback_self_update`**, `get_oidc_provider`, `save_oidc_provider`, `test_oidc_provider`, `get_saml_sp`, `save_saml_sp`, `test_saml_sp`, `get_saml_idp`, `save_saml_idp` |
+| `audit` | `list_audit` (returns plain-English enriched items & supports SQLite search/filters), `get_events` |
 
 ## Portal: DockManager's own entry protected
 
@@ -142,17 +142,19 @@ management UI — with JSON-RPC `-32003`. The same shared rule (`Portal/PortalSe
 [Portal visibility & ordering](/project/portal.md) and
 [Operation guards across UI, MCP and server](/project/operation-guards.md).
 
-## Users: all non-admin users, Admin protected
+## Users: non-admin disable/create only, Admin protected
 
-MCP can list, inspect, create, update (role/approve/disable/email/password) and delete **any user whose
-role is not `Admin`**, but an Admin account is untouchable through MCP:
+MCP can list, inspect, create, and **disable** (`update_user` refuses activation/enable/approval or
+role promotion) **any user whose role is not `Admin`**, and can read enterprise roles/teams via
+`list_rbac_roles` and `list_rbac_teams` (role/team mutations, user deletion, user approval, session
+revocation, and MCP key management routes are all excluded from MCP by security policy):
 
 * `list_users` marks Admin rows with `"protected": true`.
-* `get_user`, `update_user` and `delete_user` return JSON-RPC `-32003` for an Admin account.
+* `get_user` and `update_user` return JSON-RPC `-32003` for an Admin account.
 * `create_user` and `update_user` refuse to grant the `Admin` role, so a leaked key can never mint or
   promote an administrator.
 
-`get_user`/`update_user`/`delete_user` accept either `username` (case-insensitive) or `id`.
+`get_user` and `update_user` accept either `username` (case-insensitive) or `id`.
 
 # Audit attribution
 
@@ -162,9 +164,11 @@ provenance feed renders `actorDetail`, so a WebUI action shows the **username** 
 shows the **key name**.
 
 `GET /api/events/stream` requires the `eh-admin` policy (matching `GET /api/system/audit`) and emits
-exactly the same JSON shape (`id`, `actor`, `actorDetail`, `action`, `target`, `detail`, `success`,
-`timestamp`); before the fix the live feed emitted a different envelope (`type`/`message`) and live
-rows lost their action and key.[^program-cs]
+`AuditLogEnricher`-enriched JSON (`id`, `actor`, `actorDetail`, `action`, `target`, `detail`, `success`,
+`timestamp`, `category`, `title`, `explanation`, `severity`). In addition, `AuditContext` and universal
+mutating middleware in `Program.cs` guarantee every mutating `/api/*` call emits an audit record even
+if a route handler did not log one explicitly. See
+[Update lifecycle, rollback retention, and self-explained audit logging](/project/update-audit-and-rollback.md).[^program-cs]
 
 # Related
 
@@ -172,8 +176,9 @@ rows lost their action and key.[^program-cs]
   `system` resource reads and writes.
 * [UI & UX conventions](/project/ui-ux.md) — the Security view's key list, enable toggle, rotate and scope chips.
 * [UI & UX conventions](/project/ui-ux.md) — the Security view's MCP key editor.
-* [Delivered implementation](/project/implementation-status.md) — the endpoints and tested
-  behaviours.
+* [Update lifecycle, rollback retention, and self-explained audit logging](/project/update-audit-and-rollback.md) — `AuditLogEnricher` and update/rollback tracking.
+* [Contextual AI assistant and smart recommendations](/project/ai-assistant.md) — built-in LLM copilot invoking scoped MCP tools safely.
+* [Enterprise RBAC and revocable user sessions](/project/enterprise-rbac-and-sessions.md) — `CustomRole` and `Team` scope inspection.
 
 [^mcp-src]: McpAndWebhookEngine.cs — McpApiKeyService, McpScopes and McpServer
 [^program-cs]: Program.cs — /mcp endpoint and /api/mcp/keys management

@@ -2,11 +2,17 @@
 import type {
   AcmeConfig,
   AcmeSettings,
+  AiChatResponse,
+  AiInputMessage,
+  AiPageContext,
+  AiProviderTestResult,
   AuditLogEntry,
+  AuditQueryResponse,
   CertificateInfo,
   ContainerMetricsResponse,
   ContainerNetworkHistory,
   ConvertResult,
+  CustomRoleInfo,
   CveFinding,
   CveScanResult,
   DashboardResponse,
@@ -23,6 +29,7 @@ import type {
   HealthInfo,
   KubeClusterInfo,
   LandingResponse,
+  LlmProviderInfo,
   McpKeyInfo,
   NetworkSummary,
   PasskeyInfo,
@@ -30,16 +37,24 @@ import type {
   PortalAppInput,
   PortalCandidatesResponse,
   PortalProxyLogEntry,
+  RecommendationItem,
   RegistryInfo,
+  RetainedImageInfo,
+  SelfRollbackImageInfo,
   SelfUpdateStatus,
   SessionUser,
   StackSecretMeta,
   StackStats,
   StackSummary,
+  StackUpdateCheckResult,
   SystemInfo,
   SystemSettings,
   TarEntryInfo,
+  TeamInfo,
+  TerminalSessionCreateRequest,
+  UpdateHistoryEntry,
   UserInfo,
+  UserSessionInfo,
   WebhookInfo
 } from './types';
 import type { YamlIssue } from './yaml';
@@ -170,6 +185,8 @@ export const api = {
     post<{ authenticated: boolean }>('/api/auth/passkey/login/complete', { flowId, credential }),
   deletePasskey: (id: number) => del<{ ok: boolean }>(`/api/auth/passkey/${id}`),
   oidcProviders: () => get<{ google: boolean; microsoft: boolean }>('/api/auth/oidc/providers'),
+  mySessions: () => get<UserSessionInfo[]>('/api/auth/sessions'),
+  revokeMySession: (sid: string) => del<{ revoked: boolean }>(`/api/auth/sessions/${encodeURIComponent(sid)}`),
 
   // ── System ──────────────────────────────────────────────────────────────
   systemInfo: () => get<SystemInfo>('/api/system/info'),
@@ -183,6 +200,64 @@ export const api = {
     return get<DashboardResponse>(`/api/system/dashboard${query ? `?${query}` : ''}`);
   },
   audit: (limit = 200) => get<AuditLogEntry[]>(`/api/system/audit?limit=${limit}`),
+  auditQuery: (params: {
+    limit?: number;
+    offset?: number;
+    actor?: string;
+    category?: string;
+    action?: string;
+    target?: string;
+    filter?: string;
+    success?: boolean;
+    from?: string;
+    to?: string;
+  } = {}) => {
+    const qs = new URLSearchParams({ envelope: '1' });
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    if (params.actor) qs.set('actor', params.actor);
+    if (params.category) qs.set('category', params.category);
+    if (params.action) qs.set('action', params.action);
+    if (params.target) qs.set('target', params.target);
+    if (params.filter) qs.set('filter', params.filter);
+    if (params.success !== undefined) qs.set('success', String(params.success));
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    return get<AuditQueryResponse>(`/api/system/audit?${qs.toString()}`);
+  },
+  auditExportUrl: (
+    format: 'csv' | 'jsonl',
+    params: { actor?: string; category?: string; action?: string; target?: string; filter?: string; success?: boolean; from?: string; to?: string; limit?: number } = {}
+  ) => {
+    const qs = new URLSearchParams({ format, limit: String(params.limit ?? 1000) });
+    if (params.actor) qs.set('actor', params.actor);
+    if (params.category) qs.set('category', params.category);
+    if (params.action) qs.set('action', params.action);
+    if (params.target) qs.set('target', params.target);
+    if (params.filter) qs.set('filter', params.filter);
+    if (params.success !== undefined) qs.set('success', String(params.success));
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    return `/api/system/audit?${qs.toString()}`;
+  },
+  recommendations: (params?: { view?: string; hostId?: number | null; target?: string | null }) => {
+    const qs = new URLSearchParams();
+    if (params?.view) qs.set('view', params.view);
+    if (params?.hostId) qs.set('hostId', String(params.hostId));
+    if (params?.target) qs.set('target', params.target);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return get<RecommendationItem[]>(`/api/system/recommendations${suffix}`);
+  },
+  updateHistory: (params?: { targetKind?: string; targetName?: string; eventKind?: string; filter?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.targetKind) qs.set('targetKind', params.targetKind);
+    if (params?.targetName) qs.set('targetName', params.targetName);
+    if (params?.eventKind) qs.set('eventKind', params.eventKind);
+    if (params?.filter) qs.set('filter', params.filter);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return get<UpdateHistoryEntry[]>(`/api/updates/history${suffix}`);
+  },
   sslRegenerate: (dnsNames: string[], ipAddresses: string[]) =>
     post<{ ok: boolean; subject: string; thumbprint: string; expires: string }>('/api/system/ssl/regenerate', {
       dnsNames,
@@ -190,8 +265,22 @@ export const api = {
     }),
   sslDownloadUrl: '/api/system/ssl/download',
   systemSettings: () => get<SystemSettings>('/api/system/settings'),
-  saveSystemSettings: (payload: { portalDomain?: string; lanIp?: string; regenerateCertificate?: boolean }) =>
-    put<{ ok: boolean; portalDomain: string; certificate: CertificateInfo }>('/api/system/settings', payload),
+  saveSystemSettings: (payload: {
+    portalDomain?: string;
+    lanIp?: string;
+    regenerateCertificate?: boolean;
+    auditRetentionDays?: number;
+    defaultTheme?: 'dark' | 'light' | 'system';
+    defaultDensity?: 'compact' | 'comfortable';
+  }) =>
+    put<{
+      ok: boolean;
+      portalDomain: string;
+      auditRetentionDays: number;
+      defaultTheme?: 'dark' | 'light' | 'system';
+      defaultDensity?: 'compact' | 'comfortable';
+      certificate: CertificateInfo;
+    }>('/api/system/settings', payload),
 
   // ── Let's Encrypt (ACME) ────────────────────────────────────────────────
   acmeSettings: () => get<AcmeSettings>('/api/system/acme'),
@@ -208,9 +297,14 @@ export const api = {
     dailyTime: string;
     schedule: { day: number; time: string }[];
     pruneOldImages: boolean;
+    keepRollbackImages?: number;
   }) => put<SelfUpdateStatus>('/api/system/self-update', payload),
   checkSelfUpdate: () => post<SelfUpdateStatus>('/api/system/self-update/check'),
   applySelfUpdate: () => post<{ started: boolean; message: string }>('/api/system/self-update/apply'),
+  selfUpdateHistory: (limit = 50) =>
+    get<{ history: UpdateHistoryEntry[]; rollbackImages: SelfRollbackImageInfo[] }>(`/api/system/self-update/history?limit=${limit}`),
+  rollbackSelfUpdate: (imageId: string) =>
+    post<{ started: boolean; message: string }>('/api/system/self-update/rollback', { imageId }),
 
   // ── Portal ──────────────────────────────────────────────────────────────
   landing: (includeHidden = false) =>
@@ -249,7 +343,18 @@ export const api = {
   stackAction: (name: string, action: string, hostId?: number) =>
     post<unknown>(`/api/stacks/${encodeURIComponent(name)}/action${hostId ? `?hostId=${hostId}` : ''}`, { action }),
   setAutoUpdate: (name: string, payload: Record<string, unknown>) =>
-    put<{ saved: boolean }>(`/api/stacks/${encodeURIComponent(name)}/autoupdate`, payload),
+    put<{ saved: boolean; keepRollbackImages?: number }>(`/api/stacks/${encodeURIComponent(name)}/autoupdate`, payload),
+  checkStackUpdates: (name: string, hostId?: number) =>
+    post<StackUpdateCheckResult>(`/api/stacks/${encodeURIComponent(name)}/check-updates${hostId ? `?hostId=${hostId}` : ''}`),
+  stackUpdateHistory: (name: string, hostId?: number, limit = 50) =>
+    get<{ name: string; meta: unknown; rollbackImages: RetainedImageInfo[]; history: UpdateHistoryEntry[] }>(
+      `/api/stacks/${encodeURIComponent(name)}/update-history?limit=${limit}${hostId ? `&hostId=${hostId}` : ''}`
+    ),
+  rollbackStack: (name: string, payload?: { imageId?: string; serviceName?: string }, hostId?: number) =>
+    post<{ rolledBack: boolean; name: string; imageId?: string | null }>(
+      `/api/stacks/${encodeURIComponent(name)}/rollback${hostId ? `?hostId=${hostId}` : ''}`,
+      payload ?? {}
+    ),
   setStackSettings: (name: string, payload: { startDelayAfterRebootSeconds: number }) =>
     put<{ saved: boolean; startDelayAfterRebootSeconds: number }>(`/api/stacks/${encodeURIComponent(name)}/settings`, payload),
   convertDockerRun: (command: string) => post<ConvertResult>('/api/stacks/convert/docker-run', { source: command }),
@@ -498,11 +603,69 @@ export const api = {
   users: () => get<UserInfo[]>('/api/users'),
   pendingUsers: () => get<UserInfo[]>('/api/users/pending'),
   approveUser: (id: number, role: string) => post<{ approved: boolean }>(`/api/users/${id}/approve`, { role }),
-  updateUser: (id: number, payload: { role?: string; disabled?: boolean }) =>
-    put<{ updated: boolean; role: string; disabled: boolean }>(`/api/users/${id}`, payload),
-  createUser: (payload: { username: string; password: string; email?: string; role?: string }) =>
+  updateUser: (
+    id: number,
+    payload: { role?: string; disabled?: boolean; customRoleId?: number | null; clearCustomRole?: boolean; teamIds?: number[] }
+  ) =>
+    put<{ updated: boolean; role: string; disabled: boolean; customRoleId?: number | null }>(`/api/users/${id}`, payload),
+  createUser: (payload: { username: string; password: string; email?: string; role?: string; customRoleId?: number | null; teamIds?: number[] }) =>
     post<{ id: number; username: string; role: string }>('/api/users', payload),
   deleteUser: (id: number) => del<{ deleted: boolean }>(`/api/users/${id}`),
+  userSessions: (id: number) => get<UserSessionInfo[]>(`/api/users/${id}/sessions`),
+  revokeAllUserSessions: (id: number) => del<{ revoked: number }>(`/api/users/${id}/sessions`),
+  revokeUserSession: (id: number, sid: string) => del<{ revoked: boolean }>(`/api/users/${id}/sessions/${encodeURIComponent(sid)}`),
+
+  // ── Enterprise RBAC (Roles & Teams) ─────────────────────────────────────
+  rbacRoles: () => get<CustomRoleInfo[]>('/api/rbac/roles'),
+  createRbacRole: (payload: { name: string; description: string; scopes: string }) =>
+    post<CustomRoleInfo>('/api/rbac/roles', payload),
+  updateRbacRole: (id: number, payload: { name?: string; description?: string; scopes?: string }) =>
+    put<CustomRoleInfo>(`/api/rbac/roles/${id}`, payload),
+  deleteRbacRole: (id: number) => del<{ deleted: boolean }>(`/api/rbac/roles/${id}`),
+  rbacTeams: () => get<TeamInfo[]>('/api/rbac/teams'),
+  createRbacTeam: (payload: { name: string; description: string; roleId?: number | null; scopes?: string; externalGroup?: string; memberIds?: number[] }) =>
+    post<TeamInfo>('/api/rbac/teams', payload),
+  updateRbacTeam: (id: number, payload: { name?: string; description?: string; roleId?: number | null; scopes?: string; externalGroup?: string; memberIds?: number[] }) =>
+    put<TeamInfo>(`/api/rbac/teams/${id}`, payload),
+  deleteRbacTeam: (id: number) => del<{ deleted: boolean }>(`/api/rbac/teams/${id}`),
+
+  // ── Contextual AI / LLM Connections ─────────────────────────────────────
+  aiProviders: () => get<LlmProviderInfo[]>('/api/ai/providers'),
+  saveAiProvider: (payload: {
+    id?: number | null;
+    name: string;
+    kind: string;
+    baseUrl?: string | null;
+    model: string;
+    region?: string | null;
+    accessKeyId?: string | null;
+    apiKey?: string | null;
+    secretKey?: string | null;
+    sessionToken?: string | null;
+    isDefault: boolean;
+    enabled: boolean;
+    allowToolExecution: boolean;
+    mcpScopeCap?: string;
+    maxToolSteps?: number;
+  }) => post<LlmProviderInfo>('/api/ai/providers', payload),
+  deleteAiProvider: (id: number) => del<{ deleted: boolean }>(`/api/ai/providers/${id}`),
+  testAiProvider: (id: number) => post<AiProviderTestResult>(`/api/ai/providers/${id}/test`),
+  aiChat: (payload: { providerId?: number | null; messages: AiInputMessage[]; context?: AiPageContext }) =>
+    post<AiChatResponse>('/api/ai/chat', payload),
+  aiConfirm: (token: string, approved: boolean) =>
+    post<AiChatResponse>('/api/ai/chat/confirm', { token, approved }),
+
+  // ── HTTP Fallback Interactive Terminal ───────────────────────────────────
+  createTerminalSession: (payload: TerminalSessionCreateRequest) =>
+    post<{ sessionId: string; label: string }>('/api/terminal/sessions', payload),
+  terminalStreamUrl: (sid: string, afterSeq = 0) =>
+    `/api/terminal/sessions/${encodeURIComponent(sid)}/stream?afterSeq=${afterSeq}`,
+  terminalPoll: (sid: string, afterSeq = 0) =>
+    get<{ chunks: { seq: number; b64: string }[]; closed: boolean }>(`/api/terminal/sessions/${encodeURIComponent(sid)}/poll?afterSeq=${afterSeq}`),
+  terminalInput: (sid: string, data: string) =>
+    post<{ ok: boolean }>(`/api/terminal/sessions/${encodeURIComponent(sid)}/input`, { data }),
+  closeTerminalSession: (sid: string) =>
+    del<{ closed: boolean }>(`/api/terminal/sessions/${encodeURIComponent(sid)}`),
   mcpKeys: () =>
     get<{ id: number; name: string; prefix: string; scopes: string; enabled: boolean; createdAt: string }[]>(
       '/api/mcp/keys'

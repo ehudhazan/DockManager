@@ -3,8 +3,57 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
+:root,
+html.dark {
   color-scheme: dark;
+  --ink-950: 6 8 13;
+  --ink-900: 11 15 23;
+  --ink-850: 16 21 31;
+  --ink-800: 22 28 40;
+  --ink-700: 35 43 59;
+  --ink-600: 57 67 90;
+  --accent: 56 189 248;
+  --accent-soft: 14 165 233;
+  --accent-muted: 30 58 95;
+  --body-bg: #06080d;
+  --body-fg: #e5e7eb;
+  --scroll-thumb: #232b3b;
+  --scroll-thumb-hover: #39435a;
+}
+
+html.light {
+  color-scheme: light;
+  --ink-950: 248 250 252;
+  --ink-900: 241 245 249;
+  --ink-850: 255 255 255;
+  --ink-800: 226 232 240;
+  --ink-700: 203 213 225;
+  --ink-600: 148 163 184;
+  --accent: 2 132 199;
+  --accent-soft: 3 105 161;
+  --accent-muted: 224 242 254;
+  --body-bg: #f1f5f9;
+  --body-fg: #0f172a;
+  --scroll-thumb: #cbd5e1;
+  --scroll-thumb-hover: #94a3b8;
+}
+
+:root {
+  --density-card-pad: 1rem;
+  --density-gap: 0.75rem;
+  --density-row-py: 0.5rem;
+}
+
+html[data-density='compact'] {
+  --density-card-pad: 0.75rem;
+  --density-gap: 0.5rem;
+  --density-row-py: 0.35rem;
+}
+
+html[data-density='comfortable'] {
+  --density-card-pad: 1.25rem;
+  --density-gap: 1rem;
+  --density-row-py: 0.65rem;
 }
 
 html,
@@ -19,25 +68,95 @@ body {
      positioned info tooltip near the viewport edge — without creating a scroll
      container that would break the sticky header. */
   overflow-x: clip;
-  background:
-    radial-gradient(1200px 600px at 100% -10%, rgba(56, 189, 248, 0.07), transparent 60%),
-    radial-gradient(900px 500px at -10% 110%, rgba(52, 211, 153, 0.05), transparent 55%),
-    #06080d;
-  color: #e5e7eb;
+  background: var(--body-bg);
+  color: var(--body-fg);
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
   overscroll-behavior: none;
 }
 
+html.dark body {
+  background:
+    radial-gradient(1200px 600px at 100% -10%, rgba(56, 189, 248, 0.07), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgba(52, 211, 153, 0.05), transparent 55%),
+    #06080d;
+}
+
+html.light body {
+  background:
+    radial-gradient(1200px 600px at 100% -10%, rgba(2, 132, 199, 0.06), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgba(16, 185, 129, 0.05), transparent 55%),
+    #f1f5f9;
+}
+
+/* Crisp light-mode contrast overrides for dark-first Tailwind utility shades. */
+html.light .text-white { color: #0f172a; }
+html.light .btn-primary,
+html.light .btn-primary * { color: #ffffff; }
+html.light .text-slate-100 { color: #0f172a; }
+html.light .text-slate-200 { color: #1e293b; }
+html.light .text-slate-300 { color: #334155; }
+html.light .text-slate-400 { color: #475569; }
+html.light .text-slate-500 { color: #64748b; }
+
+html.light .bg-emerald-950\/60,
+html.light .bg-emerald-950\/50 { background-color: #d1fae5; }
+html.light .text-emerald-300,
+html.light .text-emerald-200,
+html.light .text-emerald-400 { color: #065f46; }
+html.light .border-emerald-800\/60,
+html.light .border-emerald-800\/70 { border-color: #6ee7b7; }
+
+html.light .bg-amber-950\/60,
+html.light .bg-amber-950\/50,
+html.light .bg-amber-950\/40 { background-color: #fef3c7; }
+html.light .text-amber-300,
+html.light .text-amber-200,
+html.light .text-amber-400 { color: #92400e; }
+html.light .border-amber-800\/60,
+html.light .border-amber-800\/70 { border-color: #fcd34d; }
+
+html.light .bg-red-950\/60,
+html.light .bg-red-950\/50,
+html.light .bg-red-950\/40 { background-color: #fee2e2; }
+html.light .text-red-300,
+html.light .text-red-200,
+html.light .text-red-400 { color: #991b1b; }
+html.light .border-red-900\/60,
+html.light .border-red-800\/60 { border-color: #fca5a5; }
+
+html.light .bg-sky-950\/60,
+html.light .bg-sky-950\/50 { background-color: #e0f2fe; }
+html.light .text-sky-300,
+html.light .text-sky-200,
+html.light .text-sky-400 { color: #075985; }
+html.light .border-sky-800\/60 { border-color: #7dd3fc; }
+
+html.light .bg-violet-950\/60,
+html.light .bg-violet-950\/50 { background-color: #ede9fe; }
+html.light .text-violet-300,
+html.light .text-violet-200 { color: #5b21b6; }
+html.light .border-violet-800\/60 { border-color: #c4b5fd; }
+
+html.light .card {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+/* Terminal always renders as a readable dark console surface regardless of light/dark UI chrome. */
+.terminal-surface,
+.terminal-surface * {
+  color: #e5e7eb;
+}
+
 /* Comfortable, accessible focus rings everywhere. */
 :focus-visible {
-  outline: 2px solid rgba(56, 189, 248, 0.8);
+  outline: 2px solid rgba(var(--accent) / 0.85);
   outline-offset: 2px;
   border-radius: 6px;
 }
 
 ::selection {
-  background: rgba(56, 189, 248, 0.3);
+  background: rgba(var(--accent) / 0.3);
 }
 
 kbd {
@@ -53,11 +172,11 @@ kbd {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #232b3b;
+  background: var(--scroll-thumb);
   border-radius: 6px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #39435a;
+  background: var(--scroll-thumb-hover);
 }
 
 @media (max-width: 768px) {
@@ -69,7 +188,10 @@ kbd {
 
 @layer components {
   .card {
-    @apply rounded-xl border border-ink-700 bg-ink-850/70 backdrop-blur transition-colors;
+    @apply rounded-xl border border-ink-700 bg-ink-850/80 backdrop-blur transition-colors;
+  }
+  .dense-card {
+    padding: var(--density-card-pad);
   }
   .btn {
     @apply inline-flex min-h-[2.25rem] items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium

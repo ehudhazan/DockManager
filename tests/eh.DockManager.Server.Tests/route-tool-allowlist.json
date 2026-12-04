@@ -139,7 +139,16 @@
     "POST /api/webhooks": "save_webhook",
     "DELETE /api/webhooks/{id:long}": "delete_webhook",
     "POST /api/webhooks/{id:long}/test": "test_webhook",
-    "GET /api/events/recent": "get_events"
+    "GET /api/events/recent": "get_events",
+    "GET /api/rbac/roles": "list_rbac_roles",
+    "GET /api/rbac/teams": "list_rbac_teams",
+    "GET /api/system/recommendations": "get_recommendations",
+    "GET /api/system/self-update/history": "get_self_update_history",
+    "POST /api/system/self-update/rollback": "rollback_self_update",
+    "GET /api/updates/history": "list_update_history",
+    "POST /api/stacks/{name}/check-updates": "check_stack_updates",
+    "GET /api/stacks/{name}/update-history": "get_stack_update_history",
+    "POST /api/stacks/{name}/rollback": "rollback_stack"
   },
   "allowlist": {
     "GET /api/auth/me": "Browser session identity check (excluded from MCP by design).",
@@ -171,6 +180,28 @@
     "DELETE /api/mcp/keys/{id:long}": "MCP API key revocation is intentionally excluded from MCP by security policy.",
     "DELETE /api/portal/apps/{subdomain}/logs": "Log deletion/clearing is intentionally excluded from MCP by security policy (MCP logs are read-only).",
     "GET /api/portal/apps/{subdomain}/icon": "Binary favicon proxy for Portal card <img> tags in browser UI.",
-    "GET /api/events/stream": "Long-lived browser SSE stream; MCP agents poll get_events instead."
+    "GET /api/events/stream": "Long-lived browser SSE stream; MCP agents poll get_events instead.",
+    "GET /api/auth/sessions": "Self-service browser session inspection (excluded from MCP by security policy).",
+    "DELETE /api/auth/sessions/{sid}": "Self-service browser session revocation (excluded from MCP by security policy).",
+    "GET /api/users/{id:long}/sessions": "Administrative browser session inspection (excluded from MCP by security policy).",
+    "DELETE /api/users/{id:long}/sessions": "Administrative revocation of all user sessions (excluded from MCP by security policy).",
+    "DELETE /api/users/{id:long}/sessions/{sid}": "Administrative revocation of a specific user session (excluded from MCP by security policy).",
+    "POST /api/rbac/roles": "Enterprise custom RBAC role creation (excluded from MCP to prevent privilege escalation).",
+    "PUT /api/rbac/roles/{id:long}": "Enterprise custom RBAC role update (excluded from MCP to prevent privilege escalation).",
+    "DELETE /api/rbac/roles/{id:long}": "Enterprise custom RBAC role deletion (excluded from MCP to prevent privilege escalation).",
+    "POST /api/rbac/teams": "Enterprise RBAC team creation (excluded from MCP to prevent privilege escalation).",
+    "PUT /api/rbac/teams/{id:long}": "Enterprise RBAC team update (excluded from MCP to prevent privilege escalation).",
+    "DELETE /api/rbac/teams/{id:long}": "Enterprise RBAC team deletion (excluded from MCP to prevent privilege escalation).",
+    "GET /api/ai/providers": "Browser AI provider settings view (excluded from MCP to isolate model configuration).",
+    "POST /api/ai/providers": "Browser AI provider creation/update holding encrypted API credentials (excluded from MCP by security policy).",
+    "DELETE /api/ai/providers/{id:long}": "Browser AI provider deletion (excluded from MCP by security policy).",
+    "POST /api/ai/providers/{id:long}/test": "Interactive browser AI provider connectivity probe (excluded from MCP).",
+    "POST /api/ai/chat": "Built-in browser AI assistant chat orchestration endpoint (MCP clients are already external LLMs).",
+    "POST /api/ai/chat/confirm": "Interactive browser user confirmation + TOTP step-up for AI write actions (excluded from MCP).",
+    "POST /api/terminal/sessions": "Interactive browser HTTP/SSE/long-poll terminal auto-downgrade when WebSockets are blocked (MCP uses exec_command).",
+    "GET /api/terminal/sessions/{sid}/stream": "Server-Sent Events stream for HTTP fallback interactive browser terminal.",
+    "GET /api/terminal/sessions/{sid}/poll": "HTTP long-poll output fetch for HTTP fallback interactive browser terminal when SSE is blocked.",
+    "POST /api/terminal/sessions/{sid}/input": "Interactive browser stdin relay for HTTP fallback terminal.",
+    "DELETE /api/terminal/sessions/{sid}": "Interactive browser HTTP fallback terminal teardown."
   }
 }

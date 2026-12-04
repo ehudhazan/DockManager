@@ -36,7 +36,8 @@ RUN dotnet restore eh.DockManager.Server/eh.DockManager.Server.csproj -r linux-x
 COPY src/eh.DockManager.Server/ ./eh.DockManager.Server/
 COPY --from=ui-build /eh.DockManager.Server/wwwroot ./eh.DockManager.Server/wwwroot/
 WORKDIR /src/eh.DockManager.Server
-RUN dotnet publish -c Release -r linux-x64 --no-restore -p:BuildNumber="$BUILD_NUMBER" -o /app/publish
+RUN dotnet publish -c Release -r linux-x64 --no-restore -p:BuildNumber="$BUILD_NUMBER" -o /app/publish \
+    && find /app/publish -type f \( -name '*.pdb' -o -name '*.xml' -o -name '*.dbg' \) -delete
 
 # ── Stage 3: Distroless, non-root, read-only runtime (no shell, no package manager) ───────────────
 FROM ${RUNTIME_IMAGE} AS final

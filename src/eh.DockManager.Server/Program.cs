@@ -13,6 +13,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using System.Web;
+using eh.DockManager.Server.Ai;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
 using eh.DockManager.Server.Kubernetes;
@@ -90,6 +91,12 @@ var vault = new CryptoVault(EhConstants.MasterKeyPath);
 var certificateManager = new CertificateManager(bootstrapLoggerFactory.CreateLogger<CertificateManager>(), vault: vault);
 var store = new SqliteWalStore(EhConstants.DbPath);
 await store.InitializeAsync();
+// Prune expired audit entries once on boot using the configured retention window (default 90 days).
+{
+    var retRaw = await store.GetConfigAsync("audit.retentionDays");
+    var retDays = int.TryParse(retRaw, out var parsedRet) ? Math.Clamp(parsedRet, 7, 3650) : 90;
+    await store.PruneOldAuditLogsAsync(DateTimeOffset.UtcNow.AddDays(-retDays));
+}
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -128,6 +135,14 @@ builder.Services.AddRateLimiter(o =>
             Window = TimeSpan.FromMinutes(1),
             QueueLimit = 0
         }));
+    o.AddPolicy("ai", httpCtx => RateLimitPartition.GetFixedWindowLimiter(
+        httpCtx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 30,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0
+        }));
 });
 
 builder.Services.AddHttpClient();
@@ -137,6 +152,7 @@ builder.Services.AddHttpClient("import")
 builder.Services.AddHttpClient("saml").ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient("osv");
 builder.Services.AddHttpClient("webhook").ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddHttpClient("llm").ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(90));
 // ACME needs long-poll style requests while the CA validates an http-01 challenge.
 builder.Services.AddHttpClient("acme").ConfigureHttpClient(c => c.Timeout = TimeSpan.FromSeconds(30));
 
@@ -148,12 +164,15 @@ builder.Services.ConfigureHttpJsonOptions(o =>
 
 // ── Core services ────────────────────────────────────────────────────────────
 builder.Services.AddSingleton<DockerClientFactory>();
+builder.Services.AddSingleton<HttpTerminalSessionManager>();
 builder.Services.AddSingleton<DockerCveScanner>();
 builder.Services.AddSingleton<ComposeParser>();
 builder.Services.AddSingleton<ComposeSchemaValidator>();
 builder.Services.AddSingleton<ComposeStackService>();
 builder.Services.AddSingleton<KubeClusterService>();
 builder.Services.AddSingleton<AuthService>();
+builder.Services.AddSingleton<SessionService>();
+builder.Services.AddSingleton<RbacService>();
 builder.Services.AddSingleton<ExternalIdentityService>();
 builder.Services.AddSingleton<PasskeyService>();
 builder.Services.AddSingleton<SamlAssertionReplayProtector>();
@@ -184,6 +203,8 @@ builder.Services.AddSingleton<NetworkMetricsTracker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<NetworkMetricsTracker>());
 builder.Services.AddSingleton<HostMetricsCollector>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<HostMetricsCollector>());
+builder.Services.AddSingleton<RecommendationsEngine>();
+builder.Services.AddSingleton<LlmAssistantService>();
 builder.Services.AddSingleton<EventRingBuffer>();
 
 // ── Response compression (Zstd > Brotli > Gzip) ──────────────────────────────
@@ -281,6 +302,21 @@ authBuilder.AddCookie("eh.cookie", o =>
         ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
         return Task.CompletedTask;
     };
+    o.Events.OnValidatePrincipal = async ctx =>
+    {
+        var sid = ctx.Principal?.FindFirst(EhClaims.SessionId)?.Value;
+        var uidRaw = ctx.Principal?.FindFirst(EhClaims.UserId)?.Value;
+        if (!string.IsNullOrWhiteSpace(sid) && long.TryParse(uidRaw, out var uid))
+        {
+            var sessionSvc = ctx.HttpContext.RequestServices.GetRequiredService<SessionService>();
+            var valid = await sessionSvc.ValidateSessionAsync(sid, uid, ctx.HttpContext.RequestAborted);
+            if (!valid)
+            {
+                ctx.RejectPrincipal();
+                await ctx.HttpContext.SignOutAsync("eh.cookie");
+            }
+        }
+    };
 });
 
 void AddOidcProvider(OidcProviderConfig config, string scheme, string authority, string[] scopes)
@@ -350,7 +386,12 @@ void AddOidcProvider(OidcProviderConfig config, string scheme, string authority,
 
                 // Replace the external ClaimsPrincipal with DockManager's authoritative local claims
                 // so upstream provider role claims can never escalate privileges.
-                ctx.Principal = authSvc.BuildPrincipal(user, scheme);
+                var sessSvc = ctx.HttpContext.RequestServices.GetRequiredService<SessionService>();
+                var sid = await sessSvc.CreateSessionAsync(user,
+                    ctx.HttpContext.Connection.RemoteIpAddress?.ToString(),
+                    ctx.HttpContext.Request.Headers.UserAgent.FirstOrDefault(),
+                    scheme, ctx.HttpContext.RequestAborted);
+                ctx.Principal = authSvc.BuildPrincipal(user, scheme, sid);
             }
         };
     });
@@ -402,6 +443,8 @@ var services = app.Services;
 // ── Startup initialisation ───────────────────────────────────────────────────
 var startupLog = services.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
 var authService = services.GetRequiredService<AuthService>();
+var sessionService = services.GetRequiredService<SessionService>();
+var rbacService = services.GetRequiredService<RbacService>();
 var samlSp = services.GetRequiredService<SamlSpService>();
 var samlIdp = services.GetRequiredService<SamlIdpService>();
 var portalConfigurator = services.GetRequiredService<PortalProxyConfigurator>();
@@ -569,6 +612,76 @@ app.Use(async (ctx, next) =>
     await next();
 });
 
+// Universal server-side audit safety net: every state-changing /api/* call is guaranteed an audit entry,
+// even when a route doesn't emit a domain-specific record of its own.
+app.Use(async (ctx, next) =>
+{
+    var path = ctx.Request.Path;
+    var method = ctx.Request.Method;
+    var track = path.StartsWithSegments("/api")
+        && (HttpMethods.IsPost(method) || HttpMethods.IsPut(method) || HttpMethods.IsDelete(method) || HttpMethods.IsPatch(method))
+        && !path.StartsWithSegments("/api/stacks/validate")
+        && !path.StartsWithSegments("/api/stacks/convert")
+        && !path.StartsWithSegments("/api/auth/passkey/register/begin")
+        && !path.StartsWithSegments("/api/auth/passkey/login/begin")
+        && !(path.StartsWithSegments("/api/terminal") && path.Value?.EndsWith("/input", StringComparison.OrdinalIgnoreCase) == true)
+        && !string.Equals(path.Value, "/api/ai/chat", StringComparison.OrdinalIgnoreCase);
+    if (!track)
+    {
+        await next();
+        return;
+    }
+
+    var flag = AuditContext.BeginRequest();
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    try
+    {
+        await next();
+        sw.Stop();
+        if (!flag[0])
+        {
+            var (action, target) = AuditLogEnricher.DeriveFromHttpRequest(method, path.Value ?? "/api");
+            var actorName = ctx.User.FindFirst(EhClaims.Username)?.Value;
+            var ok = ctx.Response.StatusCode < 400;
+            // Skip logging expected 403 step-up challenges as failures if user merely cancelled prompt,
+            // or record status clearly so all denied/failed attempts are auditable.
+            await store.AddAuditAsync(new AuditLog
+            {
+                Actor = ActorKind.WebUi,
+                ActorDetail = actorName,
+                Action = action,
+                Target = target,
+                Detail = $"{method} {path.Value} -> HTTP {ctx.Response.StatusCode} ({sw.ElapsedMilliseconds}ms)",
+                Success = ok,
+                Timestamp = DateTimeOffset.UtcNow
+            }, CancellationToken.None);
+        }
+    }
+    catch (Exception ex)
+    {
+        sw.Stop();
+        if (!flag[0])
+        {
+            var (action, target) = AuditLogEnricher.DeriveFromHttpRequest(method, path.Value ?? "/api");
+            await store.AddAuditAsync(new AuditLog
+            {
+                Actor = ActorKind.WebUi,
+                ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+                Action = action,
+                Target = target,
+                Detail = $"{method} {path.Value} failed after {sw.ElapsedMilliseconds}ms: {ex.Message}",
+                Success = false,
+                Timestamp = DateTimeOffset.UtcNow
+            }, CancellationToken.None);
+        }
+        throw;
+    }
+    finally
+    {
+        AuditContext.Clear();
+    }
+});
+
 // Runs after authentication & authorization so unauthenticated visitors cannot wake protected apps.
 app.UseMiddleware<ServerlessWakeMiddleware>();
 
@@ -578,6 +691,7 @@ app.UseMiddleware<ServerlessWakeMiddleware>();
 var compose = services.GetRequiredService<ComposeStackService>();
 var composeParser = services.GetRequiredService<ComposeParser>();
 var dockerFactory = services.GetRequiredService<DockerClientFactory>();
+var terminalSessions = services.GetRequiredService<HttpTerminalSessionManager>();
 var cveScanner = services.GetRequiredService<DockerCveScanner>();
 var kube = services.GetRequiredService<KubeClusterService>();
 var passkeys = services.GetRequiredService<PasskeyService>();
@@ -587,6 +701,8 @@ var mcpKeys = services.GetRequiredService<McpApiKeyService>();
 var notifier = services.GetRequiredService<WebhookNotifier>();
 var wol = services.GetRequiredService<WakeOnLanService>();
 var networkTracker = services.GetRequiredService<NetworkMetricsTracker>();
+var recommendations = services.GetRequiredService<RecommendationsEngine>();
+var llmAssistant = services.GetRequiredService<LlmAssistantService>();
 var exporter = new ContainerToComposeExporter();
 var bootId = Guid.NewGuid().ToString("n")[..12];
 var appVersion = ComputeAppVersion(app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot"));
@@ -657,6 +773,7 @@ auth.MapGet("/me", async (HttpContext ctx) =>
     if (ctx.User.Identity?.IsAuthenticated != true) return Results.Json(new { authenticated = false });
     var userId = CurrentUserId(ctx);
     var user = userId is not null ? await store.GetUserByIdAsync(userId.Value, ctx.RequestAborted) : null;
+    var rbac = user is not null ? await rbacService.ResolveEffectiveAsync(user, ctx.RequestAborted) : null;
     return Results.Json(new
     {
         authenticated = true,
@@ -666,6 +783,10 @@ auth.MapGet("/me", async (HttpContext ctx) =>
         role = ctx.User.FindFirst(EhClaims.Role)?.Value,
         provider = ctx.User.FindFirst(EhClaims.Provider)?.Value,
         amr = ctx.User.FindFirst(EhClaims.Amr)?.Value,
+        sessionId = ctx.User.FindFirst(EhClaims.SessionId)?.Value,
+        customRole = rbac?.CustomRoleName,
+        teams = rbac?.TeamNames ?? new List<string>(),
+        effectiveScopes = rbac?.ScopeString ?? "",
         totpEnabled = user?.TotpEnabled ?? false,
         stepUpExpiresAt = userId is not null ? authService.GetStepUpExpiry(userId.Value) : null
     });
@@ -691,7 +812,11 @@ auth.MapPost("/login", async (HttpContext ctx) =>
             return Results.Json(new { error = "Invalid credentials." }, statusCode: StatusCodes.Status401Unauthorized);
     }
 
-    var principal = authService.BuildPrincipal(user!, "pwd");
+    var sid = await sessionService.CreateSessionAsync(user!,
+        ctx.Connection.RemoteIpAddress?.ToString(),
+        ctx.Request.Headers.UserAgent.FirstOrDefault(),
+        "pwd", ctx.RequestAborted);
+    var principal = authService.BuildPrincipal(user!, "pwd", sid);
     await ctx.SignInAsync("eh.cookie", principal, new AuthenticationProperties { IsPersistent = true });
     await store.AddAuditAsync(new AuditLog
     {
@@ -703,9 +828,51 @@ auth.MapPost("/login", async (HttpContext ctx) =>
 
 auth.MapPost("/logout", async (HttpContext ctx) =>
 {
+    var username = ctx.User.FindFirst(EhClaims.Username)?.Value;
     if (CurrentUserId(ctx) is { } uid) authService.ClearStepUp(uid);
+    var sid = ctx.User.FindFirst(EhClaims.SessionId)?.Value;
+    if (!string.IsNullOrWhiteSpace(sid))
+        await sessionService.RevokeSessionAsync(sid, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = username,
+        Action = "auth.logout",
+        Target = sid?[..Math.Min(12, sid.Length)],
+        Detail = "Signed out and revoked current browser session",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     await ctx.SignOutAsync("eh.cookie");
     return Results.Ok(new { ok = true });
+}).RequireAuthorization("eh-authenticated");
+
+auth.MapGet("/sessions", async (HttpContext ctx) =>
+{
+    var uid = CurrentUserId(ctx);
+    if (uid is null) return Results.Unauthorized();
+    var currentSid = ctx.User.FindFirst(EhClaims.SessionId)?.Value;
+    var list = await store.GetUserSessionsAsync(uid.Value, includeRevoked: false, ctx.RequestAborted);
+    return Results.Json(list.Select(s => new
+    {
+        s.SessionId, s.Username, s.IpAddress, s.UserAgent, s.AuthMethod,
+        s.CreatedAt, s.LastSeenAt, s.ExpiresAt,
+        current = string.Equals(s.SessionId, currentSid, StringComparison.OrdinalIgnoreCase)
+    }));
+}).RequireAuthorization("eh-authenticated");
+
+auth.MapDelete("/sessions/{sid}", async (string sid, HttpContext ctx) =>
+{
+    var uid = CurrentUserId(ctx);
+    if (uid is null) return Results.Unauthorized();
+    var session = await store.GetUserSessionAsync(sid, ctx.RequestAborted);
+    if (session is null || session.UserId != uid.Value) return Results.NotFound();
+    var ok = await sessionService.RevokeSessionAsync(sid, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "session.revoke", Target = sid[..Math.Min(12, sid.Length)], Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Json(new { revoked = ok });
 }).RequireAuthorization("eh-authenticated");
 
 auth.MapPost("/password", async (HttpContext ctx) =>
@@ -727,6 +894,8 @@ auth.MapPost("/password", async (HttpContext ctx) =>
     user.PasswordHash = hash;
     user.PasswordSalt = salt;
     await store.UpsertUserAsync(user, ctx.RequestAborted);
+    var currentSid = ctx.User.FindFirst(EhClaims.SessionId)?.Value;
+    await sessionService.RevokeAllUserSessionsAsync(user.Id, exceptSessionId: currentSid, ctx.RequestAborted);
     await store.AddAuditAsync(new AuditLog
     {
         Actor = ActorKind.WebUi, ActorDetail = user.Username, Action = "auth.password.change",
@@ -851,6 +1020,15 @@ auth.MapPost("/passkey/register/complete", async (HttpContext ctx) =>
     {
         var passkey = await passkeys.CompleteRegistrationAsync(body.FlowId, body.Credential,
             body.Name ?? "Passkey", userId.Value, ctx.RequestAborted);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "auth.passkey.register",
+            Target = passkey.Name,
+            Detail = $"passkey #{passkey.Id}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ctx.RequestAborted);
         return Results.Json(new { ok = true, passkey.Id, passkey.Name });
     }
     catch (Exception ex)
@@ -880,8 +1058,21 @@ auth.MapPost("/passkey/login/complete", async (HttpContext ctx) =>
             return Results.Json(new { error = "Account pending approval." }, statusCode: StatusCodes.Status403Forbidden);
         user.LastLoginAt = DateTimeOffset.UtcNow;
         await store.UpsertUserAsync(user, ctx.RequestAborted);
-        await ctx.SignInAsync("eh.cookie", authService.BuildPrincipal(user, "passkey"),
+        var sid = await sessionService.CreateSessionAsync(user,
+            ctx.Connection.RemoteIpAddress?.ToString(),
+            ctx.Request.Headers.UserAgent.FirstOrDefault(),
+            "passkey", ctx.RequestAborted);
+        await ctx.SignInAsync("eh.cookie", authService.BuildPrincipal(user, "passkey", sid),
             new AuthenticationProperties { IsPersistent = true });
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = user.Username,
+            Action = "auth.passkey.login",
+            Target = user.Username,
+            Detail = $"Passkey login from {ctx.Connection.RemoteIpAddress}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ctx.RequestAborted);
         return Results.Json(new { authenticated = true, role = user.Role.ToString() });
     }
     catch (Exception ex)
@@ -898,6 +1089,14 @@ auth.MapDelete("/passkey/{id:long}", async (HttpContext ctx, long id) =>
     if (list.All(p => p.Id != id)) return Results.NotFound();
     if (await RequireStepUpResultAsync(ctx, $"delete passkey #{id}", ctx.RequestAborted) is { } stepUp) return stepUp;
     await store.DeletePasskeyAsync(id, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "auth.passkey.delete",
+        Target = $"passkey #{id}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Ok(new { ok = true });
 }).RequireAuthorization("eh-authenticated");
 
@@ -977,7 +1176,11 @@ auth.MapPost("/saml2/acs", async (HttpContext ctx) =>
 
         user.LastLoginAt = DateTimeOffset.UtcNow;
         await store.UpsertUserAsync(user, ctx.RequestAborted);
-        await ctx.SignInAsync("eh.cookie", authService.BuildPrincipal(user, "saml"),
+        var sid = await sessionService.CreateSessionAsync(user,
+            ctx.Connection.RemoteIpAddress?.ToString(),
+            ctx.Request.Headers.UserAgent.FirstOrDefault(),
+            "saml", ctx.RequestAborted);
+        await ctx.SignInAsync("eh.cookie", authService.BuildPrincipal(user, "saml", sid),
             new AuthenticationProperties { IsPersistent = true });
         return Results.Redirect("/");
     }
@@ -1018,6 +1221,15 @@ security.MapPut("/oidc/{provider}", async (string provider, HttpContext ctx) =>
             : vault.ProtectSecret(body.ClientSecret)
     };
     await store.SetConfigObjectAsync("oidc." + provider, cfg, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "security.oidc.save",
+        Target = provider,
+        Detail = $"enabled={cfg.Enabled}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Ok(new { saved = true, restartRequired = true });
 });
 
@@ -1083,6 +1295,15 @@ security.MapPut("/saml/sp", async (HttpContext ctx) =>
         : vault.ProtectSecret(body.SpSigningCertPassword);
     await store.SetConfigObjectAsync("saml.sp", body, ctx.RequestAborted);
     await samlSp.ReloadAsync(ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "security.saml.sp.save",
+        Target = body.EntityId,
+        Detail = $"enabled={body.Enabled}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Ok(new { saved = true });
 });
 
@@ -1119,6 +1340,15 @@ security.MapPut("/saml/idp", async (HttpContext ctx) =>
     }
     await store.SetConfigObjectAsync("saml.idp", body, ctx.RequestAborted);
     await samlIdp.ReloadAsync(ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "security.saml.idp.save",
+        Target = "saml-idp",
+        Detail = $"enabled={body.Enabled}, sps={body.AllowedSps?.Count ?? 0}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Ok(new { saved = true });
 });
 
@@ -1187,14 +1417,24 @@ app.MapMethods("/api/saml/idp/sso", new[] { "GET", "POST" }, async (HttpContext 
     return Results.Content(html, "text/html");
 }).AllowAnonymous();
 
-// ── Users ────────────────────────────────────────────────────────────────────
+// ── Users & Enterprise RBAC ──────────────────────────────────────────────────
 var users = app.MapGroup("/api/users").RequireAuthorization("eh-admin");
 users.MapGet("/", async (CancellationToken ct) =>
-    Results.Json((await store.GetUsersAsync(ct)).Select(u => new
+{
+    var list = await store.GetUsersAsync(ct);
+    var outList = new List<object>(list.Count);
+    foreach (var u in list)
     {
-        u.Id, u.Username, u.Email, Role = u.Role.ToString(), Provider = u.Provider.ToString(),
-        u.Approved, u.Disabled, u.TotpEnabled, u.CreatedAt, u.LastLoginAt, passkeys = 0
-    })));
+        var teamIds = await store.GetUserTeamIdsAsync(u.Id, ct);
+        var pks = await store.GetPasskeysAsync(u.Id, ct);
+        outList.Add(new
+        {
+            u.Id, u.Username, u.Email, Role = u.Role.ToString(), Provider = u.Provider.ToString(),
+            u.Approved, u.Disabled, u.CustomRoleId, teamIds, u.TotpEnabled, u.CreatedAt, u.LastLoginAt, passkeys = pks.Count
+        });
+    }
+    return Results.Json(outList);
+});
 users.MapGet("/pending", async (CancellationToken ct) =>
     Results.Json((await store.GetUsersAsync(ct))
         .Where(u => u.Role == UserRole.Pending || !u.Approved)
@@ -1211,7 +1451,18 @@ users.MapDelete("/{id:long}", async (long id, HttpContext ctx) =>
 {
     if (CurrentUserId(ctx) == id) return Results.BadRequest(new { error = "You cannot delete yourself." });
     if (await RequireStepUpResultAsync(ctx, $"delete user #{id}", ctx.RequestAborted) is { } stepUp) return stepUp;
+    var victim = await store.GetUserByIdAsync(id, ctx.RequestAborted);
+    await sessionService.RevokeAllUserSessionsAsync(id, ct: ctx.RequestAborted);
     await store.DeleteUserAsync(id, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "user.delete",
+        Target = victim?.Username ?? $"user #{id}",
+        Detail = $"Deleted account #{id} and revoked all sessions",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Ok(new { deleted = true });
 });
 users.MapPut("/{id:long}", async (long id, HttpContext ctx) =>
@@ -1233,9 +1484,49 @@ users.MapPut("/{id:long}", async (long id, HttpContext ctx) =>
         if (CurrentUserId(ctx) == id && disabled)
             return Results.BadRequest(new { error = "You cannot disable your own account." });
         user.Disabled = disabled;
+        if (disabled)
+            await sessionService.RevokeAllUserSessionsAsync(id, ct: ctx.RequestAborted);
     }
+    if (body?.ClearCustomRole == true)
+        user.CustomRoleId = null;
+    else if (body?.CustomRoleId is long crId)
+        user.CustomRoleId = crId > 0 ? crId : null;
     await store.UpsertUserAsync(user, ctx.RequestAborted);
-    return Results.Ok(new { updated = true, role = user.Role.ToString(), disabled = user.Disabled });
+    if (body?.TeamIds is not null)
+        await store.SetUserTeamsAsync(user.Id, body.TeamIds, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "user.update", Target = user.Username,
+        Detail = $"role={user.Role}, disabled={user.Disabled}, customRoleId={user.CustomRoleId}", Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Ok(new { updated = true, role = user.Role.ToString(), disabled = user.Disabled, customRoleId = user.CustomRoleId });
+});
+users.MapGet("/{id:long}/sessions", async (long id, CancellationToken ct) =>
+    Results.Json(await store.GetUserSessionsAsync(id, includeRevoked: false, ct)));
+users.MapDelete("/{id:long}/sessions", async (long id, HttpContext ctx) =>
+{
+    if (await RequireStepUpResultAsync(ctx, $"revoke all sessions for user #{id}", ctx.RequestAborted) is { } stepUp) return stepUp;
+    var count = await sessionService.RevokeAllUserSessionsAsync(id, ct: ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "session.revoke_all", Target = $"user:{id}", Detail = $"revoked={count}", Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    await notifier.NotifyAsync("session.revoke", $"Sessions revoked for user #{id}", $"Revoked {count} active session(s).", new { userId = id, count }, ctx.RequestAborted);
+    return Results.Json(new { revoked = count });
+});
+users.MapDelete("/{id:long}/sessions/{sid}", async (long id, string sid, HttpContext ctx) =>
+{
+    var session = await store.GetUserSessionAsync(sid, ctx.RequestAborted);
+    if (session is null || session.UserId != id) return Results.NotFound();
+    var ok = await sessionService.RevokeSessionAsync(sid, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "session.revoke", Target = $"{session.Username}:{sid[..Math.Min(12, sid.Length)]}", Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Json(new { revoked = ok });
 });
 users.MapPost("/", async (HttpContext ctx) =>
 {
@@ -1258,15 +1549,138 @@ users.MapPost("/", async (HttpContext ctx) =>
         PasswordHash = hash,
         PasswordSalt = salt,
         Approved = true,
-        Disabled = false
+        Disabled = false,
+        CustomRoleId = body.CustomRoleId is > 0 ? body.CustomRoleId : null
     };
     await store.UpsertUserAsync(user, ctx.RequestAborted);
+    if (body.TeamIds is { Count: > 0 })
+        await store.SetUserTeamsAsync(user.Id, body.TeamIds, ctx.RequestAborted);
     await store.AddAuditAsync(new AuditLog
     {
         Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
         Action = "user.create", Target = user.Username, Timestamp = DateTimeOffset.UtcNow
     }, ctx.RequestAborted);
     return Results.Json(new { user.Id, user.Username, role = user.Role.ToString() });
+});
+
+var rbac = app.MapGroup("/api/rbac").RequireAuthorization("eh-admin");
+rbac.MapGet("/roles", async (CancellationToken ct) =>
+    Results.Json(await store.GetCustomRolesAsync(ct)));
+rbac.MapPost("/roles", async (HttpContext ctx) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<CustomRoleRequest>(cancellationToken: ctx.RequestAborted);
+    if (string.IsNullOrWhiteSpace(body?.Name)) return Results.BadRequest(new { error = "Role name is required." });
+    var role = new CustomRole
+    {
+        Name = body.Name.Trim(),
+        Description = body.Description?.Trim() ?? "",
+        Scopes = body.Scopes?.Trim() ?? "*:read",
+        IsBuiltIn = false
+    };
+    await store.UpsertCustomRoleAsync(role, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "rbac.role.create", Target = role.Name, Detail = role.Scopes, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    await notifier.NotifyAsync("rbac.change", $"RBAC role created: {role.Name}", role.Scopes, role, ctx.RequestAborted);
+    return Results.Json(role);
+});
+rbac.MapPut("/roles/{id:long}", async (long id, HttpContext ctx) =>
+{
+    var existing = await store.GetCustomRoleByIdAsync(id, ctx.RequestAborted);
+    if (existing is null) return Results.NotFound();
+    var body = await ctx.Request.ReadFromJsonAsync<CustomRoleRequest>(cancellationToken: ctx.RequestAborted);
+    if (body is null) return Results.BadRequest();
+    if (!existing.IsBuiltIn && !string.IsNullOrWhiteSpace(body.Name)) existing.Name = body.Name.Trim();
+    if (body.Description is not null) existing.Description = body.Description.Trim();
+    if (body.Scopes is not null) existing.Scopes = body.Scopes.Trim();
+    await store.UpsertCustomRoleAsync(existing, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "rbac.role.update", Target = existing.Name, Detail = existing.Scopes, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    await notifier.NotifyAsync("rbac.change", $"RBAC role updated: {existing.Name}", existing.Scopes, existing, ctx.RequestAborted);
+    return Results.Json(existing);
+});
+rbac.MapDelete("/roles/{id:long}", async (long id, HttpContext ctx) =>
+{
+    var existing = await store.GetCustomRoleByIdAsync(id, ctx.RequestAborted);
+    if (existing is null) return Results.NotFound();
+    if (existing.IsBuiltIn) return Results.BadRequest(new { error = "Built-in roles cannot be deleted." });
+    if (await RequireStepUpResultAsync(ctx, $"delete RBAC role '{existing.Name}'", ctx.RequestAborted) is { } stepUp) return stepUp;
+    await store.DeleteCustomRoleAsync(id, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "rbac.role.delete", Target = existing.Name, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Ok(new { deleted = true });
+});
+rbac.MapGet("/teams", async (CancellationToken ct) =>
+{
+    var teams = await store.GetTeamsAsync(ct);
+    var res = new List<object>(teams.Count);
+    foreach (var t in teams)
+        res.Add(new { t.Id, t.Name, t.Description, t.RoleId, t.Scopes, t.ExternalGroup, t.CreatedAt, memberIds = await store.GetTeamMemberIdsAsync(t.Id, ct) });
+    return Results.Json(res);
+});
+rbac.MapPost("/teams", async (HttpContext ctx) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<TeamRequest>(cancellationToken: ctx.RequestAborted);
+    if (string.IsNullOrWhiteSpace(body?.Name)) return Results.BadRequest(new { error = "Team name is required." });
+    var team = new Team
+    {
+        Name = body.Name.Trim(),
+        Description = body.Description?.Trim() ?? "",
+        RoleId = body.RoleId is > 0 ? body.RoleId : null,
+        Scopes = body.Scopes?.Trim() ?? "",
+        ExternalGroup = string.IsNullOrWhiteSpace(body.ExternalGroup) ? null : body.ExternalGroup.Trim()
+    };
+    await store.UpsertTeamAsync(team, ctx.RequestAborted);
+    if (body.MemberIds is not null)
+        await store.SetTeamMembersAsync(team.Id, body.MemberIds, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "rbac.team.create", Target = team.Name, Detail = team.Scopes, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Json(new { team.Id, team.Name, team.Description, team.RoleId, team.Scopes, team.ExternalGroup, team.CreatedAt, memberIds = body.MemberIds ?? new List<long>() });
+});
+rbac.MapPut("/teams/{id:long}", async (long id, HttpContext ctx) =>
+{
+    var existing = await store.GetTeamByIdAsync(id, ctx.RequestAborted);
+    if (existing is null) return Results.NotFound();
+    var body = await ctx.Request.ReadFromJsonAsync<TeamRequest>(cancellationToken: ctx.RequestAborted);
+    if (body is null) return Results.BadRequest();
+    if (!string.IsNullOrWhiteSpace(body.Name)) existing.Name = body.Name.Trim();
+    if (body.Description is not null) existing.Description = body.Description.Trim();
+    existing.RoleId = body.RoleId is > 0 ? body.RoleId : null;
+    if (body.Scopes is not null) existing.Scopes = body.Scopes.Trim();
+    existing.ExternalGroup = string.IsNullOrWhiteSpace(body.ExternalGroup) ? null : body.ExternalGroup.Trim();
+    await store.UpsertTeamAsync(existing, ctx.RequestAborted);
+    if (body.MemberIds is not null)
+        await store.SetTeamMembersAsync(existing.Id, body.MemberIds, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "rbac.team.update", Target = existing.Name, Detail = existing.Scopes, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Json(new { existing.Id, existing.Name, existing.Description, existing.RoleId, existing.Scopes, existing.ExternalGroup, existing.CreatedAt, memberIds = await store.GetTeamMemberIdsAsync(existing.Id, ctx.RequestAborted) });
+});
+rbac.MapDelete("/teams/{id:long}", async (long id, HttpContext ctx) =>
+{
+    var existing = await store.GetTeamByIdAsync(id, ctx.RequestAborted);
+    if (existing is null) return Results.NotFound();
+    if (await RequireStepUpResultAsync(ctx, $"delete team '{existing.Name}'", ctx.RequestAborted) is { } stepUp) return stepUp;
+    await store.DeleteTeamAsync(id, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "rbac.team.delete", Target = existing.Name, Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Ok(new { deleted = true });
 });
 
 // ── MCP API keys ─────────────────────────────────────────────────────────────
@@ -1369,7 +1783,60 @@ system.MapGet("/info", async (HttpContext ctx, CancellationToken ct) =>
 system.MapGet("/audit", async (HttpContext ctx, CancellationToken ct) =>
 {
     var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 1000) : 200;
-    return Results.Json(await store.GetAuditLogsAsync(limit, ct));
+    var offset = int.TryParse(ctx.Request.Query["offset"], out var off) ? Math.Max(0, off) : 0;
+    var actor = ctx.Request.Query["actor"].FirstOrDefault();
+    var action = ctx.Request.Query["action"].FirstOrDefault();
+    var category = ctx.Request.Query["category"].FirstOrDefault();
+    var target = ctx.Request.Query["target"].FirstOrDefault();
+    var filter = ctx.Request.Query["filter"].FirstOrDefault();
+    var format = (ctx.Request.Query["format"].FirstOrDefault() ?? "json").Trim().ToLowerInvariant();
+    var envelope = ctx.Request.Query["envelope"].FirstOrDefault() is "1" or "true";
+    bool? success = bool.TryParse(ctx.Request.Query["success"].FirstOrDefault(), out var sb) ? sb : null;
+    DateTimeOffset? fromDto = DateTimeOffset.TryParse(ctx.Request.Query["from"].FirstOrDefault(), out var f) ? f : null;
+    DateTimeOffset? toDto = DateTimeOffset.TryParse(ctx.Request.Query["to"].FirstOrDefault(), out var t) ? t : null;
+    var actionPrefixes = AuditLogEnricher.ActionPrefixesForCategory(category);
+
+    var (rawItems, total) = await store.QueryAuditLogsAsync(
+        limit, offset, actor, action, fromDto, toDto, filter, ct, target, success, actionPrefixes);
+    var enriched = rawItems.Select(AuditLogEnricher.Enrich).ToList();
+
+    if (format == "csv")
+    {
+        static string CsvEsc(string? s) => "\"" + (s ?? "").Replace("\"", "\"\"") + "\"";
+        var sbCsv = new StringBuilder("id,timestamp,category,severity,actor,actorDetail,action,title,target,success,explanation,detail\n");
+        foreach (var e in enriched)
+            sbCsv.AppendLine($"{e.Id},{CsvEsc(e.Timestamp.ToString("O"))},{CsvEsc(e.Category)},{e.Severity},{e.Actor},{CsvEsc(e.ActorDetail)},{CsvEsc(e.Action)},{CsvEsc(e.Title)},{CsvEsc(e.Target)},{(e.Success ? "true" : "false")},{CsvEsc(e.Explanation)},{CsvEsc(e.Detail)}");
+        return Results.File(Encoding.UTF8.GetBytes(sbCsv.ToString()), "text/csv", "dockmanager-audit.csv");
+    }
+    if (format == "jsonl")
+    {
+        var sbJsonl = new StringBuilder();
+        foreach (var e in enriched)
+            sbJsonl.AppendLine(JsonSerializer.Serialize(e));
+        return Results.File(Encoding.UTF8.GetBytes(sbJsonl.ToString()), "application/x-ndjson", "dockmanager-audit.jsonl");
+    }
+    if (envelope)
+    {
+        var (byActor, failures, allTotal) = await store.GetAuditFacetsAsync(ct);
+        return Results.Json(new
+        {
+            total,
+            offset,
+            limit,
+            items = enriched,
+            facets = new { total = allTotal, failures, byActor },
+            categories = AuditLogEnricher.Categories
+        });
+    }
+    return Results.Json(enriched);
+}).RequireAuthorization("eh-admin");
+
+system.MapGet("/recommendations", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var view = ctx.Request.Query["view"].FirstOrDefault();
+    long? hostId = long.TryParse(ctx.Request.Query["hostId"].FirstOrDefault(), out var h) ? h : null;
+    var target = ctx.Request.Query["target"].FirstOrDefault();
+    return Results.Json(await recommendations.GetRecommendationsAsync(view, hostId, target, ct));
 }).RequireAuthorization("eh-admin");
 
 // Aggregate dashboard: overall totals for the selected host, a per-container table, and one
@@ -1418,6 +1885,17 @@ system.MapGet("/settings", async (CancellationToken ct) =>
 {
     var lanIp = await store.GetConfigAsync("portal.lanIp", ct);
     var persistedDomain = await store.GetConfigAsync("portal.domain", ct);
+    var retentionRaw = await store.GetConfigAsync("audit.retentionDays", ct);
+    var auditRetentionDays = int.TryParse(retentionRaw, out var rDays) ? Math.Clamp(rDays, 7, 3650) : 90;
+    var defaultTheme = (await store.GetConfigAsync("ui.defaultTheme", ct))?.Trim().ToLowerInvariant() switch
+    {
+        "light" => "light",
+        "system" => "system",
+        _ => "dark"
+    };
+    var defaultDensity = (await store.GetConfigAsync("ui.defaultDensity", ct))?.Trim().ToLowerInvariant() == "comfortable"
+        ? "comfortable"
+        : "compact";
     var envDomain = Environment.GetEnvironmentVariable("EHDM_PORTAL_DOMAIN");
     var source = !string.IsNullOrWhiteSpace(persistedDomain)
         ? "database"
@@ -1431,8 +1909,11 @@ system.MapGet("/settings", async (CancellationToken ct) =>
         lanIp = string.IsNullOrWhiteSpace(lanIp)
             ? Environment.GetEnvironmentVariable("EHDM_LAN_IP") ?? string.Empty
             : lanIp,
+        auditRetentionDays,
+        defaultTheme,
+        defaultDensity,
         dataDirectory = EhConstants.DataDir,
-        version = "1.0.0",
+        version = buildVersion,
         certificate = new { cert.Subject, cert.Thumbprint, cert.NotAfter, cert.DnsNames, cert.IpAddresses }
     });
 }).RequireAuthorization("eh-admin");
@@ -1454,6 +1935,27 @@ system.MapPut("/settings", async (HttpContext ctx) =>
     var lanIp = body.LanIp?.Trim();
     if (!string.IsNullOrWhiteSpace(lanIp)) await store.SetConfigAsync("portal.lanIp", lanIp, ctx.RequestAborted);
 
+    if (body.AuditRetentionDays is int retDays)
+    {
+        var clampedDays = Math.Clamp(retDays, 7, 3650);
+        await store.SetConfigAsync("audit.retentionDays", clampedDays.ToString(), ctx.RequestAborted);
+        await store.PruneOldAuditLogsAsync(DateTimeOffset.UtcNow.AddDays(-clampedDays), ctx.RequestAborted);
+    }
+
+    if (!string.IsNullOrWhiteSpace(body.DefaultTheme))
+    {
+        var themeNorm = body.DefaultTheme.Trim().ToLowerInvariant();
+        if (themeNorm is "dark" or "light" or "system")
+            await store.SetConfigAsync("ui.defaultTheme", themeNorm, ctx.RequestAborted);
+    }
+
+    if (!string.IsNullOrWhiteSpace(body.DefaultDensity))
+    {
+        var densityNorm = body.DefaultDensity.Trim().ToLowerInvariant();
+        if (densityNorm is "compact" or "comfortable")
+            await store.SetConfigAsync("ui.defaultDensity", densityNorm, ctx.RequestAborted);
+    }
+
     if (body.RegenerateCertificate && !string.IsNullOrWhiteSpace(domain))
     {
         var dns = PortalHostHelper.DefaultDnsSans(domain);
@@ -1466,15 +1968,29 @@ system.MapPut("/settings", async (HttpContext ctx) =>
     {
         Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
         Action = "settings.update", Target = portalConfigurator.PortalDomain,
-        Detail = body.RegenerateCertificate ? "domain+certificate" : "domain",
+        Detail = body.RegenerateCertificate ? "domain+certificate" : "settings",
         Timestamp = DateTimeOffset.UtcNow
     }, ctx.RequestAborted);
 
     var cert = certificateManager.GetServerCertificateInfo();
+    var retentionVal = int.TryParse(await store.GetConfigAsync("audit.retentionDays", ctx.RequestAborted), out var rVal)
+        ? Math.Clamp(rVal, 7, 3650) : 90;
+    var resolvedTheme = (await store.GetConfigAsync("ui.defaultTheme", ctx.RequestAborted))?.Trim().ToLowerInvariant() switch
+    {
+        "light" => "light",
+        "system" => "system",
+        _ => "dark"
+    };
+    var resolvedDensity = (await store.GetConfigAsync("ui.defaultDensity", ctx.RequestAborted))?.Trim().ToLowerInvariant() == "comfortable"
+        ? "comfortable"
+        : "compact";
     return Results.Json(new
     {
         ok = true,
         portalDomain = portalConfigurator.PortalDomain,
+        auditRetentionDays = retentionVal,
+        defaultTheme = resolvedTheme,
+        defaultDensity = resolvedDensity,
         certificate = new { cert.Subject, cert.Thumbprint, cert.NotAfter, cert.DnsNames, cert.IpAddresses }
     });
 }).RequireAuthorization("eh-admin");
@@ -1501,6 +2017,15 @@ system.MapPut("/acme", async (HttpContext ctx) =>
     body.LastError = existing.LastError;
     body.LastIssuedAt = existing.LastIssuedAt;
     await store.SetConfigObjectAsync("acme", body, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "acme.config",
+        Target = body.Domain,
+        Detail = $"enabled={body.Enabled}, staging={body.UseStaging}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { saved = true, directory = AcmeClient.DirectoryFor(body) });
 }).RequireAuthorization("eh-admin");
 
@@ -1549,23 +2074,24 @@ system.MapPut("/self-update", async (HttpContext ctx, SelfUpdateService su, Canc
             : new List<WeeklyScheduleSlot> { new() { Day = (int)DayOfWeek.Friday, Time = "04:00" } })
         : body.Schedule;
     cfg.PruneOldImages = body.PruneOldImages;
-    if (cfg.Enabled && cfg.LastCheckedAt is null && (cfg.IntervalMinutes == 1440 || cfg.IntervalMinutes == 10080))
-        cfg.LastCheckedAt = DateTimeOffset.UtcNow;
+    if (body.KeepRollbackImages is int keepRb) cfg.KeepRollbackImages = Math.Clamp(keepRb, 0, 10);
+    if (cfg.Enabled && cfg.ScheduleBaselineAt is null && (cfg.IntervalMinutes == 1440 || cfg.IntervalMinutes == 10080))
+        cfg.ScheduleBaselineAt = DateTimeOffset.UtcNow;
     await su.SaveConfigAsync(cfg, ct);
 
     await store.AddAuditAsync(new AuditLog
     {
         Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
         Action = "system.self_update.config", Target = "eh-dockmanager",
-        Detail = cfg.Enabled ? $"enabled ({cfg.IntervalMinutes}m)" : "disabled",
+        Detail = cfg.Enabled ? $"enabled ({cfg.IntervalMinutes}m, keep={cfg.KeepRollbackImages})" : "disabled",
         Timestamp = DateTimeOffset.UtcNow
     }, ct);
 
     return Results.Json(await su.GetStatusAsync(BuildVersion(), ct));
 }).RequireAuthorization("eh-admin");
 
-system.MapPost("/self-update/check", async (SelfUpdateService su, CancellationToken ct) =>
-    Results.Json(await su.CheckAsync(BuildVersion(), ct)))
+system.MapPost("/self-update/check", async (HttpContext ctx, SelfUpdateService su, CancellationToken ct) =>
+    Results.Json(await su.CheckAsync(BuildVersion(), ct, ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value)))
     .RequireAuthorization("eh-admin");
 
 system.MapPost("/self-update/apply", async (HttpContext ctx, SelfUpdateService su, CancellationToken ct) =>
@@ -1573,10 +2099,166 @@ system.MapPost("/self-update/apply", async (HttpContext ctx, SelfUpdateService s
     if (await RequireStepUpResultAsync(ctx, "self-update DockManager", ct) is { } stepUp) return stepUp;
     var res = await su.ApplyUpdateAsync(BuildVersion(), ActorKind.WebUi,
         ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    if (res.Started)
+        await notifier.NotifyAsync("system.self_update", "DockManager self-update started", res.Message, res, ct);
     return res.Started
         ? Results.Json(res, statusCode: StatusCodes.Status202Accepted)
         : Results.BadRequest(new { error = res.Message });
 }).RequireAuthorization("eh-admin");
+
+system.MapGet("/self-update/history", async (HttpContext ctx, SelfUpdateService su, CancellationToken ct) =>
+{
+    var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 200) : 50;
+    var history = await store.QueryUpdateHistoryAsync("self", null, null, limit, ct);
+    var rollbackImages = await su.GetRollbackImagesAsync(ct);
+    return Results.Json(new { history, rollbackImages });
+}).RequireAuthorization("eh-admin");
+
+system.MapPost("/self-update/rollback", async (HttpContext ctx, SelfUpdateService su, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<SelfRollbackRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.ImageId))
+        return Results.BadRequest(new { error = "imageId is required." });
+    if (await RequireStepUpResultAsync(ctx, $"roll back DockManager to '{body.ImageId}'", ct) is { } stepUp) return stepUp;
+    var res = await su.RollbackAsync(body.ImageId, BuildVersion(), ActorKind.WebUi,
+        ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return res.Started
+        ? Results.Json(res, statusCode: StatusCodes.Status202Accepted)
+        : Results.BadRequest(new { error = res.Message });
+}).RequireAuthorization("eh-admin");
+
+var updatesGroup = app.MapGroup("/api/updates").RequireAuthorization("eh-admin");
+updatesGroup.MapGet("/history", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var targetKind = ctx.Request.Query["targetKind"].FirstOrDefault();
+    var targetName = ctx.Request.Query["targetName"].FirstOrDefault();
+    var eventKind = ctx.Request.Query["eventKind"].FirstOrDefault();
+    var filter = ctx.Request.Query["filter"].FirstOrDefault();
+    var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 500) : 150;
+    return Results.Json(await store.QueryUpdateHistoryAsync(targetKind, targetName, eventKind, limit, ct, filter));
+});
+
+// ── Contextual AI / LLM Connections & Assistant ──────────────────────────────
+var aiGroup = app.MapGroup("/api/ai");
+aiGroup.MapGet("/providers", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var isAdmin = ctx.User.IsInRole(nameof(UserRole.Admin));
+    var list = await store.GetLlmProvidersAsync(ct);
+    if (!isAdmin)
+    {
+        return Results.Json(list.Where(p => p.Enabled).Select(p => new
+        {
+            p.Id, p.Name, Kind = p.Kind.ToString(), p.Model, p.IsDefault, p.Enabled, p.AllowToolExecution
+        }));
+    }
+    return Results.Json(list.Select(p => new
+    {
+        p.Id, p.Name, Kind = p.Kind.ToString(), p.BaseUrl, p.Model, p.Region, p.AccessKeyId,
+        hasApiKey = !string.IsNullOrEmpty(p.EncryptedApiKey),
+        hasSecretKey = !string.IsNullOrEmpty(p.EncryptedSecretKey),
+        hasSessionToken = !string.IsNullOrEmpty(p.EncryptedSessionToken),
+        p.IsDefault, p.Enabled, p.AllowToolExecution, p.McpScopeCap, p.MaxToolSteps,
+        p.CreatedAt, p.UpdatedAt
+    }));
+}).RequireAuthorization("eh-authenticated");
+
+aiGroup.MapPost("/providers", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<LlmProviderUpsertRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Name) || string.IsNullOrWhiteSpace(body.Model))
+        return Results.BadRequest(new { error = "Name and model are required." });
+    if (!Enum.TryParse<LlmProviderKind>(body.Kind ?? "OpenAI", true, out var kind))
+        return Results.BadRequest(new { error = "Invalid provider kind." });
+    if (!string.IsNullOrWhiteSpace(body.BaseUrl))
+    {
+        var (okUrl, urlErr) = await LlmAssistantService.ValidateProviderUrlAsync(body.BaseUrl, ct);
+        if (!okUrl) return Results.BadRequest(new { error = urlErr ?? "Blocked Base URL." });
+    }
+
+    var existing = body.Id is > 0 ? await store.GetLlmProviderByIdAsync(body.Id.Value, ct) : null;
+    var cfg = existing ?? new LlmProviderConfig();
+    cfg.Name = body.Name.Trim();
+    cfg.Kind = kind;
+    cfg.BaseUrl = string.IsNullOrWhiteSpace(body.BaseUrl) ? null : body.BaseUrl.Trim();
+    cfg.Model = body.Model.Trim();
+    cfg.Region = string.IsNullOrWhiteSpace(body.Region) ? null : body.Region.Trim();
+    cfg.AccessKeyId = string.IsNullOrWhiteSpace(body.AccessKeyId) ? null : body.AccessKeyId.Trim();
+    if (!string.IsNullOrWhiteSpace(body.ApiKey))
+        cfg.EncryptedApiKey = vault.ProtectSecret(body.ApiKey.Trim());
+    if (!string.IsNullOrWhiteSpace(body.SecretKey))
+        cfg.EncryptedSecretKey = vault.ProtectSecret(body.SecretKey.Trim());
+    if (!string.IsNullOrWhiteSpace(body.SessionToken))
+        cfg.EncryptedSessionToken = vault.ProtectSecret(body.SessionToken.Trim());
+    cfg.IsDefault = body.IsDefault;
+    cfg.Enabled = body.Enabled;
+    cfg.AllowToolExecution = body.AllowToolExecution;
+    cfg.McpScopeCap = string.IsNullOrWhiteSpace(body.McpScopeCap) ? "*:read" : body.McpScopeCap.Trim();
+    cfg.MaxToolSteps = Math.Clamp(body.MaxToolSteps ?? 5, 1, 10);
+
+    await store.UpsertLlmProviderAsync(cfg, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "ai.provider.save", Target = cfg.Name, Detail = $"{cfg.Kind}:{cfg.Model}", Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new
+    {
+        cfg.Id, cfg.Name, Kind = cfg.Kind.ToString(), cfg.BaseUrl, cfg.Model, cfg.Region, cfg.AccessKeyId,
+        hasApiKey = !string.IsNullOrEmpty(cfg.EncryptedApiKey),
+        hasSecretKey = !string.IsNullOrEmpty(cfg.EncryptedSecretKey),
+        hasSessionToken = !string.IsNullOrEmpty(cfg.EncryptedSessionToken),
+        cfg.IsDefault, cfg.Enabled, cfg.AllowToolExecution, cfg.McpScopeCap, cfg.MaxToolSteps
+    });
+}).RequireAuthorization("eh-admin");
+
+aiGroup.MapDelete("/providers/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var existing = await store.GetLlmProviderByIdAsync(id, ct);
+    if (existing is null) return Results.NotFound();
+    if (await RequireStepUpResultAsync(ctx, $"delete AI provider '{existing.Name}'", ct) is { } stepUp) return stepUp;
+    await store.DeleteLlmProviderAsync(id, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi, ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "ai.provider.delete", Target = existing.Name, Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { deleted = true });
+}).RequireAuthorization("eh-admin");
+
+aiGroup.MapPost("/providers/{id:long}/test", async (long id, CancellationToken ct) =>
+    Results.Json(await llmAssistant.TestProviderAsync(id, ct)))
+    .RequireAuthorization("eh-admin");
+
+aiGroup.MapPost("/chat", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx);
+    if (uid is null) return Results.Unauthorized();
+    var user = await store.GetUserByIdAsync(uid.Value, ct);
+    if (user is null) return Results.Unauthorized();
+    var body = await ctx.Request.ReadFromJsonAsync<AiChatRequest>(cancellationToken: ct);
+    if (body is null || body.Messages is null || body.Messages.Count == 0)
+        return Results.BadRequest(new { error = "Messages are required." });
+    var resp = await llmAssistant.ChatAsync(user, body.ProviderId, body.Messages,
+        body.Context ?? new AiPageContext("dashboard"), ct);
+    return Results.Json(resp);
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("ai");
+
+aiGroup.MapPost("/chat/confirm", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx);
+    if (uid is null) return Results.Unauthorized();
+    var user = await store.GetUserByIdAsync(uid.Value, ct);
+    if (user is null) return Results.Unauthorized();
+    var body = await ctx.Request.ReadFromJsonAsync<AiConfirmRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.Token))
+        return Results.BadRequest(new { error = "Token is required." });
+    if (body.Approved && llmAssistant.TryGetPendingCall(body.Token, user.Id, out var isDestructive, out var toolLabel) && isDestructive)
+    {
+        if (await RequireStepUpResultAsync(ctx, $"AI action: {toolLabel}", ct) is { } stepUp) return stepUp;
+    }
+    var resp = await llmAssistant.ConfirmToolCallAsync(user, body.Token, body.Approved, ct);
+    return Results.Json(resp);
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("ai");
 
 // ── Backup & Restore (P4.6) ──────────────────────────────────────────────────
 system.MapGet("/backup", async (HttpContext ctx, CancellationToken ct) =>
@@ -1640,6 +2322,15 @@ system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime life
         if (await RequireStepUpResultAsync(ctx, "restore system backup", ct) is { } stepUp) return stepUp;
 
         var restored = await SystemBackupService.RestoreBackupZipAsync(store, zipPath, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "system.restore",
+            Target = "backup.zip",
+            Detail = $"Restored {validation.EntryCount} entries; pre-restore snapshot: {restored.PreRestoreBackup}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
 
         _ = Task.Run(async () =>
         {
@@ -1706,7 +2397,8 @@ static StackMeta CreateDefaultStackMeta(string name) => new()
     AutoUpdateEnabled = true,
     AutoUpdateIntervalMinutes = 10080,
     AutoUpdateSchedule = [new WeeklyScheduleSlot { Day = (int)DayOfWeek.Friday, Time = "04:00" }],
-    LastUpdateCheckAt = DateTimeOffset.UtcNow
+    KeepRollbackImages = 2,
+    ScheduleBaselineAt = DateTimeOffset.UtcNow
 };
 
 stacks.MapPost("/import", async (HttpContext ctx) =>
@@ -1743,6 +2435,15 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     await compose.SaveAsync(body.Name, yaml, ctx.RequestAborted);
     if (isNewStack)
         await store.UpsertStackAsync(CreateDefaultStackMeta(body.Name), ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "stack.import",
+        Target = body.Name,
+        Detail = body.Url,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { imported = true, name = body.Name });
 });
 
@@ -1908,10 +2609,17 @@ stacks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
             autoUpdateIntervalMinutes = meta?.AutoUpdateIntervalMinutes ?? 1440,
             autoUpdateSchedule = meta?.AutoUpdateSchedule,
             pruneOldImages = meta?.PruneOldImages ?? true,
+            keepRollbackImages = meta?.KeepRollbackImages ?? 2,
             rollbackOnFailure = meta?.RollbackOnFailure ?? true,
             startDelayAfterRebootSeconds = meta?.StartDelayAfterRebootSeconds ?? 0,
             lastDeployedAt = meta?.LastDeployedAt,
+            lastUpdateCheckAt = meta?.LastUpdateCheckAt,
+            lastUpdateFound = meta?.LastUpdateFound,
             lastUpdatedAt = meta?.LastUpdatedAt,
+            lastRollbackAt = meta?.LastRollbackAt,
+            lastPreviousImageDeleted = meta?.LastPreviousImageDeleted,
+            lastPreviousImageDeletedAt = meta?.LastPreviousImageDeletedAt,
+            lastPreviousImageId = meta?.LastPreviousImageId,
             updateCount = meta?.UpdateCount ?? 0,
             rollbackCount = meta?.RollbackCount ?? 0,
             lastError = meta?.LastError,
@@ -2087,11 +2795,17 @@ stacks.MapGet("/{name}/stats", async (string name, HttpContext ctx, Cancellation
             intervalMinutes = meta?.AutoUpdateIntervalMinutes ?? 1440,
             schedule = meta?.AutoUpdateSchedule,
             pruneOldImages = meta?.PruneOldImages ?? true,
+            keepRollbackImages = meta?.KeepRollbackImages ?? 2,
             rollbackOnFailure = meta?.RollbackOnFailure ?? true,
             startDelayAfterRebootSeconds = meta?.StartDelayAfterRebootSeconds ?? 0,
             lastDeployedAt = meta?.LastDeployedAt,
             lastUpdatedAt = meta?.LastUpdatedAt,
             lastUpdateCheckAt = meta?.LastUpdateCheckAt,
+            lastUpdateFound = meta?.LastUpdateFound,
+            lastRollbackAt = meta?.LastRollbackAt,
+            lastPreviousImageDeleted = meta?.LastPreviousImageDeleted,
+            lastPreviousImageDeletedAt = meta?.LastPreviousImageDeletedAt,
+            lastPreviousImageId = meta?.LastPreviousImageId,
             updateCount = meta?.UpdateCount ?? 0,
             rollbackCount = meta?.RollbackCount ?? 0,
             lastError = meta?.LastError
@@ -2115,11 +2829,21 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
         if (body.AutoUpdateIntervalMinutes is not null) meta.AutoUpdateIntervalMinutes = body.AutoUpdateIntervalMinutes.Value;
         if (body.AutoUpdateSchedule is not null) meta.AutoUpdateSchedule = body.AutoUpdateSchedule;
         if (body.PruneOldImages is not null) meta.PruneOldImages = body.PruneOldImages.Value;
+        if (body.KeepRollbackImages is int keepRb) meta.KeepRollbackImages = Math.Clamp(keepRb, 0, 10);
         if (body.RollbackOnFailure is not null) meta.RollbackOnFailure = body.RollbackOnFailure.Value;
         await store.UpsertStackAsync(meta, ctx.RequestAborted);
     }
     else if (isNewStack)
         await store.UpsertStackAsync(CreateDefaultStackMeta(name), ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "stack.save",
+        Target = name,
+        Detail = $"{doc.Services.Count} service(s)",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { saved = true, services = doc.Services.Keys });
 });
 
@@ -2127,6 +2851,14 @@ stacks.MapDelete("/{name}", async (string name, HttpContext ctx, CancellationTok
 {
     if (await RequireStepUpResultAsync(ctx, $"delete stack '{name}'", ct) is { } stepUp) return stepUp;
     await compose.DeleteAsync(name, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "stack.delete",
+        Target = name,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { deleted = true });
 });
 
@@ -2155,13 +2887,62 @@ stacks.MapPost("/{name}/action", async (string name, HttpContext ctx) =>
         case "restart": await compose.RestartStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
         case "down": await compose.DownStackAsync(name, ActorKind.WebUi, ctx.RequestAborted, hostId); break;
         case "update":
-            var updated = await compose.AutoUpdateAsync(name, ctx.RequestAborted, hostId);
+            var updated = await compose.AutoUpdateAsync(name, ctx.RequestAborted, hostId, ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value ?? "webui");
             services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
+            if (updated.Recreated.Count > 0)
+            {
+                await notifier.NotifyAsync("stack.update", $"Stack '{name}' updated",
+                    updated.Success ? $"Recreated {updated.Recreated.Count} container(s)." : (updated.Error ?? "Update failed"), updated, ctx.RequestAborted);
+            }
             return Results.Json(updated);
         default: return Results.BadRequest(new { error = "Unknown action." });
     }
     services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
     return Results.Ok(new { ok = true });
+});
+
+stacks.MapPost("/{name}/check-updates", async (string name, HttpContext ctx) =>
+{
+    var hostId = long.TryParse(ctx.Request.Query["hostId"], out var h) ? h : (long?)null;
+    try
+    {
+        var check = await compose.CheckUpdatesAsync(name, ActorKind.WebUi,
+            ctx.User.FindFirst(EhClaims.Username)?.Value, hostId, ctx.RequestAborted);
+        return Results.Json(check);
+    }
+    catch (FileNotFoundException) { return Results.NotFound(); }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+stacks.MapGet("/{name}/update-history", async (string name, HttpContext ctx) =>
+{
+    var hostId = long.TryParse(ctx.Request.Query["hostId"], out var h) ? h : (long?)null;
+    var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 200) : 50;
+    try
+    {
+        var meta = await store.GetStackAsync(name, ctx.RequestAborted);
+        var history = await store.QueryUpdateHistoryAsync("stack", name, null, limit, ctx.RequestAborted);
+        var rollbackImages = await compose.GetRetainedRollbackImagesAsync(name, hostId, ctx.RequestAborted);
+        return Results.Json(new { name, meta, rollbackImages, history });
+    }
+    catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
+
+stacks.MapPost("/{name}/rollback", async (string name, HttpContext ctx) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<StackRollbackRequest>(cancellationToken: ctx.RequestAborted)
+               ?? new StackRollbackRequest(null, null);
+    if (await RequireStepUpResultAsync(ctx, $"roll back stack '{name}'", ctx.RequestAborted) is { } stepUp) return stepUp;
+    var hostId = long.TryParse(ctx.Request.Query["hostId"], out var h) ? h : (long?)null;
+    var ok = await compose.RollbackAsync(name, ctx.RequestAborted, hostId, body.ImageId, body.ServiceName,
+        ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value ?? "webui");
+    services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
+    if (ok)
+        await notifier.NotifyAsync("stack.rollback", $"Stack '{name}' rolled back",
+            $"Rolled back to {body.ImageId ?? "previous snapshot"}.", new { stack = name, body.ImageId }, ctx.RequestAborted);
+    return ok
+        ? Results.Json(new { rolledBack = true, name, body.ImageId })
+        : Results.BadRequest(new { error = "Rollback failed or no retained snapshot found." });
 });
 
 stacks.MapPut("/{name}/autoupdate", async (string name, HttpContext ctx) =>
@@ -2176,12 +2957,22 @@ stacks.MapPut("/{name}/autoupdate", async (string name, HttpContext ctx) =>
             ? body.Schedule
             : new List<WeeklyScheduleSlot> { new() { Day = (int)DayOfWeek.Friday, Time = "04:00" } })
         : body.Schedule;
-    if (body.Enabled && body.IntervalMinutes == 10080 && meta.LastUpdateCheckAt is null)
-        meta.LastUpdateCheckAt = DateTimeOffset.UtcNow;
+    if (body.Enabled && meta.ScheduleBaselineAt is null)
+        meta.ScheduleBaselineAt = DateTimeOffset.UtcNow;
     meta.PruneOldImages = body.PruneOldImages;
+    if (body.KeepRollbackImages is int keepRb) meta.KeepRollbackImages = Math.Clamp(keepRb, 0, 10);
     meta.RollbackOnFailure = body.RollbackOnFailure;
     await store.UpsertStackAsync(meta, ctx.RequestAborted);
-    return Results.Json(new { saved = true });
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "stack.autoupdate.config",
+        Target = name,
+        Detail = $"enabled={meta.AutoUpdateEnabled}, intervalMin={meta.AutoUpdateIntervalMinutes}, keepRollbackImages={meta.KeepRollbackImages}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
+    return Results.Json(new { saved = true, keepRollbackImages = meta.KeepRollbackImages });
 });
 
 stacks.MapPut("/{name}/settings", async (string name, HttpContext ctx) =>
@@ -2407,6 +3198,15 @@ containers.MapPut("/{id}/archive", async (string id, HttpContext ctx, Cancellati
     var fileName = ctx.Request.Query["fileName"].FirstOrDefault();
     if (string.IsNullOrEmpty(fileName)) return Results.BadRequest(new { error = "fileName required" });
     await client.PutArchiveAsync(id, path, fileName, ctx.Request.Body, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "container.archive.upload",
+        Target = $"{id}:{path}",
+        Detail = fileName,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { uploaded = true });
 });
 
@@ -2426,6 +3226,15 @@ containers.MapPost("/{id}/cve-scan", async (string id, HttpContext ctx, Cancella
     if (result.Findings.Count > 0)
         await notifier.NotifyAsync("cve.alert", "Vulnerabilities detected",
             $"{result.Findings.Count} findings for container {id}.", new { container = id, count = result.Findings.Count }, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "container.cve_scan",
+        Target = id,
+        Detail = $"packages={result.PackagesScanned}, findings={result.Findings.Count}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Json(new
     {
         container = id,
@@ -2447,6 +3256,27 @@ containers.MapPost("/{id}/recreate", async (string id, HttpContext ctx, Cancella
     {
         var (newId, backupName, wasRunning) = await client.RecreateContainerAsync(
             id, body.Image, body.Env, body.Ports, body.RestartPolicy, ct);
+        var now = DateTimeOffset.UtcNow;
+        await store.AddUpdateHistoryAsync(new UpdateHistoryEntry
+        {
+            TargetKind = "container",
+            TargetName = id,
+            HostId = long.TryParse(ctx.Request.Query["hostId"].FirstOrDefault(), out var hid) ? hid : null,
+            EventKind = "update",
+            CheckedAt = now,
+            UpdateAvailable = true,
+            AppliedAt = now,
+            NewImageRef = body.Image,
+            NewImageId = newId,
+            PreviousImageDeleted = true,
+            PreviousImageDeletedAt = now,
+            Success = true,
+            Outcome = "updated",
+            Detail = $"Recreated container {id} -> {newId[..Math.Min(12, newId.Length)]}; replaced backup {backupName} removed.",
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            CreatedAt = now
+        }, ct);
         await store.AddAuditAsync(new AuditLog
         {
             Actor = ActorKind.WebUi,
@@ -2454,7 +3284,7 @@ containers.MapPost("/{id}/recreate", async (string id, HttpContext ctx, Cancella
             Action = "container.recreate",
             Target = id,
             Detail = $"newId={newId[..Math.Min(12, newId.Length)]} backup={backupName} running={wasRunning}",
-            Timestamp = DateTimeOffset.UtcNow
+            Timestamp = now
         }, ct);
         return Results.Json(new { recreated = true, id = newId, backupName, wasRunning });
     }
@@ -2478,6 +3308,14 @@ images.MapPost("/prune", async (HttpContext ctx, CancellationToken ct) =>
     var client = await ClientForAsync(ctx, ct);
     var dangling = ctx.Request.Query["dangling"].FirstOrDefault() == "true";
     using var doc = await client.PruneImagesAsync(dangling, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "image.prune",
+        Target = dangling ? "dangling-only" : "all-unused",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Content(doc.RootElement.GetRawText(), "application/json");
 });
 images.MapPost("/pull", async (HttpContext ctx, CancellationToken ct) =>
@@ -2487,6 +3325,14 @@ images.MapPost("/pull", async (HttpContext ctx, CancellationToken ct) =>
     var client = await ClientForAsync(ctx, ct);
     Registry? registry = body.RegistryId is not null
         ? await store.GetRegistryByIdAsync(body.RegistryId.Value, ct) : null;
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "image.pull",
+        Target = $"{body.Image}:{body.Tag ?? "latest"}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return TypedResults.ServerSentEvents(StreamingEndpoints.PullProgressAsync(client, body.Image, body.Tag ?? "latest",
         registry, ct));
 });
@@ -2556,6 +3402,14 @@ images.MapDelete("/{id}", async (string id, HttpContext ctx, CancellationToken c
     if (await RequireStepUpResultAsync(ctx, $"remove image '{id}'", ct) is { } stepUp) return stepUp;
     var client = await ClientForAsync(ctx, ct);
     await client.RemoveImageAsync(id, true, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "image.remove",
+        Target = id,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { removed = true });
 });
 
@@ -2826,12 +3680,29 @@ registries.MapPost("/", async (HttpContext ctx) =>
         registry.EncryptedPassword = existing?.EncryptedPassword;
     }
     await store.UpsertRegistryAsync(registry, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "registry.save",
+        Target = registry.Name,
+        Detail = registry.Url,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { registry.Id });
 });
 registries.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
     if (await RequireStepUpResultAsync(ctx, $"delete registry #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteRegistryAsync(id, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "registry.delete",
+        Target = $"registry #{id}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { deleted = true });
 });
 
@@ -2866,6 +3737,15 @@ hosts.MapPost("/", async (HttpContext ctx) =>
     }
     await store.UpsertDockerHostAsync(host, ctx.RequestAborted);
     dockerFactory.Invalidate(host.Id);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "host.save",
+        Target = host.Name,
+        Detail = $"{host.Kind}:{host.Endpoint}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { host.Id });
 });
 hosts.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
@@ -2877,6 +3757,14 @@ hosts.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken
     if (await RequireStepUpResultAsync(ctx, $"delete Docker host #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteDockerHostAsync(id, ct);
     dockerFactory.Invalidate(id);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "host.delete",
+        Target = existing.Name,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { deleted = true });
 });
 hosts.MapPost("/{id:long}/test", async (long id, CancellationToken ct) =>
@@ -2885,11 +3773,21 @@ hosts.MapPost("/{id:long}/test", async (long id, CancellationToken ct) =>
     var ok = await client.PingAsync(ct);
     return Results.Json(new { online = ok });
 });
-hosts.MapPost("/{id:long}/wake", async (long id, CancellationToken ct) =>
+hosts.MapPost("/{id:long}/wake", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
     var host = await store.GetDockerHostByIdAsync(id, ct);
     if (host?.WakeOnLanMac is null) return Results.BadRequest(new { error = "No Wake-on-LAN MAC configured." });
     var ok = await wol.WakeAsync(host.WakeOnLanMac, host.WakeOnLanBroadcast ?? "255.255.255.255", host.WakeOnLanPort, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "host.wake",
+        Target = host.Name,
+        Detail = host.WakeOnLanMac,
+        Success = ok,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Json(new { sent = ok });
 });
 hosts.MapPost("/agent/enroll", async (HttpContext ctx) =>
@@ -2904,6 +3802,15 @@ hosts.MapPost("/agent/enroll", async (HttpContext ctx) =>
         body.Name, dnsNames: string.IsNullOrWhiteSpace(body.Host) ? null : new[] { body.Host.Trim() });
     var composeSnippet = EhAgent.BuildAgentCompose(body.Name, serverCertPem, serverKeyPem,
         certificateManager.CaCertificatePem, port);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "host.agent.enroll",
+        Target = body.Name,
+        Detail = $"port={port}, thumbprint={cert.Thumbprint}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new
     {
         commonName = body.Name,
@@ -3062,12 +3969,29 @@ clusters.MapPost("/", async (HttpContext ctx) =>
         if (string.IsNullOrEmpty(cluster.CaCertPem)) cluster.CaCertPem = prevCluster.CaCertPem;
     }
     await store.UpsertKubeClusterAsync(cluster, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.save",
+        Target = cluster.Name,
+        Detail = cluster.ServerUrl,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { cluster.Id });
 });
 clusters.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
     if (await RequireStepUpResultAsync(ctx, $"delete Kubernetes cluster #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteKubeClusterAsync(id, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.delete",
+        Target = $"cluster #{id}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { deleted = true });
 });
 clusters.MapPost("/{id:long}/test", async (long id, CancellationToken ct) =>
@@ -3225,18 +4149,49 @@ clusters.MapPost("/{id:long}/apply", async (long id, HttpContext ctx, Cancellati
     var body = await ctx.Request.ReadFromJsonAsync<ApplyManifestRequest>(cancellationToken: ct);
     if (string.IsNullOrWhiteSpace(body?.Yaml)) return Results.BadRequest(new { error = "yaml required" });
     var applied = await kube.ApplyManifestAsync(cluster, body.Yaml, body.Namespace ?? "default", ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.apply",
+        Target = $"{cluster.Name}/{body.Namespace ?? "default"}",
+        Detail = $"applied={applied}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Json(new { applied });
 });
-clusters.MapPost("/{id:long}/deployments/{ns}/{name}/restart", async (long id, string ns, string name, CancellationToken ct) =>
+clusters.MapPost("/{id:long}/deployments/{ns}/{name}/restart", async (long id, string ns, string name, HttpContext ctx, CancellationToken ct) =>
 {
     var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
-    return Results.Json(new { ok = await kube.RestartDeploymentAsync(cluster, name, ns, ct) });
+    var ok = await kube.RestartDeploymentAsync(cluster, name, ns, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.deployment.restart",
+        Target = $"{cluster.Name}/{ns}/{name}",
+        Success = ok,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok });
 });
 clusters.MapPost("/{id:long}/deployments/{ns}/{name}/scale", async (long id, string ns, string name, HttpContext ctx, CancellationToken ct) =>
 {
     var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
     var body = await ctx.Request.ReadFromJsonAsync<ScaleRequest>(cancellationToken: ct);
-    return Results.Json(new { ok = await kube.ScaleDeploymentAsync(cluster, name, ns, body?.Replicas ?? 1, ct) });
+    var replicas = body?.Replicas ?? 1;
+    var ok = await kube.ScaleDeploymentAsync(cluster, name, ns, replicas, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "cluster.deployment.scale",
+        Target = $"{cluster.Name}/{ns}/{name}",
+        Detail = $"replicas={replicas}",
+        Success = ok,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { ok });
 });
 clusters.MapGet("/{id:long}/pods/{ns}/{name}/logs", async (long id, string ns, string name, HttpContext ctx, CancellationToken ct) =>
 {
@@ -3270,6 +4225,15 @@ portal.MapPut("/apps", async (HttpContext ctx) =>
     await store.UpsertPortalAppAsync(app, ctx.RequestAborted);
     services.GetRequiredService<PortalAppIconService>().Invalidate(app.Subdomain);
     await portalConfigurator.RebuildAsync(ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "portal.app.save",
+        Target = app.Subdomain,
+        Detail = $"{app.Name} ({app.Auth})",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { app.Id, app.Subdomain });
 }).RequireAuthorization("eh-admin");
 portal.MapDelete("/apps/{subdomain}", async (string subdomain, HttpContext ctx, CancellationToken ct) =>
@@ -3281,6 +4245,14 @@ portal.MapDelete("/apps/{subdomain}", async (string subdomain, HttpContext ctx, 
     if (await RequireStepUpResultAsync(ctx, $"delete portal app '{subdomain}'", ct) is { } stepUp) return stepUp;
     await store.DeletePortalAppAsync(subdomain, ct);
     await portalConfigurator.RebuildAsync(ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "portal.app.delete",
+        Target = subdomain,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { deleted = true });
 }).RequireAuthorization("eh-admin");
 // Persists a manual order. The list is the subdomains in display order; each gets SortOrder = index.
@@ -3310,9 +4282,17 @@ portal.MapGet("/apps/{subdomain}/logs", (string subdomain, HttpContext ctx, Port
     return Results.Json(proxyLogs.GetLogs(subdomain, limit));
 }).RequireAuthorization("eh-admin");
 
-portal.MapDelete("/apps/{subdomain}/logs", (string subdomain, PortalProxyLogService proxyLogs) =>
+portal.MapDelete("/apps/{subdomain}/logs", async (string subdomain, HttpContext ctx, PortalProxyLogService proxyLogs, CancellationToken ct) =>
 {
     proxyLogs.Clear(subdomain);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "portal.logs.clear",
+        Target = subdomain,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { cleared = true });
 }).RequireAuthorization("eh-admin");
 
@@ -3331,12 +4311,28 @@ portal.MapPost("/apps/reorder", async (HttpContext ctx, CancellationToken ct) =>
         updated++;
     }
     await portalConfigurator.RebuildAsync(ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "portal.reorder",
+        Target = $"{updated} apps",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { reordered = updated });
 }).RequireAuthorization("eh-admin");
-portal.MapPost("/refresh", async (CancellationToken ct) =>
+portal.MapPost("/refresh", async (HttpContext ctx, CancellationToken ct) =>
 {
     var discovery = services.GetRequiredService<PortalDiscoveryService>();
     await discovery.ReconcileAsync(ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "portal.refresh",
+        Target = "portal",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { refreshed = true });
 }).RequireAuthorization("eh-admin");
 
@@ -3509,21 +4505,48 @@ webhooks.MapPost("/", async (HttpContext ctx) =>
     if (!string.IsNullOrWhiteSpace(body.Events)) hook.Events = body.Events;
     if (!string.IsNullOrEmpty(body.Secret)) hook.Secret = vault.ProtectSecret(body.Secret);
     await store.UpsertWebhookAsync(hook, ctx.RequestAborted);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "webhook.save",
+        Target = hook.Name,
+        Detail = $"{hook.Kind}:{hook.Url}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ctx.RequestAborted);
     return Results.Json(new { hook.Id });
 });
 webhooks.MapDelete("/{id:long}", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
     if (await RequireStepUpResultAsync(ctx, $"delete webhook #{id}", ct) is { } stepUp) return stepUp;
     await store.DeleteWebhookAsync(id, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "webhook.delete",
+        Target = $"webhook #{id}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Ok(new { deleted = true });
 });
-webhooks.MapPost("/{id:long}/test", async (long id, CancellationToken ct) =>
+webhooks.MapPost("/{id:long}/test", async (long id, HttpContext ctx, CancellationToken ct) =>
 {
     var hooks = await store.GetWebhooksAsync(ct);
     var hook = hooks.FirstOrDefault(h => h.Id == id);
     if (hook is null) return Results.NotFound();
     // Test with the outbound secret decrypted in memory only.
     var result = await notifier.TestAsync(hook, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "webhook.test",
+        Target = hook.Name,
+        Detail = result.LastStatus,
+        Success = result.LastStatus?.StartsWith("OK", StringComparison.OrdinalIgnoreCase) == true || result.LastStatus?.Contains("200") == true,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
     return Results.Json(new { result.LastStatus });
 });
 
@@ -3561,6 +4584,143 @@ app.MapGet("/api/events/recent", async (HttpContext ctx, EventRingBuffer ring, C
         })
     });
 }).RequireAuthorization("eh-admin");
+
+// ── HTTP fallback terminal (SSE + Long-Poll auto-downgrade for blocked WebSockets) ─
+var terminal = app.MapGroup("/api/terminal").RequireAuthorization("eh-admin");
+
+terminal.MapPost("/sessions", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx) ?? 0;
+    var body = await ctx.Request.ReadFromJsonAsync<TerminalSessionCreateRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid request." });
+
+    var kind = (body.Kind ?? "docker").Trim().ToLowerInvariant();
+    var command = string.IsNullOrWhiteSpace(body.Cmd) ? new[] { "/bin/sh" } : ShellSplit(body.Cmd);
+    HttpTerminalSession session;
+    string target;
+    if (kind == "k8s")
+    {
+        if (body.ClusterId is null || string.IsNullOrWhiteSpace(body.Namespace) || string.IsNullOrWhiteSpace(body.Pod))
+            return Results.BadRequest(new { error = "clusterId, namespace and pod are required for k8s terminal." });
+        var cluster = await store.GetKubeClusterByIdAsync(body.ClusterId.Value, ct);
+        if (cluster is null) return Results.NotFound(new { error = "Cluster not found." });
+        session = await terminalSessions.CreateK8sSessionAsync(
+            uid, kube, cluster, body.Namespace, body.Pod, body.Container, command, ct);
+        target = $"{cluster.Name}/{body.Namespace}/{body.Pod}";
+    }
+    else
+    {
+        if (string.IsNullOrWhiteSpace(body.ContainerId))
+            return Results.BadRequest(new { error = "containerId is required for docker terminal." });
+        var client = body.HostId.HasValue
+            ? await dockerFactory.GetAsync(body.HostId.Value, ct)
+            : await dockerFactory.GetDefaultAsync(ct);
+        session = await terminalSessions.CreateDockerSessionAsync(uid, client, body.ContainerId, command, ct);
+        target = body.ContainerId;
+    }
+
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "terminal.session.open",
+        Target = target,
+        Detail = $"HTTP fallback session {session.SessionId[..8]} ({string.Join(' ', command)})",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+
+    return Results.Json(new { sessionId = session.SessionId, label = session.Label });
+});
+
+terminal.MapGet("/sessions/{sid}/stream", async (string sid, HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx) ?? 0;
+    if (!terminalSessions.TryGetOwned(sid, uid, out var session) || session is null)
+    {
+        ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+        return;
+    }
+    ctx.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
+    ctx.Response.Headers.CacheControl = "no-cache";
+    ctx.Response.Headers["X-Accel-Buffering"] = "no";
+
+    long seq = long.TryParse(ctx.Request.Query["afterSeq"].FirstOrDefault(), out var s) ? s : 0;
+    await ctx.Response.WriteAsync(": connected\n\n", ct);
+    await ctx.Response.Body.FlushAsync(ct);
+
+    while (!ct.IsCancellationRequested)
+    {
+        var (chunks, closed) = await session.ReadChunksAsync(seq, TimeSpan.FromSeconds(15), ct);
+        if (chunks.Count == 0 && !closed)
+        {
+            await ctx.Response.WriteAsync(": keepalive\n\n", ct);
+            await ctx.Response.Body.FlushAsync(ct);
+            continue;
+        }
+        foreach (var ch in chunks)
+        {
+            seq = Math.Max(seq, ch.Seq);
+            var json = JsonSerializer.Serialize(new { seq = ch.Seq, b64 = ch.Base64Data });
+            await ctx.Response.WriteAsync($"event: data\ndata: {json}\n\n", ct);
+        }
+        if (closed)
+        {
+            await ctx.Response.WriteAsync("event: close\ndata: {}\n\n", ct);
+            await ctx.Response.Body.FlushAsync(ct);
+            break;
+        }
+        await ctx.Response.Body.FlushAsync(ct);
+    }
+});
+
+terminal.MapGet("/sessions/{sid}/poll", async (string sid, HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx) ?? 0;
+    if (!terminalSessions.TryGetOwned(sid, uid, out var session) || session is null)
+        return Results.NotFound(new { error = "Terminal session not found or expired." });
+    long afterSeq = long.TryParse(ctx.Request.Query["afterSeq"].FirstOrDefault(), out var s) ? s : 0;
+    var (chunks, closed) = await session.ReadChunksAsync(afterSeq, TimeSpan.FromSeconds(15), ct);
+    return Results.Json(new
+    {
+        chunks = chunks.Select(c => new { seq = c.Seq, b64 = c.Base64Data }),
+        closed
+    });
+});
+
+terminal.MapPost("/sessions/{sid}/input", async (string sid, HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx) ?? 0;
+    if (!terminalSessions.TryGetOwned(sid, uid, out var session) || session is null)
+        return Results.NotFound(new { error = "Terminal session not found." });
+    var body = await ctx.Request.ReadFromJsonAsync<TerminalInputRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest();
+    byte[] bytes;
+    if (!string.IsNullOrEmpty(body.Base64Data))
+        bytes = Convert.FromBase64String(body.Base64Data);
+    else if (body.Data is not null)
+        bytes = Encoding.UTF8.GetBytes(body.Data);
+    else
+        bytes = Array.Empty<byte>();
+    if (bytes.Length > 0)
+        await session.WriteInputAsync(bytes, ct);
+    return Results.Ok(new { ok = true });
+});
+
+terminal.MapDelete("/sessions/{sid}", async (string sid, HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx) ?? 0;
+    var closed = await terminalSessions.CloseAsync(sid, uid);
+    if (!closed) return Results.NotFound();
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "terminal.session.close",
+        Target = sid[..Math.Min(12, sid.Length)],
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Ok(new { closed = true });
+});
 
 // ── WebSocket: Docker exec ───────────────────────────────────────────────────
 app.Map("/ws/exec/{id}", async (HttpContext ctx, string id) =>
@@ -3725,9 +4885,34 @@ internal sealed record WebhookUpsertRequest(long? Id, string? Name, string? Kind
 internal sealed record PasskeyCompleteRequest(string FlowId, string Credential, string? Name);
 internal sealed record PasskeyLoginBeginRequest(string? Username);
 internal sealed record ApproveRequest(string? Role);
-internal sealed record UpdateUserRequest(string? Role, bool? Disabled);
-internal sealed record CreateUserRequest(string Username, string Password, string? Email, string? Role);
-internal sealed record SystemSettingsRequest(string? PortalDomain, string? LanIp, bool RegenerateCertificate);
+internal sealed record UpdateUserRequest(string? Role, bool? Disabled, long? CustomRoleId = null, bool ClearCustomRole = false, List<long>? TeamIds = null);
+internal sealed record CreateUserRequest(string Username, string Password, string? Email, string? Role, long? CustomRoleId = null, List<long>? TeamIds = null);
+internal sealed record SystemSettingsRequest(
+    string? PortalDomain,
+    string? LanIp,
+    bool RegenerateCertificate,
+    int? AuditRetentionDays = null,
+    string? DefaultTheme = null,
+    string? DefaultDensity = null);
+internal sealed record TerminalSessionCreateRequest(
+    string? Kind,
+    string? ContainerId,
+    long? HostId,
+    long? ClusterId,
+    string? Namespace,
+    string? Pod,
+    string? Container,
+    string? Cmd);
+internal sealed record TerminalInputRequest(string? Data, string? Base64Data);
+internal sealed record CustomRoleRequest(string? Name, string? Description, string? Scopes);
+internal sealed record TeamRequest(string? Name, string? Description, long? RoleId, string? Scopes, string? ExternalGroup, List<long>? MemberIds);
+internal sealed record LlmProviderUpsertRequest(long? Id, string Name, string? Kind, string? BaseUrl, string Model,
+    string? Region, string? AccessKeyId, string? ApiKey, string? SecretKey, string? SessionToken,
+    bool IsDefault, bool Enabled, bool AllowToolExecution, string? McpScopeCap, int? MaxToolSteps);
+internal sealed record AiChatRequest(long? ProviderId, List<AiInputMessage> Messages, AiPageContext? Context);
+internal sealed record AiConfirmRequest(string Token, bool Approved);
+internal sealed record StackRollbackRequest(string? ImageId, string? ServiceName);
+internal sealed record SelfRollbackRequest(string ImageId);
 internal sealed record CreateKeyRequest(string Name, string? Scopes);
 internal sealed record UpdateMcpKeyRequest(string? Name, bool? Enabled, string? Scopes);
 internal sealed record RegenerateCertRequest
@@ -3747,14 +4932,15 @@ internal sealed record SaveStackRequest
     public int? AutoUpdateIntervalMinutes { get; init; }
     public List<WeeklyScheduleSlot>? AutoUpdateSchedule { get; init; }
     public bool? PruneOldImages { get; init; }
+    public int? KeepRollbackImages { get; init; }
     public bool? RollbackOnFailure { get; init; }
 }
 internal sealed record StackActionRequest(string Action);
 internal sealed record AutoUpdateRequest(bool Enabled, int IntervalMinutes, bool PruneOldImages, bool RollbackOnFailure,
-    List<WeeklyScheduleSlot>? Schedule = null);
+    List<WeeklyScheduleSlot>? Schedule = null, int? KeepRollbackImages = null);
 internal sealed record StackSettingsRequest(int StartDelayAfterRebootSeconds);
 internal sealed record SelfUpdateRequest(bool Enabled, int IntervalMinutes, string? DailyTime,
-    List<WeeklyScheduleSlot>? Schedule, bool PruneOldImages);
+    List<WeeklyScheduleSlot>? Schedule, bool PruneOldImages, int? KeepRollbackImages = null);
 internal sealed record ContainerActionRequest(string Action);
 internal sealed record RunContainerRequest(string Image, string? Name, string? Command, string[]? Env, string[]? Ports, string? RestartPolicy, bool? Start);
 internal sealed record PullRequest(string Image, string? Tag, long? RegistryId);
@@ -4034,16 +5220,21 @@ internal static class StreamingEndpoints
             foreach (var log in logs.Where(l => l.Id > lastId).OrderBy(l => l.Id))
             {
                 lastId = Math.Max(lastId, log.Id);
+                var enriched = AuditLogEnricher.Enrich(log);
                 var payload = JsonSerializer.Serialize(new
                 {
-                    id = log.Id,
-                    actor = log.Actor.ToString(),
-                    actorDetail = log.ActorDetail,
-                    action = log.Action,
-                    target = log.Target,
-                    detail = log.Detail,
-                    success = log.Success,
-                    timestamp = log.Timestamp
+                    id = enriched.Id,
+                    actor = enriched.Actor.ToString(),
+                    actorDetail = enriched.ActorDetail,
+                    action = enriched.Action,
+                    target = enriched.Target,
+                    detail = enriched.Detail,
+                    success = enriched.Success,
+                    timestamp = enriched.Timestamp,
+                    category = enriched.Category,
+                    title = enriched.Title,
+                    explanation = enriched.Explanation,
+                    severity = enriched.Severity
                 }, Json);
                 yield return new System.Net.ServerSentEvents.SseItem<string>(payload);
             }
@@ -4084,18 +5275,23 @@ internal static class StreamingEndpoints
             foreach (var log in logs.Where(l => l.Id > lastId).OrderBy(l => l.Id))
             {
                 lastId = Math.Max(lastId, log.Id);
+                var enriched = AuditLogEnricher.Enrich(log);
                 // Emit the same shape as GET /api/system/audit so the live feed and the
                 // initial fetch agree (id, actor, actorDetail, action, target, detail, ...).
                 yield return JsonSerializer.Serialize(new
                 {
-                    id = log.Id,
-                    actor = log.Actor.ToString(),
-                    actorDetail = log.ActorDetail,
-                    action = log.Action,
-                    target = log.Target,
-                    detail = log.Detail,
-                    success = log.Success,
-                    timestamp = log.Timestamp
+                    id = enriched.Id,
+                    actor = enriched.Actor.ToString(),
+                    actorDetail = enriched.ActorDetail,
+                    action = enriched.Action,
+                    target = enriched.Target,
+                    detail = enriched.Detail,
+                    success = enriched.Success,
+                    timestamp = enriched.Timestamp,
+                    category = enriched.Category,
+                    title = enriched.Title,
+                    explanation = enriched.Explanation,
+                    severity = enriched.Severity
                 }, Json);
             }
 

@@ -4,7 +4,7 @@ title: Delivered implementation
 description: What was actually built and verified for eh.DockManager, the generated file set, runtime behaviours exercised, and the deviations from PROMPT.md discovered during the build.
 tags: [status, implementation, build, deviations]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-11-28T08:15:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-04T08:45:30Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -599,6 +599,21 @@ Driven by the operator's request for out-of-the-box Docker Compose and Kubernete
   * `quickstart.yaml`: All-in-one concatenated manifest for single-command `kubectl apply -f deploy/k8s/quickstart.yaml`.
 * Updated `README.md` and [Host preparation](/project/deployment.md) with the Kubernetes quickstart documentation.
 * Updated [Project overview](/project/overview.md) repository layout table.
+
+# Twentieth pass — enterprise UI/UX, full update/audit visibility, BYOK AI, RBAC & transport resilience
+
+Delivered across backend (`eh.DockManager.Server`) and frontend (`eh.DockManager.Client`):
+
+* **New backend modules:**
+  * [`Ai/LlmAssistantService.cs`](../../src/eh.DockManager.Server/Ai/LlmAssistantService.cs): 7 BYOK LLM providers (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `LiteLLM`, `Ollama`, Amazon `Bedrock` with pure-C# `AwsSigV4Signer`), `CryptoVault` encryption, cloud-metadata SSRF blocking, automatic read-only MCP tool execution, and explicit confirmation + TOTP step-up for write actions.
+  * [`Security/AuditLogEnricher.cs`](../../src/eh.DockManager.Server/Security/AuditLogEnricher.cs): `AuditContext` (`AsyncLocal`), `EnrichedAuditLog`, and `AuditLogEnricher` producing plain-English categories, titles, severity, and explanations across all `AuditLogs` queries/exports/SSE events; paired with universal mutating-API audit middleware and startup `audit.retentionDays` (default 90) pruning in `Program.cs`.
+  * [`Security/RbacService.cs`](../../src/eh.DockManager.Server/Security/RbacService.cs) & `UserSessions`: revocable SQLite `UserSession` ledger (`GET`/`DELETE /api/auth/sessions*`, `/api/users/{id}/sessions*`) and `CustomRole` / `Team` effective scope resolution (`/api/rbac/*`).
+  * [`Security/RecommendationsEngine.cs`](../../src/eh.DockManager.Server/Security/RecommendationsEngine.cs): contextual security, update-retention, monitoring, certificate, and backup recommendations (`GET /api/system/recommendations`).
+  * [`Docker/HttpTerminalSessionManager.cs`](../../src/eh.DockManager.Server/Docker/HttpTerminalSessionManager.cs): owner-bound `WebSocket → HTTP-SSE → HTTP-LongPoll` bridge (`/api/terminal/sessions*`, max 32 sessions, 15 m idle sweep) supporting Docker hijack and Kubernetes exec streams.
+* **Updates, cleanups & rollback visibility:** `UpdateHistoryEntry`, `StackMeta`, and `SelfUpdateConfig` persist check timestamps, `UpdateAvailable`, applied timestamps, rollback timestamps, superseded image IDs/refs, and `PreviousImageDeleted` / `PreviousImageDeletedAt`; `KeepRollbackImages` (clamped `0–10`, default `2`) retains rollback snapshots while cleaning superseded containers immediately after the 25-second health guard (`SelfUpdateService.cs`, `ComposeAndConverters.cs`, `SqliteWalStore.cs`, plus `'updater'` audit filter fix).
+* **MCP & route-guard parity:** Added 9 MCP tools (`check_stack_updates`, `get_stack_update_history`, `rollback_stack`, `get_self_update_history`, `rollback_self_update`, `list_update_history`, `get_recommendations`, `list_rbac_roles`, `list_rbac_teams`) bringing the total to **155 tools**, with 22 UI-only AI/RBAC/session/terminal routes documented in `route-tool-allowlist.json`.
+* **Enterprise React 19 UI/UX:** Installed `lucide-react` (`^1.87.0`, 0 vulnerabilities), added `src/theme.ts` (Dark/Light/System theme + Compact/Comfortable density), `DonutGauge` and `thresholds` in `src/ui.tsx`, clickable Monitor KPI tiles (`cpu`/`memory`/`disk`/`network`/`sensors`) + SSE-to-poll fallback badge, terminal auto-downgrade (`WS` / `HTTP-SSE` / `HTTP-Poll`), and 5 new components (`UpdateTimeline.tsx`, `RecommendationsBar.tsx`, lazy `AiAssistantDrawer.tsx`, `LlmProvidersPanel.tsx`, `SessionAndRbacPanels.tsx`), preserving `React 19 + Vite` over Blazor.
+* **Image optimization & verification:** Added Release `DebugType=none`, `DebugSymbols=false`, `DebuggerSupport=false`, `MetadataUpdaterSupport=false` (retaining runtime exception strings without `UseSystemResourceKeys`) and Stage 2 symbol/doc stripping in `Dockerfile`. Verified `dotnet build` (0 errors), **41/41** server tests (`Tests/Program.cs` including Tests 37–41), `dotnet list package --vulnerable --include-transitive` (0 vulnerabilities), client `npm audit` (0 vulnerabilities) + `typecheck` + `npm test` (58 checks: 38 yaml + 11 utils + 5 portal-card + 4 theme/helpers) + `vite build`, `./build.sh --no-push` (`2026.12.4.47`, **93.2 MB** vs prior `94.3 MB`), and live distroless read-only `--cap-drop=ALL` container health/SPA smoke check (`HTTP 200`, `--health-probe` exit 0). No `verified` entry was added.
 
 # Notes
 

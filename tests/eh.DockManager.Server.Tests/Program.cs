@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
+using eh.DockManager.Server.Ai;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Docker;
 using eh.DockManager.Server.Kubernetes;
@@ -696,7 +697,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 146, $"Expected 146 MCP tools after security policy + P8.13, got {tools.Count}");
+        Assert(tools.Count == 155, $"Expected 155 MCP tools after security policy + P8.13 + Rev5, got {tools.Count}");
         foreach (var t in tools)
         {
             var name = t?["name"]?.GetValue<string>();
@@ -970,7 +971,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 146, $"Expected 146 MCP tools, got {tools.Count}");
+        Assert(tools.Count == 155, $"Expected 155 MCP tools, got {tools.Count}");
         var byName = tools.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!["description"]!.GetValue<string>());
         Assert(byName["get_settings"].Contains("get_system_settings", StringComparison.Ordinal), "get_settings description must clarify difference from get_system_settings");
         Assert(byName["get_system_settings"].Contains("get_settings", StringComparison.Ordinal), "get_system_settings description must clarify difference from get_settings");
@@ -1457,7 +1458,7 @@ try
             var listRes = await mcpP8.HandleAsync(listDoc.RootElement, callerKey, CancellationToken.None);
             var toolsArr = listRes!["result"]!["tools"]!.AsArray();
             var toolNames = toolsArr.Select(t => t!["name"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
-            Assert(toolsArr.Count == 146, $"Expected 146 MCP tools, got {toolsArr.Count}");
+            Assert(toolsArr.Count == 155, $"Expected 155 MCP tools, got {toolsArr.Count}");
             foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key", "clear_portal_app_logs" })
                 Assert(!toolNames.Contains(forbidden), $"Forbidden tool '{forbidden}' must not be exposed via MCP");
         }
@@ -1784,6 +1785,266 @@ try
         var badHostStack = await CallRev4("""{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_stack","arguments":{"name":"any","hostId":99999}}}""");
         Assert(badHostStack!["error"]!["code"]!.GetValue<int>() == -32602,
             "P12.2: get_stack with unknown hostId must return -32602");
+    });
+
+    // 37. Enterprise UpdateHistory, rollback retention clamping & honest check timestamps
+    await TestAsync("37. UpdateHistory persistence/filtering & KeepRollbackImages clamping", async () =>
+    {
+        var meta = new StackMeta
+        {
+            Name = "test-retention-stack",
+            KeepRollbackImages = 15, // upper clamp must be 10
+            AutoUpdateEnabled = true,
+            LastUpdateCheckAt = DateTimeOffset.UtcNow,
+            LastUpdateFound = true,
+            LastPreviousImageDeleted = false,
+            LastPreviousImageId = "sha256:previmg001"
+        };
+        await store.UpsertStackAsync(meta);
+        var loadedMeta = await store.GetStackAsync("test-retention-stack");
+        Assert(loadedMeta is not null && loadedMeta.KeepRollbackImages == 10,
+            $"StackMeta.KeepRollbackImages must clamp to [0..10], got {loadedMeta?.KeepRollbackImages}");
+        Assert(loadedMeta!.LastUpdateFound == true && loadedMeta.LastPreviousImageId == "sha256:previmg001",
+            "StackMeta must persist LastUpdateFound and LastPreviousImageId");
+
+        var selfSvc = new SelfUpdateService(dockerFactory, store, loggerFactory.CreateLogger<SelfUpdateService>());
+        await selfSvc.SaveConfigAsync(new SelfUpdateConfig
+        {
+            Enabled = true,
+            KeepRollbackImages = -3 // lower clamp must be 0
+        });
+        var suCfg = await selfSvc.GetConfigAsync();
+        Assert(suCfg.KeepRollbackImages == 0,
+            $"SelfUpdateConfig.KeepRollbackImages must clamp negative to 0, got {suCfg.KeepRollbackImages}");
+
+        var now = DateTimeOffset.UtcNow;
+        await store.AddUpdateHistoryAsync(new UpdateHistoryEntry
+        {
+            TargetKind = "stack",
+            TargetName = "test-retention-stack",
+            EventKind = "apply",
+            CheckedAt = now.AddMinutes(-1),
+            UpdateAvailable = true,
+            AppliedAt = now,
+            PreviousImageRef = "nginx:1.25",
+            PreviousImageId = "sha256:old111",
+            NewImageRef = "nginx:1.27",
+            NewImageId = "sha256:new222",
+            PreviousImageDeleted = true,
+            PreviousImageDeletedAt = now.AddSeconds(2),
+            Outcome = "updated",
+            Success = true,
+            Detail = "Retained 2 rollback images",
+            Actor = ActorKind.Updater,
+            ActorDetail = "stack-updater"
+        });
+        var matches = await store.QueryUpdateHistoryAsync("stack", null, null, 20, CancellationToken.None, filter: "nginx:1.27");
+        Assert(matches.Count == 1 && matches[0].PreviousImageDeleted && matches[0].PreviousImageDeletedAt is not null,
+            "QueryUpdateHistoryAsync filter must match newImageRef and return PreviousImageDeletedAt");
+    });
+
+    // 38. Revocable SQLite UserSessions & Enterprise RBAC effective scopes
+    await TestAsync("38. UserSessions revoke/revoke-all & RBAC CustomRole/Team effective scopes", async () =>
+    {
+        var sessionSvc = new SessionService(store);
+        var rbacSvc = new RbacService(store);
+
+        var (pwHash, pwSalt) = PasswordHasher.Hash("EnterprisePass123!");
+        var devUser = new User
+        {
+            Username = "rbac-dev",
+            Email = "rbac-dev@example.com",
+            Role = UserRole.Viewer,
+            Provider = IdentityProvider.Local,
+            PasswordHash = pwHash,
+            PasswordSalt = pwSalt,
+            Approved = true,
+            Disabled = false
+        };
+        var role = new CustomRole
+        {
+            Name = "StackDeployerTest",
+            Description = "Can read everything and deploy stacks",
+            Scopes = "stacks:write"
+        };
+        await store.UpsertCustomRoleAsync(role);
+        devUser.CustomRoleId = role.Id;
+        await store.UpsertUserAsync(devUser);
+
+        var team = new Team
+        {
+            Name = "OpsTeamTest",
+            Description = "Container restart privileges",
+            Scopes = "containers:write"
+        };
+        await store.UpsertTeamAsync(team);
+        await store.SetTeamMembersAsync(team.Id, new[] { devUser.Id });
+
+        var effective = await rbacSvc.ResolveEffectiveAsync(devUser);
+        Assert(effective.CustomRoleName == "StackDeployerTest", "Effective RBAC must report CustomRoleName");
+        Assert(effective.TeamNames.Contains("OpsTeamTest"), "Effective RBAC must include TeamNames");
+        Assert(effective.Scopes.Allows("stacks", "write", "*") && effective.Scopes.Allows("containers", "write", "*"),
+            $"Effective RBAC must merge custom role + team scopes, got {effective.ScopeString}");
+
+        var sid1 = await sessionSvc.CreateSessionAsync(devUser, "127.0.0.1", "TestUA/1", "pwd");
+        var sid2 = await sessionSvc.CreateSessionAsync(devUser, "127.0.0.1", "TestUA/2", "pwd");
+        Assert(await sessionSvc.ValidateSessionAsync(sid1, devUser.Id), "Fresh session sid1 must validate");
+        Assert(await sessionSvc.ValidateSessionAsync(sid2, devUser.Id), "Fresh session sid2 must validate");
+
+        await sessionSvc.RevokeSessionAsync(sid1);
+        Assert(!await sessionSvc.ValidateSessionAsync(sid1, devUser.Id), "Revoked session sid1 must fail immediately");
+        Assert(await sessionSvc.ValidateSessionAsync(sid2, devUser.Id), "Other session sid2 must remain valid");
+
+        var revokedCount = await sessionSvc.RevokeAllUserSessionsAsync(devUser.Id);
+        Assert(revokedCount >= 1 && !await sessionSvc.ValidateSessionAsync(sid2, devUser.Id),
+            "RevokeAllUserSessionsAsync must revoke remaining active sessions");
+    });
+
+    // 39. LLM provider encryption/redaction, AWS SigV4 signing, SSRF block & RecommendationsEngine
+    await TestAsync("39. LLM encrypted storage, AWS SigV4 signing, SSRF guard & RecommendationsEngine", async () =>
+    {
+        var providerCfg = new LlmProviderConfig
+        {
+            Name = "bedrock-prod",
+            Kind = LlmProviderKind.Bedrock,
+            Region = "us-east-1",
+            AccessKeyId = "AKIAEXAMPLEKEY1234",
+            Model = "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            EncryptedApiKey = vault.ProtectSecret("super-secret-api-key"),
+            EncryptedSecretKey = vault.ProtectSecret("super-secret-aws-secret"),
+            Enabled = true,
+            IsDefault = true
+        };
+        await store.UpsertLlmProviderAsync(providerCfg);
+        var fetched = await store.GetLlmProviderByIdAsync(providerCfg.Id);
+        Assert(fetched is not null && fetched.EncryptedApiKey != "super-secret-api-key",
+            "EncryptedApiKey must be encrypted in SQLite");
+        Assert(vault.UnprotectSecret(fetched!.EncryptedSecretKey, tryLegacyCiphertext: true) == "super-secret-aws-secret",
+            "EncryptedSecretKey must round-trip via CryptoVault");
+
+        var serialized = JsonSerializer.Serialize(fetched);
+        Assert(!serialized.Contains("super-secret-api-key") && !serialized.Contains("super-secret-aws-secret"),
+            "Serialized LlmProviderConfig must NEVER leak secrets ([JsonIgnore])");
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, "https://bedrock-runtime.us-east-1.amazonaws.com/model/claude/converse");
+        var bodyBytes = Encoding.UTF8.GetBytes("""{"messages":[]}""");
+        req.Content = new ByteArrayContent(bodyBytes);
+        req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        AwsSigV4Signer.SignRequest(
+            req,
+            bodyBytes,
+            "us-east-1",
+            "bedrock",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            utcNowOverride: new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
+        var authHeader = req.Headers.TryGetValues("Authorization", out var authVals)
+            ? string.Join(", ", authVals)
+            : "";
+        Assert(authHeader.StartsWith("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261201/us-east-1/bedrock/aws4_request", StringComparison.Ordinal)
+               && authHeader.Contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date", StringComparison.Ordinal)
+               && authHeader.Contains("Signature="),
+            $"AwsSigV4Signer must produce valid AWS4-HMAC-SHA256 authorization header, got: {authHeader}");
+        Assert(req.Headers.Contains("x-amz-date") && req.Headers.Contains("x-amz-content-sha256"),
+            "AwsSigV4Signer must attach x-amz-date and x-amz-content-sha256 headers");
+
+        var (metaBlocked, metaErr) = await LlmAssistantService.ValidateProviderUrlAsync("http://169.254.169.254/latest/meta-data/", CancellationToken.None);
+        Assert(!metaBlocked && !string.IsNullOrWhiteSpace(metaErr),
+            "SSRF guard must block cloud metadata IP 169.254.169.254");
+        var (googleMetaBlocked, _) = await LlmAssistantService.ValidateProviderUrlAsync("http://metadata.google.internal/computeMetadata/v1/", CancellationToken.None);
+        Assert(!googleMetaBlocked, "SSRF guard must block metadata.google.internal");
+
+        var notifierRec = new WebhookNotifier(store, new ServiceCollection().AddHttpClient().BuildServiceProvider().GetRequiredService<IHttpClientFactory>(),
+            vault, loggerFactory.CreateLogger<WebhookNotifier>());
+        var hostMetrics = new HostMetricsCollector(dockerFactory, store, notifierRec, loggerFactory.CreateLogger<HostMetricsCollector>());
+        var selfUpdateRec = new SelfUpdateService(dockerFactory, store, loggerFactory.CreateLogger<SelfUpdateService>());
+        var recEngine = new RecommendationsEngine(store, compose, dockerFactory, hostMetrics, selfUpdateRec, certs);
+        var recs = await recEngine.GetRecommendationsAsync("security", null, null);
+        Assert(recs.Count > 0, "RecommendationsEngine should generate actionable security/config recommendations on baseline store");
+    });
+
+    // 40. Self-explained AuditLogEnricher, server-side SQLite search/category/facets & HttpTerminalSessionManager
+    await TestAsync("40. AuditLogEnricher, server-side audit queries, AuditContext & HttpTerminalSessionManager", async () =>
+    {
+        var flag = AuditContext.BeginRequest();
+        try
+        {
+            Assert(!flag[0], "Fresh AuditContext flag must start false");
+            await store.AddAuditAsync(new AuditLog
+            {
+                Actor = ActorKind.Updater,
+                ActorDetail = "stack-updater",
+                Action = "stack.update.apply",
+                Target = "media-stack",
+                Detail = "Recreated 2 services, kept 2 rollback images",
+                Success = true,
+                Timestamp = DateTimeOffset.UtcNow
+            });
+            Assert(flag[0], "SqliteWalStore.AddAuditAsync must mark AuditContext flag as audited");
+        }
+        finally
+        {
+            AuditContext.Clear();
+        }
+
+        var (catItems, catTotal) = await store.QueryAuditLogsAsync(
+            limit: 20, offset: 0, actor: "updater", action: null, from: null, to: null,
+            filter: "stack.update.apply", ct: CancellationToken.None, target: "media-stack",
+            success: true, actionPrefixes: AuditLogEnricher.ActionPrefixesForCategory("Updates & Rollbacks"));
+        Assert(catTotal >= 1 && catItems.Count >= 1 && catItems[0].Action == "stack.update.apply",
+            "QueryAuditLogsAsync must filter by Action, filter keyword, actor=updater, and category actionPrefixes");
+
+        var enriched = AuditLogEnricher.Enrich(catItems[0]);
+        Assert(enriched.Category == "Updates & Rollbacks"
+               && !string.IsNullOrWhiteSpace(enriched.Title)
+               && enriched.Explanation.Contains("media-stack")
+               && enriched.Explanation.Contains("Auto-Updater"),
+            $"Enriched audit item must include category, plain-English title and explanation, got '{enriched.Explanation}'");
+
+        var (byActor, _, allTotal) = await store.GetAuditFacetsAsync();
+        Assert(allTotal >= 1 && byActor.ContainsKey("Updater"),
+            "GetAuditFacetsAsync must return non-zero Updater count");
+
+        using var termMgr = new HttpTerminalSessionManager();
+        using var pipeStream = new MemoryStream(Encoding.UTF8.GetBytes("hello from fallback shell\n"));
+        var sess = new HttpTerminalSession("sid-test-1234", ownerUserId: 77, label: "sh", dockerStream: pipeStream, upstreamWs: null, () => { });
+        sess.StartPump();
+        var (chunks, _) = await sess.ReadChunksAsync(0, TimeSpan.FromSeconds(2), CancellationToken.None);
+        Assert(chunks.Count >= 1 && Encoding.UTF8.GetString(Convert.FromBase64String(chunks[0].Base64Data)).Contains("hello from fallback shell"),
+            "HttpTerminalSession must stream buffered output chunks as base64");
+        await sess.DisposeAsync();
+    });
+
+    // 41. New Enterprise & Update History MCP tools are exposed and schema-valid
+    await TestAsync("41. MCP exposes all 9 new Update/RBAC/Recommendation tools", async () =>
+    {
+        var proxyProvider = new DynamicProxyConfigProvider();
+        var cfgR5 = new ConfigurationBuilder().Build();
+        var portalCfg = new PortalProxyConfigurator(store, proxyProvider, cfgR5,
+            loggerFactory.CreateLogger<PortalProxyConfigurator>(), dockerFactory);
+        var kube = new KubeClusterService(store, vault, loggerFactory.CreateLogger<KubeClusterService>());
+        var notifier = new WebhookNotifier(store, new ServiceCollection().AddHttpClient().BuildServiceProvider().GetRequiredService<IHttpClientFactory>(),
+            vault, loggerFactory.CreateLogger<WebhookNotifier>());
+        var wol = new WakeOnLanService(loggerFactory.CreateLogger<WakeOnLanService>());
+        var mcp = new McpServer(compose, parser, new ComposeSchemaValidator(), dockerFactory,
+            kube, store, portalCfg, null!, certs, vault, notifier, wol, loggerFactory.CreateLogger<McpServer>());
+        var fullKey = new McpApiKey { Id = 2, Name = "rev5-key", Scopes = "*:*", Enabled = true };
+
+        using var listDoc = JsonDocument.Parse("""{"jsonrpc":"2.0","id":10,"method":"tools/list"}""");
+        var listResp = await mcp.HandleAsync(listDoc.RootElement, fullKey, CancellationToken.None);
+        var names = listResp!["result"]!["tools"]!.AsArray()
+            .Select(t => t!["name"]!.GetValue<string>())
+            .ToHashSet(StringComparer.Ordinal);
+
+        foreach (var expected in new[]
+        {
+            "check_stack_updates", "get_stack_update_history", "rollback_stack",
+            "get_self_update_history", "rollback_self_update", "list_update_history",
+            "get_recommendations", "list_rbac_roles", "list_rbac_teams"
+        })
+        {
+            Assert(names.Contains(expected), $"Missing new MCP tool '{expected}' in tools/list");
+        }
     });
 
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

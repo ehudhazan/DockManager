@@ -126,6 +126,7 @@ public sealed class User
     public bool TotpEnabled { get; set; }
     public bool Disabled { get; set; }
     public bool Approved { get; set; }
+    public long? CustomRoleId { get; set; }
     public string? DisplayName { get; set; }
     public string? AvatarUrl { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -235,8 +236,15 @@ public sealed class SelfUpdateConfig
     public string DailyTime { get; set; } = "04:00";
     public List<WeeklyScheduleSlot>? Schedule { get; set; }
     public bool PruneOldImages { get; set; } = true;
+    public int KeepRollbackImages { get; set; } = 2;
     public DateTimeOffset? LastCheckedAt { get; set; }
+    public bool? LastUpdateFound { get; set; }
     public DateTimeOffset? LastUpdatedAt { get; set; }
+    public DateTimeOffset? LastRollbackAt { get; set; }
+    public bool? LastPreviousImageDeleted { get; set; }
+    public DateTimeOffset? LastPreviousImageDeletedAt { get; set; }
+    public string? LastPreviousImageId { get; set; }
+    public DateTimeOffset? ScheduleBaselineAt { get; set; }
     public string? LastError { get; set; }
     public bool UpdateAvailable { get; set; }
     public string? CurrentImageId { get; set; }
@@ -253,6 +261,7 @@ public sealed class StackMeta
     public int AutoUpdateIntervalMinutes { get; set; } = 1440;
     public List<WeeklyScheduleSlot>? AutoUpdateSchedule { get; set; }
     public bool PruneOldImages { get; set; } = true;
+    public int KeepRollbackImages { get; set; } = 2;
     public bool RollbackOnFailure { get; set; } = true;
     public int StartDelayAfterRebootSeconds { get; set; }
     public string? ConfigHash { get; set; }
@@ -260,7 +269,13 @@ public sealed class StackMeta
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastDeployedAt { get; set; }
     public DateTimeOffset? LastUpdateCheckAt { get; set; }
+    public bool? LastUpdateFound { get; set; }
     public DateTimeOffset? LastUpdatedAt { get; set; }
+    public DateTimeOffset? LastRollbackAt { get; set; }
+    public bool? LastPreviousImageDeleted { get; set; }
+    public DateTimeOffset? LastPreviousImageDeletedAt { get; set; }
+    public string? LastPreviousImageId { get; set; }
+    public DateTimeOffset? ScheduleBaselineAt { get; set; }
     public int UpdateCount { get; set; }
     public int RollbackCount { get; set; }
 }
@@ -412,8 +427,136 @@ public sealed class ContainerImageSnapshot
     public string Image { get; set; } = string.Empty;
     public string ImageId { get; set; } = string.Empty;
     public string? PreviousImageId { get; set; }
+    public string? ImageTag { get; set; }
+    public string? Version { get; set; }
     public DateTimeOffset CapturedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? DeletedAt { get; set; }
 }
+
+/// <summary>Durable structured audit entry for update checks, applies, rollbacks, and old-image prunes.</summary>
+public sealed class UpdateHistoryEntry
+{
+    public long Id { get; set; }
+    public string TargetKind { get; set; } = "stack"; // "stack" | "self" | "container"
+    public string TargetName { get; set; } = string.Empty;
+    public long? HostId { get; set; }
+    public string EventKind { get; set; } = "check"; // "check" | "update" | "rollback" | "prune"
+    public DateTimeOffset CheckedAt { get; set; } = DateTimeOffset.UtcNow;
+    public bool UpdateAvailable { get; set; }
+    public DateTimeOffset? AppliedAt { get; set; }
+    public DateTimeOffset? RolledBackAt { get; set; }
+    public string? PreviousImageRef { get; set; }
+    public string? PreviousImageId { get; set; }
+    public string? NewImageRef { get; set; }
+    public string? NewImageId { get; set; }
+    public bool PreviousImageDeleted { get; set; }
+    public DateTimeOffset? PreviousImageDeletedAt { get; set; }
+    public string? DeletedImagesJson { get; set; }
+    public string? KeptRollbackImagesJson { get; set; }
+    public bool Success { get; set; } = true;
+    public string Outcome { get; set; } = "no_update"; // "no_update" | "update_available" | "updated" | "rolled_back" | "pruned" | "failed"
+    public string? Detail { get; set; }
+    public ActorKind Actor { get; set; } = ActorKind.System;
+    public string? ActorDetail { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>Tracked interactive user session stored in SQLite so sessions can be inspected and revoked.</summary>
+public sealed class UserSession
+{
+    public string SessionId { get; set; } = string.Empty;
+    public long UserId { get; set; }
+    public string Username { get; set; } = string.Empty;
+    public string? IpAddress { get; set; }
+    public string? UserAgent { get; set; }
+    public string AuthMethod { get; set; } = "pwd";
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset LastSeenAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset ExpiresAt { get; set; } = DateTimeOffset.UtcNow.AddHours(12);
+    public DateTimeOffset? RevokedAt { get; set; }
+}
+
+/// <summary>Enterprise custom role bundling reusable resource:action[:target] scopes.</summary>
+public sealed class CustomRole
+{
+    public long Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public string Scopes { get; set; } = string.Empty;
+    public bool IsBuiltIn { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>Enterprise team granting scoped permissions and optionally mapping an external SSO group.</summary>
+public sealed class Team
+{
+    public long Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public long? RoleId { get; set; }
+    public string Scopes { get; set; } = string.Empty;
+    public string? ExternalGroup { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class TeamMember
+{
+    public long TeamId { get; set; }
+    public long UserId { get; set; }
+}
+
+public enum LlmProviderKind
+{
+    OpenAI = 0,
+    Anthropic = 1,
+    Gemini = 2,
+    OpenRouter = 3,
+    LiteLLM = 4,
+    Ollama = 5,
+    Bedrock = 6
+}
+
+/// <summary>Configured LLM provider connection for contextual AI assistance.</summary>
+public sealed class LlmProviderConfig
+{
+    public long Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public LlmProviderKind Kind { get; set; } = LlmProviderKind.OpenAI;
+    public string? BaseUrl { get; set; }
+    public string Model { get; set; } = string.Empty;
+    public string? Region { get; set; }
+    public string? AccessKeyId { get; set; }
+
+    [JsonIgnore]
+    public string? EncryptedApiKey { get; set; }
+
+    [JsonIgnore]
+    public string? EncryptedSecretKey { get; set; }
+
+    [JsonIgnore]
+    public string? EncryptedSessionToken { get; set; }
+
+    public bool IsDefault { get; set; }
+    public bool Enabled { get; set; } = true;
+    public bool AllowToolExecution { get; set; } = true;
+    public string McpScopeCap { get; set; } = "*:read";
+    public int MaxToolSteps { get; set; } = 5;
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? UpdatedAt { get; set; }
+}
+
+/// <summary>Contextual smart recommendation surfaced per page or resource.</summary>
+public sealed record RecommendationItem(
+    string Id,
+    string View,
+    string? Target,
+    string Severity,
+    string Category,
+    string Title,
+    string Detail,
+    string? ActionLabel,
+    string? ActionView,
+    string? AiPrompt);
 
 /// <summary>Result of a container/image API mutation.</summary>
 public sealed record OperationResult(bool Success, string? Message = null, string? Actor = null)

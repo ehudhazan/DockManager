@@ -27,6 +27,10 @@ at `.opencode/skills/okf/`.
 * [Host preparation](project/deployment.md) - Host-side steps required before the compose stack starts: bind-mount ownership, the host docker group id, and the empty-password bootstrap fallback.
 * [Remote Docker hosts](project/remote-docker-hosts.md) - How DockManager connects to a remote Docker engine — the Unix-socket, mTLS-daemon and single-binary-agent host kinds, the endpoint scheme rules, the certificate validation chain on each side, and the plain-TCP fallback when no certificate is usable.
 * [SAML 2.0 SSO (SP & IdP)](project/saml-sso.md) - How DockManager acts as a SAML 2.0 Service Provider and Identity Provider, the dedicated signing certificate each side persists, why AuthnRequests need an explicit flag, and the trimming prerequisite for XML-DSig.
+* [Update lifecycle, rollback retention & self-explained audit logging](project/update-audit-and-rollback.md) - How DockManager tracks exact update check, apply, rollback, and old-image deletion timestamps across Compose stacks and self-updates, retains rollback snapshots, and records self-explained searchable audit logs.
+* [Contextual AI assistant & smart recommendations](project/ai-assistant.md) - How the built-in contextual AI assistant connects to 7 BYOK LLM providers securely via CryptoVault and pure-C# AWS SigV4, generates contextual recommendations, and runs read-only or user-confirmed MCP tools.
+* [Enterprise RBAC & revocable user sessions](project/enterprise-rbac-and-sessions.md) - How DockManager manages revocable cookie-backed user sessions and resolves enterprise RBAC effective scopes from base roles, custom roles, and teams.
+* [WebSocket auto-downgrade & transport resilience](project/transport-resilience.md) - How interactive terminals and live telemetry feeds automatically downgrade across WebSocket, HTTP-SSE, and HTTP long-polling when enterprise proxies block WebSockets, and why the React 19 UI stack was retained over Blazor.
 
 ## Environment
 

@@ -7,21 +7,21 @@ export default {
     extend: {
       colors: {
         ink: {
-          950: '#06080d',
-          900: '#0b0f17',
-          850: '#10151f',
-          800: '#161c28',
-          700: '#232b3b',
-          600: '#39435a'
+          950: 'rgb(var(--ink-950) / <alpha-value>)',
+          900: 'rgb(var(--ink-900) / <alpha-value>)',
+          850: 'rgb(var(--ink-850) / <alpha-value>)',
+          800: 'rgb(var(--ink-800) / <alpha-value>)',
+          700: 'rgb(var(--ink-700) / <alpha-value>)',
+          600: 'rgb(var(--ink-600) / <alpha-value>)'
         },
         accent: {
-          DEFAULT: '#38bdf8',
-          soft: '#0ea5e9',
-          muted: '#1e3a5f'
+          DEFAULT: 'rgb(var(--accent) / <alpha-value>)',
+          soft: 'rgb(var(--accent-soft) / <alpha-value>)',
+          muted: 'rgb(var(--accent-muted) / <alpha-value>)'
         },
-        ok: '#34d399',
-        warn: '#fbbf24',
-        bad: '#f87171'
+        ok: '#10b981',
+        warn: '#f59e0b',
+        bad: '#ef4444'
       },
       fontFamily: {
         mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace']

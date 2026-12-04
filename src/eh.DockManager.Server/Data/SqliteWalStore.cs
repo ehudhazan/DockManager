@@ -2,6 +2,7 @@
 using System.Data;
 using System.Text.Json;
 using eh.DockManager.Server.Models;
+using eh.DockManager.Server.Security;
 using Microsoft.Data.Sqlite;
 
 namespace eh.DockManager.Server.Data;
@@ -69,13 +70,26 @@ public sealed class SqliteWalStore
         ddl.CommandText = Schema;
         await ddl.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
+        await EnsureColumnAsync(conn, "Users", "CustomRoleId", "INTEGER", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "StacksMeta", "AutoUpdateSchedule", "TEXT", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "StacksMeta", "StartDelayAfterRebootSeconds", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "KeepRollbackImages", "INTEGER NOT NULL DEFAULT 2", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "LastUpdateFound", "INTEGER", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "LastRollbackAt", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "LastPreviousImageDeleted", "INTEGER", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "LastPreviousImageDeletedAt", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "LastPreviousImageId", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "StacksMeta", "ScheduleBaselineAt", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "ContainerImageSnapshots", "ImageTag", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "ContainerImageSnapshots", "Version", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "ContainerImageSnapshots", "DeletedAt", "TEXT", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "TargetScheme", "TEXT NOT NULL DEFAULT 'http'", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "IgnoreSslErrors", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "ExpectedHost", "TEXT", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "DisableOpen", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await SeedDefaultRolesAsync(conn, ct).ConfigureAwait(false);
         await PruneEventsOlderThanAsync(DateTimeOffset.UtcNow.AddDays(-7), ct).ConfigureAwait(false);
+        await PruneExpiredSessionsAsync(ct).ConfigureAwait(false);
         await PruneHostSamplesAsync(ct).ConfigureAwait(false);
     }
 
@@ -144,6 +158,7 @@ public sealed class SqliteWalStore
             TotpEnabled   INTEGER NOT NULL DEFAULT 0,
             Disabled      INTEGER NOT NULL DEFAULT 0,
             Approved      INTEGER NOT NULL DEFAULT 0,
+            CustomRoleId  INTEGER,
             DisplayName   TEXT,
             AvatarUrl     TEXT,
             CreatedAt     TEXT NOT NULL,
@@ -229,6 +244,7 @@ public sealed class SqliteWalStore
             AutoUpdateIntervalMinutes INTEGER NOT NULL DEFAULT 1440,
             AutoUpdateSchedule      TEXT,
             PruneOldImages          INTEGER NOT NULL DEFAULT 1,
+            KeepRollbackImages      INTEGER NOT NULL DEFAULT 2,
             RollbackOnFailure       INTEGER NOT NULL DEFAULT 1,
             StartDelayAfterRebootSeconds INTEGER NOT NULL DEFAULT 0,
             ConfigHash              TEXT,
@@ -236,7 +252,13 @@ public sealed class SqliteWalStore
             CreatedAt               TEXT NOT NULL,
             LastDeployedAt          TEXT,
             LastUpdateCheckAt       TEXT,
+            LastUpdateFound         INTEGER,
             LastUpdatedAt           TEXT,
+            LastRollbackAt          TEXT,
+            LastPreviousImageDeleted INTEGER,
+            LastPreviousImageDeletedAt TEXT,
+            LastPreviousImageId     TEXT,
+            ScheduleBaselineAt      TEXT,
             UpdateCount             INTEGER NOT NULL DEFAULT 0,
             RollbackCount           INTEGER NOT NULL DEFAULT 0
         );
@@ -312,9 +334,102 @@ public sealed class SqliteWalStore
             Image           TEXT NOT NULL,
             ImageId         TEXT NOT NULL,
             PreviousImageId TEXT,
-            CapturedAt      TEXT NOT NULL
+            ImageTag        TEXT,
+            Version         TEXT,
+            CapturedAt      TEXT NOT NULL,
+            DeletedAt       TEXT
         );
         CREATE INDEX IF NOT EXISTS IX_Snapshot_Stack ON ContainerImageSnapshots(StackName, ContainerName);
+
+        CREATE TABLE IF NOT EXISTS UpdateHistory (
+            Id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            TargetKind              TEXT NOT NULL,
+            TargetName              TEXT NOT NULL,
+            HostId                  INTEGER,
+            EventKind               TEXT NOT NULL,
+            CheckedAt               TEXT NOT NULL,
+            UpdateAvailable         INTEGER NOT NULL DEFAULT 0,
+            AppliedAt               TEXT,
+            RolledBackAt            TEXT,
+            PreviousImageRef        TEXT,
+            PreviousImageId         TEXT,
+            NewImageRef             TEXT,
+            NewImageId              TEXT,
+            PreviousImageDeleted    INTEGER NOT NULL DEFAULT 0,
+            PreviousImageDeletedAt  TEXT,
+            DeletedImagesJson       TEXT,
+            KeptRollbackImagesJson  TEXT,
+            Success                 INTEGER NOT NULL DEFAULT 1,
+            Outcome                 TEXT NOT NULL,
+            Detail                  TEXT,
+            Actor                   INTEGER NOT NULL DEFAULT 4,
+            ActorDetail             TEXT,
+            CreatedAt               TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS IX_UpdateHistory_Target ON UpdateHistory(TargetKind, TargetName, CreatedAt DESC);
+        CREATE INDEX IF NOT EXISTS IX_UpdateHistory_CreatedAt ON UpdateHistory(CreatedAt DESC);
+
+        CREATE TABLE IF NOT EXISTS UserSessions (
+            SessionId   TEXT PRIMARY KEY,
+            UserId      INTEGER NOT NULL,
+            Username    TEXT NOT NULL,
+            IpAddress   TEXT,
+            UserAgent   TEXT,
+            AuthMethod  TEXT NOT NULL,
+            CreatedAt   TEXT NOT NULL,
+            LastSeenAt  TEXT NOT NULL,
+            ExpiresAt   TEXT NOT NULL,
+            RevokedAt   TEXT,
+            FOREIGN KEY (UserId) REFERENCES Users(Id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS IX_UserSessions_User ON UserSessions(UserId, CreatedAt DESC);
+
+        CREATE TABLE IF NOT EXISTS CustomRoles (
+            Id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            Name        TEXT NOT NULL UNIQUE,
+            Description TEXT NOT NULL DEFAULT '',
+            Scopes      TEXT NOT NULL DEFAULT '',
+            IsBuiltIn   INTEGER NOT NULL DEFAULT 0,
+            CreatedAt   TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS Teams (
+            Id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            Name          TEXT NOT NULL UNIQUE,
+            Description   TEXT NOT NULL DEFAULT '',
+            RoleId        INTEGER,
+            Scopes        TEXT NOT NULL DEFAULT '',
+            ExternalGroup TEXT,
+            CreatedAt     TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS UserTeams (
+            TeamId INTEGER NOT NULL,
+            UserId INTEGER NOT NULL,
+            PRIMARY KEY (TeamId, UserId),
+            FOREIGN KEY (TeamId) REFERENCES Teams(Id) ON DELETE CASCADE,
+            FOREIGN KEY (UserId) REFERENCES Users(Id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS LlmProviders (
+            Id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            Name                  TEXT NOT NULL UNIQUE,
+            Kind                  INTEGER NOT NULL DEFAULT 0,
+            BaseUrl               TEXT,
+            Model                 TEXT NOT NULL DEFAULT '',
+            Region                TEXT,
+            AccessKeyId           TEXT,
+            EncryptedApiKey       TEXT,
+            EncryptedSecretKey    TEXT,
+            EncryptedSessionToken TEXT,
+            IsDefault             INTEGER NOT NULL DEFAULT 0,
+            Enabled               INTEGER NOT NULL DEFAULT 1,
+            AllowToolExecution    INTEGER NOT NULL DEFAULT 1,
+            McpScopeCap           TEXT NOT NULL DEFAULT '*:read',
+            MaxToolSteps          INTEGER NOT NULL DEFAULT 5,
+            CreatedAt             TEXT NOT NULL,
+            UpdatedAt             TEXT
+        );
         """;
 
     private static string Iso(DateTimeOffset v) => v.ToUniversalTime().ToString("O");
@@ -338,7 +453,17 @@ public sealed class SqliteWalStore
         return r.IsDBNull(i) ? null : r.GetInt64(i);
     }
     private static int I32(SqliteDataReader r, string name) => r.GetInt32(r.GetOrdinal(name));
+    private static int I32Or(SqliteDataReader r, string name, int fallback)
+    {
+        var i = r.GetOrdinal(name);
+        return r.IsDBNull(i) ? fallback : r.GetInt32(i);
+    }
     private static bool B(SqliteDataReader r, string name) => r.GetInt64(r.GetOrdinal(name)) != 0;
+    private static bool? BNull(SqliteDataReader r, string name)
+    {
+        var i = r.GetOrdinal(name);
+        return r.IsDBNull(i) ? null : r.GetInt64(i) != 0;
+    }
 
     private async Task<int> ExecAsync(string sql, CancellationToken ct, params (string, object?)[] args)
     {
@@ -425,6 +550,7 @@ public sealed class SqliteWalStore
         TotpEnabled = B(r, "TotpEnabled"),
         Disabled = B(r, "Disabled"),
         Approved = B(r, "Approved"),
+        CustomRoleId = I64Null(r, "CustomRoleId"),
         DisplayName = S(r, "DisplayName"),
         AvatarUrl = S(r, "AvatarUrl"),
         CreatedAt = ParseIso(S(r, "CreatedAt")),
@@ -455,12 +581,13 @@ public sealed class SqliteWalStore
             {
                 await using var cmd = await CmdAsync(conn,
                     "INSERT INTO Users(Username, Email, Role, Provider, PasswordHash, PasswordSalt, TotpSecret, " +
-                    "TotpEnabled, Disabled, Approved, DisplayName, AvatarUrl, CreatedAt, LastLoginAt) " +
-                    "VALUES($un,$em,$ro,$pr,$ph,$ps,$ts,$te,$di,$ap,$dn,$av,$ca,$la); SELECT last_insert_rowid();",
+                    "TotpEnabled, Disabled, Approved, CustomRoleId, DisplayName, AvatarUrl, CreatedAt, LastLoginAt) " +
+                    "VALUES($un,$em,$ro,$pr,$ph,$ps,$ts,$te,$di,$ap,$crid,$dn,$av,$ca,$la); SELECT last_insert_rowid();",
                     ct,
                     ("$un", u.Username), ("$em", u.Email), ("$ro", (int)u.Role), ("$pr", (int)u.Provider),
                     ("$ph", u.PasswordHash), ("$ps", u.PasswordSalt), ("$ts", u.TotpSecret),
                     ("$te", u.TotpEnabled ? 1 : 0), ("$di", u.Disabled ? 1 : 0), ("$ap", u.Approved ? 1 : 0),
+                    ("$crid", u.CustomRoleId),
                     ("$dn", u.DisplayName), ("$av", u.AvatarUrl), ("$ca", Iso(u.CreatedAt)),
                     ("$la", u.LastLoginAt.HasValue ? Iso(u.LastLoginAt.Value) : null)).ConfigureAwait(false);
                 var scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
@@ -471,10 +598,11 @@ public sealed class SqliteWalStore
             await using var upd = await CmdAsync(conn,
                 "UPDATE Users SET Username=$un, Email=$em, Role=$ro, Provider=$pr, PasswordHash=$ph, " +
                 "PasswordSalt=$ps, TotpSecret=$ts, TotpEnabled=$te, Disabled=$di, Approved=$ap, " +
-                "DisplayName=$dn, AvatarUrl=$av, LastLoginAt=$la WHERE Id=$id", ct,
+                "CustomRoleId=$crid, DisplayName=$dn, AvatarUrl=$av, LastLoginAt=$la WHERE Id=$id", ct,
                 ("$un", u.Username), ("$em", u.Email), ("$ro", (int)u.Role), ("$pr", (int)u.Provider),
                 ("$ph", u.PasswordHash), ("$ps", u.PasswordSalt), ("$ts", u.TotpSecret),
                 ("$te", u.TotpEnabled ? 1 : 0), ("$di", u.Disabled ? 1 : 0), ("$ap", u.Approved ? 1 : 0),
+                ("$crid", u.CustomRoleId),
                 ("$dn", u.DisplayName), ("$av", u.AvatarUrl),
                 ("$la", u.LastLoginAt.HasValue ? Iso(u.LastLoginAt.Value) : null), ("$id", u.Id)).ConfigureAwait(false);
             await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -784,6 +912,7 @@ public sealed class SqliteWalStore
         AutoUpdateIntervalMinutes = I32(r, "AutoUpdateIntervalMinutes"),
         AutoUpdateSchedule = ParseSchedule(S(r, "AutoUpdateSchedule")),
         PruneOldImages = B(r, "PruneOldImages"),
+        KeepRollbackImages = Math.Clamp(I32Or(r, "KeepRollbackImages", 2), 0, 10),
         RollbackOnFailure = B(r, "RollbackOnFailure"),
         StartDelayAfterRebootSeconds = I32(r, "StartDelayAfterRebootSeconds"),
         ConfigHash = S(r, "ConfigHash"),
@@ -791,7 +920,13 @@ public sealed class SqliteWalStore
         CreatedAt = ParseIso(S(r, "CreatedAt")),
         LastDeployedAt = ParseIsoNull(S(r, "LastDeployedAt")),
         LastUpdateCheckAt = ParseIsoNull(S(r, "LastUpdateCheckAt")),
+        LastUpdateFound = BNull(r, "LastUpdateFound"),
         LastUpdatedAt = ParseIsoNull(S(r, "LastUpdatedAt")),
+        LastRollbackAt = ParseIsoNull(S(r, "LastRollbackAt")),
+        LastPreviousImageDeleted = BNull(r, "LastPreviousImageDeleted"),
+        LastPreviousImageDeletedAt = ParseIsoNull(S(r, "LastPreviousImageDeletedAt")),
+        LastPreviousImageId = S(r, "LastPreviousImageId"),
+        ScheduleBaselineAt = ParseIsoNull(S(r, "ScheduleBaselineAt")),
         UpdateCount = I32(r, "UpdateCount"),
         RollbackCount = I32(r, "RollbackCount")
     };
@@ -812,19 +947,29 @@ public sealed class SqliteWalStore
     public async Task UpsertStackAsync(StackMeta s, CancellationToken ct = default)
         => await ExecAsync(
             "INSERT INTO StacksMeta(Name, State, AutoUpdateEnabled, AutoUpdateIntervalMinutes, AutoUpdateSchedule, PruneOldImages, " +
-            "RollbackOnFailure, StartDelayAfterRebootSeconds, ConfigHash, LastError, CreatedAt, LastDeployedAt, LastUpdateCheckAt, LastUpdatedAt, " +
-            "UpdateCount, RollbackCount) VALUES($n,$st,$ae,$ai,$as,$po,$rb,$sd,$ch,$le,$cr,$ld,$lu,$lup,$uc,$rc) " +
+            "KeepRollbackImages, RollbackOnFailure, StartDelayAfterRebootSeconds, ConfigHash, LastError, CreatedAt, LastDeployedAt, " +
+            "LastUpdateCheckAt, LastUpdateFound, LastUpdatedAt, LastRollbackAt, LastPreviousImageDeleted, LastPreviousImageDeletedAt, " +
+            "LastPreviousImageId, ScheduleBaselineAt, UpdateCount, RollbackCount) " +
+            "VALUES($n,$st,$ae,$ai,$as,$po,$kr,$rb,$sd,$ch,$le,$cr,$ld,$lu,$luf,$lup,$lrb,$lpd,$lpda,$lpid,$sb,$uc,$rc) " +
             "ON CONFLICT(Name) DO UPDATE SET State=$st, AutoUpdateEnabled=$ae, AutoUpdateIntervalMinutes=$ai, " +
-            "AutoUpdateSchedule=$as, PruneOldImages=$po, RollbackOnFailure=$rb, StartDelayAfterRebootSeconds=$sd, ConfigHash=$ch, LastError=$le, LastDeployedAt=$ld, " +
-            "LastUpdateCheckAt=$lu, LastUpdatedAt=$lup, UpdateCount=$uc, RollbackCount=$rc", ct,
+            "AutoUpdateSchedule=$as, PruneOldImages=$po, KeepRollbackImages=$kr, RollbackOnFailure=$rb, StartDelayAfterRebootSeconds=$sd, " +
+            "ConfigHash=$ch, LastError=$le, LastDeployedAt=$ld, LastUpdateCheckAt=$lu, LastUpdateFound=$luf, LastUpdatedAt=$lup, " +
+            "LastRollbackAt=$lrb, LastPreviousImageDeleted=$lpd, LastPreviousImageDeletedAt=$lpda, LastPreviousImageId=$lpid, " +
+            "ScheduleBaselineAt=$sb, UpdateCount=$uc, RollbackCount=$rc", ct,
             ("$n", s.Name), ("$st", (int)s.State), ("$ae", s.AutoUpdateEnabled ? 1 : 0),
             ("$ai", s.AutoUpdateIntervalMinutes),
             ("$as", s.AutoUpdateSchedule is { Count: > 0 } ? System.Text.Json.JsonSerializer.Serialize(s.AutoUpdateSchedule) : null),
-            ("$po", s.PruneOldImages ? 1 : 0),
+            ("$po", s.PruneOldImages ? 1 : 0), ("$kr", Math.Clamp(s.KeepRollbackImages, 0, 10)),
             ("$rb", s.RollbackOnFailure ? 1 : 0), ("$sd", Math.Max(0, s.StartDelayAfterRebootSeconds)), ("$ch", s.ConfigHash), ("$le", s.LastError),
             ("$cr", Iso(s.CreatedAt)), ("$ld", s.LastDeployedAt.HasValue ? Iso(s.LastDeployedAt.Value) : null),
             ("$lu", s.LastUpdateCheckAt.HasValue ? Iso(s.LastUpdateCheckAt.Value) : null),
+            ("$luf", s.LastUpdateFound.HasValue ? (s.LastUpdateFound.Value ? 1 : 0) : null),
             ("$lup", s.LastUpdatedAt.HasValue ? Iso(s.LastUpdatedAt.Value) : null),
+            ("$lrb", s.LastRollbackAt.HasValue ? Iso(s.LastRollbackAt.Value) : null),
+            ("$lpd", s.LastPreviousImageDeleted.HasValue ? (s.LastPreviousImageDeleted.Value ? 1 : 0) : null),
+            ("$lpda", s.LastPreviousImageDeletedAt.HasValue ? Iso(s.LastPreviousImageDeletedAt.Value) : null),
+            ("$lpid", s.LastPreviousImageId),
+            ("$sb", s.ScheduleBaselineAt.HasValue ? Iso(s.ScheduleBaselineAt.Value) : null),
             ("$uc", s.UpdateCount), ("$rc", s.RollbackCount)).ConfigureAwait(false);
 
     public Task DeleteStackAsync(string name, CancellationToken ct = default)
@@ -842,22 +987,132 @@ public sealed class SqliteWalStore
         Image = S(r, "Image") ?? "",
         ImageId = S(r, "ImageId") ?? "",
         PreviousImageId = S(r, "PreviousImageId"),
-        CapturedAt = ParseIso(S(r, "CapturedAt"))
+        ImageTag = S(r, "ImageTag"),
+        Version = S(r, "Version"),
+        CapturedAt = ParseIso(S(r, "CapturedAt")),
+        DeletedAt = ParseIsoNull(S(r, "DeletedAt"))
     };
 
     public async Task SaveSnapshotAsync(ContainerImageSnapshot snap, CancellationToken ct = default)
         => await ExecAsync(
-            "INSERT INTO ContainerImageSnapshots(StackName, ContainerName, Image, ImageId, PreviousImageId, CapturedAt) " +
-            "VALUES($s,$c,$i,$ii,$pi,$t)", ct,
+            "INSERT INTO ContainerImageSnapshots(StackName, ContainerName, Image, ImageId, PreviousImageId, ImageTag, Version, CapturedAt, DeletedAt) " +
+            "VALUES($s,$c,$i,$ii,$pi,$it,$v,$t,$da)", ct,
             ("$s", snap.StackName), ("$c", snap.ContainerName), ("$i", snap.Image), ("$ii", snap.ImageId),
-            ("$pi", snap.PreviousImageId), ("$t", Iso(snap.CapturedAt))).ConfigureAwait(false);
+            ("$pi", snap.PreviousImageId), ("$it", snap.ImageTag), ("$v", snap.Version),
+            ("$t", Iso(snap.CapturedAt)), ("$da", snap.DeletedAt.HasValue ? Iso(snap.DeletedAt.Value) : null)).ConfigureAwait(false);
 
     public async Task<List<ContainerImageSnapshot>> GetSnapshotsAsync(string stackName, CancellationToken ct = default)
-        => await QueryAsync("SELECT * FROM ContainerImageSnapshots WHERE StackName=$s ORDER BY Id DESC", MapSnapshot, ct,
-            ("$s", stackName)).ConfigureAwait(false);
+        => await QueryAsync("SELECT * FROM ContainerImageSnapshots WHERE StackName=$s AND DeletedAt IS NULL ORDER BY Id DESC",
+            MapSnapshot, ct, ("$s", stackName)).ConfigureAwait(false);
+
+    public async Task<List<ContainerImageSnapshot>> GetRetainedSnapshotsAsync(string stackName, bool includeDeleted = false, CancellationToken ct = default)
+        => await QueryAsync(
+            includeDeleted
+                ? "SELECT * FROM ContainerImageSnapshots WHERE StackName=$s ORDER BY Id DESC"
+                : "SELECT * FROM ContainerImageSnapshots WHERE StackName=$s AND DeletedAt IS NULL ORDER BY Id DESC",
+            MapSnapshot, ct, ("$s", stackName)).ConfigureAwait(false);
+
+    public Task MarkSnapshotDeletedAsync(long snapshotId, DateTimeOffset deletedAt, CancellationToken ct = default)
+        => ExecAsync("UPDATE ContainerImageSnapshots SET DeletedAt=$da WHERE Id=$id", ct,
+            ("$da", Iso(deletedAt)), ("$id", snapshotId));
+
+    public Task MarkSnapshotsDeletedByImageAsync(string stackName, string previousImageId, DateTimeOffset deletedAt, CancellationToken ct = default)
+        => ExecAsync(
+            "UPDATE ContainerImageSnapshots SET DeletedAt=$da WHERE StackName=$s AND PreviousImageId=$pi AND DeletedAt IS NULL",
+            ct, ("$da", Iso(deletedAt)), ("$s", stackName), ("$pi", previousImageId));
 
     public Task ClearSnapshotsAsync(string stackName, CancellationToken ct = default)
         => ExecAsync("DELETE FROM ContainerImageSnapshots WHERE StackName=$s", ct, ("$s", stackName));
+
+    // ──────────────────────────────────────────────────────────────────────
+    // UpdateHistory
+    // ──────────────────────────────────────────────────────────────────────
+
+    private static UpdateHistoryEntry MapUpdateHistory(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        TargetKind = S(r, "TargetKind") ?? "stack",
+        TargetName = S(r, "TargetName") ?? "",
+        HostId = I64Null(r, "HostId"),
+        EventKind = S(r, "EventKind") ?? "check",
+        CheckedAt = ParseIso(S(r, "CheckedAt")),
+        UpdateAvailable = B(r, "UpdateAvailable"),
+        AppliedAt = ParseIsoNull(S(r, "AppliedAt")),
+        RolledBackAt = ParseIsoNull(S(r, "RolledBackAt")),
+        PreviousImageRef = S(r, "PreviousImageRef"),
+        PreviousImageId = S(r, "PreviousImageId"),
+        NewImageRef = S(r, "NewImageRef"),
+        NewImageId = S(r, "NewImageId"),
+        PreviousImageDeleted = B(r, "PreviousImageDeleted"),
+        PreviousImageDeletedAt = ParseIsoNull(S(r, "PreviousImageDeletedAt")),
+        DeletedImagesJson = S(r, "DeletedImagesJson"),
+        KeptRollbackImagesJson = S(r, "KeptRollbackImagesJson"),
+        Success = B(r, "Success"),
+        Outcome = S(r, "Outcome") ?? "no_update",
+        Detail = S(r, "Detail"),
+        Actor = (ActorKind)I32(r, "Actor"),
+        ActorDetail = S(r, "ActorDetail"),
+        CreatedAt = ParseIso(S(r, "CreatedAt"))
+    };
+
+    public async Task<long> AddUpdateHistoryAsync(UpdateHistoryEntry entry, CancellationToken ct = default)
+    {
+        await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+        await using var cmd = await CmdAsync(conn,
+            "INSERT INTO UpdateHistory(TargetKind, TargetName, HostId, EventKind, CheckedAt, UpdateAvailable, AppliedAt, " +
+            "RolledBackAt, PreviousImageRef, PreviousImageId, NewImageRef, NewImageId, PreviousImageDeleted, " +
+            "PreviousImageDeletedAt, DeletedImagesJson, KeptRollbackImagesJson, Success, Outcome, Detail, Actor, ActorDetail, CreatedAt) " +
+            "VALUES($tk,$tn,$hi,$ek,$ca,$ua,$aa,$ra,$pir,$pii,$nir,$nii,$pid,$pida,$dij,$krij,$su,$ou,$de,$ac,$ad,$cr); " +
+            "SELECT last_insert_rowid();", ct,
+            ("$tk", entry.TargetKind), ("$tn", entry.TargetName), ("$hi", entry.HostId),
+            ("$ek", entry.EventKind), ("$ca", Iso(entry.CheckedAt)), ("$ua", entry.UpdateAvailable ? 1 : 0),
+            ("$aa", entry.AppliedAt.HasValue ? Iso(entry.AppliedAt.Value) : null),
+            ("$ra", entry.RolledBackAt.HasValue ? Iso(entry.RolledBackAt.Value) : null),
+            ("$pir", entry.PreviousImageRef), ("$pii", entry.PreviousImageId),
+            ("$nir", entry.NewImageRef), ("$nii", entry.NewImageId),
+            ("$pid", entry.PreviousImageDeleted ? 1 : 0),
+            ("$pida", entry.PreviousImageDeletedAt.HasValue ? Iso(entry.PreviousImageDeletedAt.Value) : null),
+            ("$dij", entry.DeletedImagesJson), ("$krij", entry.KeptRollbackImagesJson),
+            ("$su", entry.Success ? 1 : 0), ("$ou", entry.Outcome), ("$de", entry.Detail),
+            ("$ac", (int)entry.Actor), ("$ad", entry.ActorDetail), ("$cr", Iso(entry.CreatedAt))).ConfigureAwait(false);
+        entry.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        return entry.Id;
+    }
+
+    public async Task<List<UpdateHistoryEntry>> QueryUpdateHistoryAsync(
+        string? targetKind = null, string? targetName = null, string? eventKind = null,
+        int limit = 100, CancellationToken ct = default, string? filter = null)
+    {
+        var clauses = new List<string>();
+        var args = new List<(string, object?)>();
+        if (!string.IsNullOrWhiteSpace(targetKind))
+        {
+            clauses.Add("LOWER(TargetKind) = $tk");
+            args.Add(("$tk", targetKind.Trim().ToLowerInvariant()));
+        }
+        if (!string.IsNullOrWhiteSpace(targetName))
+        {
+            clauses.Add("LOWER(TargetName) = $tn");
+            args.Add(("$tn", targetName.Trim().ToLowerInvariant()));
+        }
+        if (!string.IsNullOrWhiteSpace(eventKind))
+        {
+            clauses.Add("LOWER(EventKind) = $ek");
+            args.Add(("$ek", eventKind.Trim().ToLowerInvariant()));
+        }
+        if (!string.IsNullOrWhiteSpace(filter))
+        {
+            clauses.Add("(LOWER(TargetName) LIKE $fl OR LOWER(EventKind) LIKE $fl OR LOWER(COALESCE(Detail,'')) LIKE $fl " +
+                        "OR LOWER(COALESCE(ActorDetail,'')) LIKE $fl OR LOWER(COALESCE(PreviousImageId,'')) LIKE $fl " +
+                        "OR LOWER(COALESCE(NewImageId,'')) LIKE $fl OR LOWER(COALESCE(PreviousImageRef,'')) LIKE $fl " +
+                        "OR LOWER(COALESCE(NewImageRef,'')) LIKE $fl)");
+            args.Add(("$fl", $"%{filter.Trim().ToLowerInvariant()}%"));
+        }
+        var where = clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : string.Empty;
+        args.Add(("$l", Math.Clamp(limit, 1, 500)));
+        return await QueryAsync($"SELECT * FROM UpdateHistory{where} ORDER BY Id DESC LIMIT $l",
+            MapUpdateHistory, ct, args.ToArray()).ConfigureAwait(false);
+    }
 
     // ──────────────────────────────────────────────────────────────────────
     // PortalApps
@@ -1063,6 +1318,7 @@ public sealed class SqliteWalStore
 
     public async Task AddAuditAsync(AuditLog log, CancellationToken ct = default)
     {
+        AuditContext.MarkAudited();
         await using var conn = await OpenAsync(ct).ConfigureAwait(false);
         await using var cmd = await CmdAsync(conn,
             "INSERT INTO AuditLogs(Actor, ActorDetail, Action, Target, Detail, Success, Timestamp) " +
@@ -1080,7 +1336,8 @@ public sealed class SqliteWalStore
     public async Task<(List<AuditLog> Items, int Total)> QueryAuditLogsAsync(
         int limit = 50, int offset = 0, string? actor = null, string? action = null,
         DateTimeOffset? from = null, DateTimeOffset? to = null, string? filter = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, string? target = null, bool? success = null,
+        IReadOnlyList<string>? actionPrefixes = null)
     {
         var clauses = new List<string>();
         var args = new List<(string Name, object? Value)>();
@@ -1105,6 +1362,27 @@ public sealed class SqliteWalStore
             clauses.Add("LOWER(Action) LIKE $actionLike");
             args.Add(("$actionLike", $"%{action.Trim().ToLowerInvariant()}%"));
         }
+        if (actionPrefixes is { Count: > 0 })
+        {
+            var orParts = new List<string>();
+            for (var i = 0; i < actionPrefixes.Count; i++)
+            {
+                var pName = $"$ap{i}";
+                orParts.Add($"LOWER(Action) LIKE {pName}");
+                args.Add((pName, $"{actionPrefixes[i].Trim().ToLowerInvariant()}%"));
+            }
+            clauses.Add("(" + string.Join(" OR ", orParts) + ")");
+        }
+        if (!string.IsNullOrWhiteSpace(target))
+        {
+            clauses.Add("LOWER(COALESCE(Target, '')) LIKE $targetLike");
+            args.Add(("$targetLike", $"%{target.Trim().ToLowerInvariant()}%"));
+        }
+        if (success.HasValue)
+        {
+            clauses.Add("Success = $successVal");
+            args.Add(("$successVal", success.Value ? 1 : 0));
+        }
         if (from.HasValue)
         {
             clauses.Add("Timestamp >= $fromTs");
@@ -1117,7 +1395,7 @@ public sealed class SqliteWalStore
         }
         if (!string.IsNullOrWhiteSpace(filter))
         {
-            clauses.Add("(LOWER(COALESCE(Target, '')) LIKE $filterLike OR LOWER(COALESCE(Detail, '')) LIKE $filterLike OR LOWER(COALESCE(ActorDetail, '')) LIKE $filterLike)");
+            clauses.Add("(LOWER(Action) LIKE $filterLike OR LOWER(COALESCE(Target, '')) LIKE $filterLike OR LOWER(COALESCE(Detail, '')) LIKE $filterLike OR LOWER(COALESCE(ActorDetail, '')) LIKE $filterLike)");
             args.Add(("$filterLike", $"%{filter.Trim().ToLowerInvariant()}%"));
         }
 
@@ -1125,7 +1403,7 @@ public sealed class SqliteWalStore
         var countSql = $"SELECT COUNT(*) FROM AuditLogs{whereSql}";
         var total = (int)await QuerySingleAsync(countSql, r => r.GetInt64(0), ct, args.ToArray()).ConfigureAwait(false);
 
-        var clampedLimit = Math.Clamp(limit, 1, 200);
+        var clampedLimit = Math.Clamp(limit, 1, 1000);
         var clampedOffset = Math.Max(0, offset);
         var queryArgs = args.Concat(new (string, object?)[] { ("$limit", clampedLimit), ("$offset", clampedOffset) }).ToArray();
         var items = await QueryAsync(
@@ -1134,9 +1412,294 @@ public sealed class SqliteWalStore
         return (items, total);
     }
 
+    public async Task<(Dictionary<string, int> ByActor, int Failures, int Total)> GetAuditFacetsAsync(CancellationToken ct = default)
+    {
+        var byActor = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var actorRows = await QueryAsync(
+            "SELECT Actor, COUNT(*) AS Cnt FROM AuditLogs GROUP BY Actor",
+            r => (Actor: ((ActorKind)r.GetInt32(0)).ToString(), Count: (int)r.GetInt64(1)),
+            ct).ConfigureAwait(false);
+        var total = 0;
+        foreach (var (actor, count) in actorRows)
+        {
+            byActor[actor] = count;
+            total += count;
+        }
+        var failures = (int)await QuerySingleAsync(
+            "SELECT COUNT(*) FROM AuditLogs WHERE Success = 0",
+            r => r.GetInt64(0), ct).ConfigureAwait(false);
+        return (byActor, failures, total);
+    }
+
     public Task PruneAuditLogsAsync(int keep, CancellationToken ct = default)
         => ExecAsync("DELETE FROM AuditLogs WHERE Id NOT IN (SELECT Id FROM AuditLogs ORDER BY Id DESC LIMIT $k)", ct,
             ("$k", keep));
+
+    public Task<int> PruneOldAuditLogsAsync(DateTimeOffset olderThanUtc, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM AuditLogs WHERE Timestamp < $c", ct, ("$c", Iso(olderThanUtc)));
+
+    // ──────────────────────────────────────────────────────────────────────
+    // UserSessions
+    // ──────────────────────────────────────────────────────────────────────
+
+    private static UserSession MapSession(SqliteDataReader r) => new()
+    {
+        SessionId = S(r, "SessionId") ?? "",
+        UserId = I64(r, "UserId"),
+        Username = S(r, "Username") ?? "",
+        IpAddress = S(r, "IpAddress"),
+        UserAgent = S(r, "UserAgent"),
+        AuthMethod = S(r, "AuthMethod") ?? "pwd",
+        CreatedAt = ParseIso(S(r, "CreatedAt")),
+        LastSeenAt = ParseIso(S(r, "LastSeenAt")),
+        ExpiresAt = ParseIso(S(r, "ExpiresAt")),
+        RevokedAt = ParseIsoNull(S(r, "RevokedAt"))
+    };
+
+    public Task AddUserSessionAsync(UserSession s, CancellationToken ct = default)
+        => ExecAsync(
+            "INSERT INTO UserSessions(SessionId, UserId, Username, IpAddress, UserAgent, AuthMethod, CreatedAt, LastSeenAt, ExpiresAt, RevokedAt) " +
+            "VALUES($sid,$uid,$un,$ip,$ua,$am,$cr,$ls,$ex,$rv)", ct,
+            ("$sid", s.SessionId), ("$uid", s.UserId), ("$un", s.Username), ("$ip", s.IpAddress),
+            ("$ua", s.UserAgent), ("$am", s.AuthMethod), ("$cr", Iso(s.CreatedAt)),
+            ("$ls", Iso(s.LastSeenAt)), ("$ex", Iso(s.ExpiresAt)),
+            ("$rv", s.RevokedAt.HasValue ? Iso(s.RevokedAt.Value) : null));
+
+    public Task<UserSession?> GetUserSessionAsync(string sessionId, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM UserSessions WHERE SessionId=$sid", MapSession, ct, ("$sid", sessionId));
+
+    public Task<List<UserSession>> GetUserSessionsAsync(long userId, bool includeRevoked = false, CancellationToken ct = default)
+        => QueryAsync(
+            includeRevoked
+                ? "SELECT * FROM UserSessions WHERE UserId=$uid ORDER BY LastSeenAt DESC LIMIT 50"
+                : "SELECT * FROM UserSessions WHERE UserId=$uid AND RevokedAt IS NULL AND ExpiresAt > $now ORDER BY LastSeenAt DESC",
+            MapSession, ct, ("$uid", userId), ("$now", Iso(DateTimeOffset.UtcNow)));
+
+    public Task TouchUserSessionAsync(string sessionId, DateTimeOffset seenAt, DateTimeOffset expiresAt, CancellationToken ct = default)
+        => ExecAsync("UPDATE UserSessions SET LastSeenAt=$ls, ExpiresAt=$ex WHERE SessionId=$sid AND RevokedAt IS NULL", ct,
+            ("$ls", Iso(seenAt)), ("$ex", Iso(expiresAt)), ("$sid", sessionId));
+
+    public Task<int> RevokeUserSessionAsync(string sessionId, CancellationToken ct = default)
+        => ExecAsync("UPDATE UserSessions SET RevokedAt=$rv WHERE SessionId=$sid AND RevokedAt IS NULL", ct,
+            ("$rv", Iso(DateTimeOffset.UtcNow)), ("$sid", sessionId));
+
+    public Task<int> RevokeAllUserSessionsAsync(long userId, string? exceptSessionId = null, CancellationToken ct = default)
+        => string.IsNullOrWhiteSpace(exceptSessionId)
+            ? ExecAsync("UPDATE UserSessions SET RevokedAt=$rv WHERE UserId=$uid AND RevokedAt IS NULL", ct,
+                ("$rv", Iso(DateTimeOffset.UtcNow)), ("$uid", userId))
+            : ExecAsync("UPDATE UserSessions SET RevokedAt=$rv WHERE UserId=$uid AND SessionId<>$ex AND RevokedAt IS NULL", ct,
+                ("$rv", Iso(DateTimeOffset.UtcNow)), ("$uid", userId), ("$ex", exceptSessionId));
+
+    public Task PruneExpiredSessionsAsync(CancellationToken ct = default)
+        => ExecAsync("DELETE FROM UserSessions WHERE ExpiresAt < $c", ct, ("$c", Iso(DateTimeOffset.UtcNow.AddDays(-7))));
+
+    // ──────────────────────────────────────────────────────────────────────
+    // CustomRoles & Teams (Enterprise RBAC)
+    // ──────────────────────────────────────────────────────────────────────
+
+    private async Task SeedDefaultRolesAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        await using var check = conn.CreateCommand();
+        check.CommandText = "SELECT COUNT(*) FROM CustomRoles";
+        var count = Convert.ToInt64(await check.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        if (count > 0) return;
+
+        var now = Iso(DateTimeOffset.UtcNow);
+        var builtIns = new (string Name, string Desc, string Scopes)[]
+        {
+            ("Operator", "Operate stacks, containers, images, volumes, networks, hosts and clusters without modifying security/users/settings.", "stack:write;container:write;exec:write;image:write;volume:write;network:write;host:read;cluster:write;portal:read;audit:read;convert:write"),
+            ("Auditor", "Read-only visibility across dashboard, monitor, stacks, containers, audit logs, update history and recommendations.", "*:read;audit:read"),
+            ("StackManager", "Deploy, validate, update and roll back Compose stacks and inspect their containers.", "stack:write;container:read;image:read;portal:read;audit:read;convert:write")
+        };
+        foreach (var (name, desc, scopes) in builtIns)
+        {
+            await using var cmd = await CmdAsync(conn,
+                "INSERT OR IGNORE INTO CustomRoles(Name, Description, Scopes, IsBuiltIn, CreatedAt) VALUES($n,$d,$s,1,$c)",
+                ct, ("$n", name), ("$d", desc), ("$s", scopes), ("$c", now)).ConfigureAwait(false);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static CustomRole MapCustomRole(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        Name = S(r, "Name") ?? "",
+        Description = S(r, "Description") ?? "",
+        Scopes = S(r, "Scopes") ?? "",
+        IsBuiltIn = B(r, "IsBuiltIn"),
+        CreatedAt = ParseIso(S(r, "CreatedAt"))
+    };
+
+    public Task<List<CustomRole>> GetCustomRolesAsync(CancellationToken ct = default)
+        => QueryAsync("SELECT * FROM CustomRoles ORDER BY IsBuiltIn DESC, Name", MapCustomRole, ct);
+
+    public Task<CustomRole?> GetCustomRoleByIdAsync(long id, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM CustomRoles WHERE Id=$id", MapCustomRole, ct, ("$id", id));
+
+    public async Task<long> UpsertCustomRoleAsync(CustomRole r, CancellationToken ct = default)
+    {
+        if (r.Id == 0)
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = await CmdAsync(conn,
+                "INSERT INTO CustomRoles(Name, Description, Scopes, IsBuiltIn, CreatedAt) VALUES($n,$d,$s,$bi,$c); SELECT last_insert_rowid();",
+                ct, ("$n", r.Name), ("$d", r.Description), ("$s", r.Scopes), ("$bi", r.IsBuiltIn ? 1 : 0), ("$c", Iso(r.CreatedAt)))
+                .ConfigureAwait(false);
+            r.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        }
+        else
+        {
+            await ExecAsync("UPDATE CustomRoles SET Name=$n, Description=$d, Scopes=$s WHERE Id=$id", ct,
+                ("$n", r.Name), ("$d", r.Description), ("$s", r.Scopes), ("$id", r.Id)).ConfigureAwait(false);
+        }
+        return r.Id;
+    }
+
+    public Task DeleteCustomRoleAsync(long id, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM CustomRoles WHERE Id=$id AND IsBuiltIn=0", ct, ("$id", id));
+
+    private static Team MapTeam(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        Name = S(r, "Name") ?? "",
+        Description = S(r, "Description") ?? "",
+        RoleId = I64Null(r, "RoleId"),
+        Scopes = S(r, "Scopes") ?? "",
+        ExternalGroup = S(r, "ExternalGroup"),
+        CreatedAt = ParseIso(S(r, "CreatedAt"))
+    };
+
+    public Task<List<Team>> GetTeamsAsync(CancellationToken ct = default)
+        => QueryAsync("SELECT * FROM Teams ORDER BY Name", MapTeam, ct);
+
+    public Task<Team?> GetTeamByIdAsync(long id, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM Teams WHERE Id=$id", MapTeam, ct, ("$id", id));
+
+    public async Task<long> UpsertTeamAsync(Team t, CancellationToken ct = default)
+    {
+        if (t.Id == 0)
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = await CmdAsync(conn,
+                "INSERT INTO Teams(Name, Description, RoleId, Scopes, ExternalGroup, CreatedAt) VALUES($n,$d,$r,$s,$eg,$c); SELECT last_insert_rowid();",
+                ct, ("$n", t.Name), ("$d", t.Description), ("$r", t.RoleId), ("$s", t.Scopes), ("$eg", t.ExternalGroup), ("$c", Iso(t.CreatedAt)))
+                .ConfigureAwait(false);
+            t.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        }
+        else
+        {
+            await ExecAsync("UPDATE Teams SET Name=$n, Description=$d, RoleId=$r, Scopes=$s, ExternalGroup=$eg WHERE Id=$id", ct,
+                ("$n", t.Name), ("$d", t.Description), ("$r", t.RoleId), ("$s", t.Scopes), ("$eg", t.ExternalGroup), ("$id", t.Id))
+                .ConfigureAwait(false);
+        }
+        return t.Id;
+    }
+
+    public Task DeleteTeamAsync(long id, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM Teams WHERE Id=$id", ct, ("$id", id));
+
+    public Task<List<Team>> GetTeamsForUserAsync(long userId, CancellationToken ct = default)
+        => QueryAsync(
+            "SELECT t.* FROM Teams t INNER JOIN UserTeams ut ON ut.TeamId = t.Id WHERE ut.UserId=$uid ORDER BY t.Name",
+            MapTeam, ct, ("$uid", userId));
+
+    public Task<List<long>> GetUserTeamIdsAsync(long userId, CancellationToken ct = default)
+        => QueryAsync("SELECT TeamId FROM UserTeams WHERE UserId=$uid", r => I64(r, "TeamId"), ct, ("$uid", userId));
+
+    public Task<List<long>> GetTeamMemberIdsAsync(long teamId, CancellationToken ct = default)
+        => QueryAsync("SELECT UserId FROM UserTeams WHERE TeamId=$tid", r => I64(r, "UserId"), ct, ("$tid", teamId));
+
+    public async Task SetUserTeamsAsync(long userId, IEnumerable<long> teamIds, CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await ExecAsync("DELETE FROM UserTeams WHERE UserId=$uid", ct, ("$uid", userId)).ConfigureAwait(false);
+            foreach (var tid in teamIds.Distinct())
+                await ExecAsync("INSERT OR IGNORE INTO UserTeams(TeamId, UserId) VALUES($tid, $uid)", ct, ("$tid", tid), ("$uid", userId)).ConfigureAwait(false);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public async Task SetTeamMembersAsync(long teamId, IEnumerable<long> userIds, CancellationToken ct = default)
+    {
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await ExecAsync("DELETE FROM UserTeams WHERE TeamId=$tid", ct, ("$tid", teamId)).ConfigureAwait(false);
+            foreach (var uid in userIds.Distinct())
+                await ExecAsync("INSERT OR IGNORE INTO UserTeams(TeamId, UserId) VALUES($tid, $uid)", ct, ("$tid", teamId), ("$uid", uid)).ConfigureAwait(false);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // LlmProviders
+    // ──────────────────────────────────────────────────────────────────────
+
+    private static LlmProviderConfig MapLlmProvider(SqliteDataReader r) => new()
+    {
+        Id = I64(r, "Id"),
+        Name = S(r, "Name") ?? "",
+        Kind = (LlmProviderKind)I32(r, "Kind"),
+        BaseUrl = S(r, "BaseUrl"),
+        Model = S(r, "Model") ?? "",
+        Region = S(r, "Region"),
+        AccessKeyId = S(r, "AccessKeyId"),
+        EncryptedApiKey = S(r, "EncryptedApiKey"),
+        EncryptedSecretKey = S(r, "EncryptedSecretKey"),
+        EncryptedSessionToken = S(r, "EncryptedSessionToken"),
+        IsDefault = B(r, "IsDefault"),
+        Enabled = B(r, "Enabled"),
+        AllowToolExecution = B(r, "AllowToolExecution"),
+        McpScopeCap = S(r, "McpScopeCap") ?? "*:read",
+        MaxToolSteps = Math.Clamp(I32Or(r, "MaxToolSteps", 5), 1, 12),
+        CreatedAt = ParseIso(S(r, "CreatedAt")),
+        UpdatedAt = ParseIsoNull(S(r, "UpdatedAt"))
+    };
+
+    public Task<List<LlmProviderConfig>> GetLlmProvidersAsync(CancellationToken ct = default)
+        => QueryAsync("SELECT * FROM LlmProviders ORDER BY IsDefault DESC, Name", MapLlmProvider, ct);
+
+    public Task<LlmProviderConfig?> GetLlmProviderByIdAsync(long id, CancellationToken ct = default)
+        => QuerySingleAsync("SELECT * FROM LlmProviders WHERE Id=$id", MapLlmProvider, ct, ("$id", id));
+
+    public async Task<long> UpsertLlmProviderAsync(LlmProviderConfig p, CancellationToken ct = default)
+    {
+        p.UpdatedAt = DateTimeOffset.UtcNow;
+        if (p.Id == 0)
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var cmd = await CmdAsync(conn,
+                "INSERT INTO LlmProviders(Name, Kind, BaseUrl, Model, Region, AccessKeyId, EncryptedApiKey, EncryptedSecretKey, " +
+                "EncryptedSessionToken, IsDefault, Enabled, AllowToolExecution, McpScopeCap, MaxToolSteps, CreatedAt, UpdatedAt) " +
+                "VALUES($n,$k,$bu,$m,$rg,$ak,$ek,$es,$et,$df,$en,$at,$mc,$ms,$cr,$up); SELECT last_insert_rowid();", ct,
+                ("$n", p.Name), ("$k", (int)p.Kind), ("$bu", p.BaseUrl), ("$m", p.Model), ("$rg", p.Region), ("$ak", p.AccessKeyId),
+                ("$ek", p.EncryptedApiKey), ("$es", p.EncryptedSecretKey), ("$et", p.EncryptedSessionToken),
+                ("$df", p.IsDefault ? 1 : 0), ("$en", p.Enabled ? 1 : 0), ("$at", p.AllowToolExecution ? 1 : 0),
+                ("$mc", p.McpScopeCap), ("$ms", Math.Clamp(p.MaxToolSteps, 1, 12)),
+                ("$cr", Iso(p.CreatedAt)), ("$up", Iso(p.UpdatedAt.Value))).ConfigureAwait(false);
+            p.Id = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+        }
+        else
+        {
+            await ExecAsync(
+                "UPDATE LlmProviders SET Name=$n, Kind=$k, BaseUrl=$bu, Model=$m, Region=$rg, AccessKeyId=$ak, " +
+                "EncryptedApiKey=$ek, EncryptedSecretKey=$es, EncryptedSessionToken=$et, IsDefault=$df, Enabled=$en, " +
+                "AllowToolExecution=$at, McpScopeCap=$mc, MaxToolSteps=$ms, UpdatedAt=$up WHERE Id=$id", ct,
+                ("$n", p.Name), ("$k", (int)p.Kind), ("$bu", p.BaseUrl), ("$m", p.Model), ("$rg", p.Region), ("$ak", p.AccessKeyId),
+                ("$ek", p.EncryptedApiKey), ("$es", p.EncryptedSecretKey), ("$et", p.EncryptedSessionToken),
+                ("$df", p.IsDefault ? 1 : 0), ("$en", p.Enabled ? 1 : 0), ("$at", p.AllowToolExecution ? 1 : 0),
+                ("$mc", p.McpScopeCap), ("$ms", Math.Clamp(p.MaxToolSteps, 1, 12)),
+                ("$up", Iso(p.UpdatedAt.Value)), ("$id", p.Id)).ConfigureAwait(false);
+        }
+        if (p.IsDefault)
+            await ExecAsync("UPDATE LlmProviders SET IsDefault=0 WHERE Id<>$id", ct, ("$id", p.Id)).ConfigureAwait(false);
+        return p.Id;
+    }
+
+    public Task DeleteLlmProviderAsync(long id, CancellationToken ct = default)
+        => ExecAsync("DELETE FROM LlmProviders WHERE Id=$id", ct, ("$id", id));
 
     /// <summary>Runs a raw scalar query. Intended for diagnostics and health checks.</summary>
     public async Task<long> ScalarLongAsync(string sql, CancellationToken ct = default)

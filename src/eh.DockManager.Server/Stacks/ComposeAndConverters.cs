@@ -382,8 +382,43 @@ public sealed class ComposeParser
 }
 
 /// <summary>Result of a compose deploy/recreate operation.</summary>
-public sealed record StackDeployResult(bool Success, string StackName, string? ConfigHash,
-    List<string> Recreated, List<string> Started, string? Error, List<string>? Warnings = null);
+public sealed record StackDeployResult(
+    bool Success,
+    string StackName,
+    string? ConfigHash,
+    List<string> Recreated,
+    List<string> Started,
+    string? Error,
+    List<string>? Warnings = null,
+    DateTimeOffset? CheckedAt = null,
+    bool? UpdateAvailable = null,
+    bool? PreviousImageDeleted = null,
+    DateTimeOffset? PreviousImageDeletedAt = null,
+    List<string>? DeletedImages = null,
+    List<string>? KeptRollbackImages = null);
+
+public sealed record StackServiceUpdateCheck(
+    string ServiceName,
+    string ContainerName,
+    string? Image,
+    string? CurrentImageId,
+    string? LatestImageId,
+    bool UpdateAvailable,
+    string? Error = null);
+
+public sealed record StackUpdateCheckResult(
+    string StackName,
+    DateTimeOffset CheckedAt,
+    bool UpdateAvailable,
+    List<StackServiceUpdateCheck> Services,
+    string? Error = null);
+
+public sealed record RetainedImageInfo(
+    string ImageId,
+    string ImageRef,
+    string ContainerName,
+    DateTimeOffset CapturedAt,
+    bool IsCurrent = false);
 
 /// <summary>
 /// Owns the on-disk compose stacks under <c>/data/stacks/{name}/compose.yaml</c> and orchestrates them
@@ -620,6 +655,124 @@ public sealed class ComposeStackService
 
     // ── Deploy / recreate ─────────────────────────────────────────────────
 
+    private sealed record DiscoveredContainer(string Id, string Name, string? ServiceName, string? ImageId, string? ImageRef, string? State);
+
+    private static async Task<List<DiscoveredContainer>> ListStackContainersAsync(
+        DockerSocketClient client, string stackName, CancellationToken ct)
+    {
+        var result = new List<DiscoveredContainer>();
+        try
+        {
+            using var doc = await client.ListContainersAsync(all: true, ct).ConfigureAwait(false);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return result;
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var id = item.TryGetProperty("Id", out var idEl) ? idEl.GetString() ?? "" : "";
+                var name = "";
+                if (item.TryGetProperty("Names", out var namesEl) && namesEl.ValueKind == JsonValueKind.Array)
+                    name = namesEl.EnumerateArray().FirstOrDefault().GetString()?.TrimStart('/') ?? "";
+                string? projectLabel = null;
+                string? serviceLabel = null;
+                if (item.TryGetProperty("Labels", out var lblEl) && lblEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (lblEl.TryGetProperty(EhConstants.ComposeProjectLabel, out var pEl))
+                        projectLabel = pEl.GetString();
+                    if (lblEl.TryGetProperty(EhConstants.ComposeServiceLabel, out var sEl))
+                        serviceLabel = sEl.GetString();
+                }
+                if (string.Equals(projectLabel, stackName, StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith(stackName + "-", StringComparison.OrdinalIgnoreCase))
+                {
+                    var imgId = item.TryGetProperty("ImageID", out var iidEl) ? iidEl.GetString() : null;
+                    var imgRef = item.TryGetProperty("Image", out var irEl) ? irEl.GetString() : null;
+                    var state = item.TryGetProperty("State", out var stEl) ? stEl.GetString() : null;
+                    result.Add(new DiscoveredContainer(id, name, serviceLabel, imgId, imgRef, state));
+                }
+            }
+        }
+        catch { /* remote/list error handled by direct inspect */ }
+        return result;
+    }
+
+    private static List<DiscoveredContainer> MatchServiceContainers(
+        List<DiscoveredContainer> stackContainers, string stackName, ComposeService service)
+    {
+        var canonical = service.ContainerName ?? $"{stackName}-{service.Name}";
+        var composeOne = $"{stackName}-{service.Name}-1";
+        return stackContainers.Where(c =>
+            string.Equals(c.Name, canonical, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(c.Name, composeOne, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(c.ServiceName, service.Name, StringComparison.OrdinalIgnoreCase))
+            .DistinctBy(c => c.Id)
+            .ToList();
+    }
+
+    private static async Task RemoveContainersCleanlyAsync(
+        DockerSocketClient client, IEnumerable<DiscoveredContainer> containers, CancellationToken ct)
+    {
+        foreach (var c in containers)
+        {
+            if (string.Equals(c.State, "running", StringComparison.OrdinalIgnoreCase))
+            {
+                try { await client.StopContainerAsync(c.Id, 10, ct).ConfigureAwait(false); }
+                catch { /* ignore already stopped */ }
+            }
+            try { await client.RemoveContainerAsync(c.Id, force: true, volumes: false, ct).ConfigureAwait(false); }
+            catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+        }
+    }
+
+    private static async Task<HashSet<string>> GetInUseImageIdsAsync(DockerSocketClient client, CancellationToken ct)
+    {
+        var inUse = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var doc = await client.ListContainersAsync(all: true, ct).ConfigureAwait(false);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return inUse;
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                if (item.TryGetProperty("ImageID", out var idEl) && idEl.GetString() is { Length: > 0 } iid)
+                    inUse.Add(iid);
+            }
+        }
+        catch { }
+        return inUse;
+    }
+
+    internal static async Task<bool> RemoveImageIfUnusedAsync(
+        DockerSocketClient client, string imageId, HashSet<string> inUseIds, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(imageId) || inUseIds.Contains(imageId)) return false;
+        try
+        {
+            using var inspect = await client.InspectImageAsync(imageId, ct).ConfigureAwait(false);
+            if (inspect.RootElement.ValueKind != JsonValueKind.Object) return false;
+
+            if (inspect.RootElement.TryGetProperty("RepoTags", out var tagsEl) && tagsEl.ValueKind == JsonValueKind.Array)
+            {
+                var tags = tagsEl.EnumerateArray().Select(t => t.GetString()).Where(t => !string.IsNullOrWhiteSpace(t) && t != "<none>:<none>").ToList();
+                if (tags.Count > 1)
+                {
+                    foreach (var tag in tags)
+                    {
+                        try { await client.RemoveImageAsync(tag!, force: false, ct).ConfigureAwait(false); }
+                        catch { }
+                    }
+                }
+            }
+            await client.RemoveImageAsync(imageId, force: false, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public async Task<StackDeployResult> DeployAsync(string name, ActorKind actor, string? actorDetail,
         bool forceRecreate = false, long? hostId = null, CancellationToken ct = default)
     {
@@ -645,7 +798,8 @@ public sealed class ComposeStackService
 
         try
         {
-            await _store.ClearSnapshotsAsync(name, ct).ConfigureAwait(false);
+            var stackContainers = await ListStackContainersAsync(client, name, ct).ConfigureAwait(false);
+            var handledIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var service in doc.Services.Values)
             {
@@ -667,10 +821,15 @@ public sealed class ComposeStackService
                         : null;
                 }
 
+                var matchingContainers = MatchServiceContainers(stackContainers, name, service);
+                foreach (var mc in matchingContainers) handledIds.Add(mc.Id);
+
                 using var existing = await client.InspectContainerAsync(containerName, ct).ConfigureAwait(false);
                 var exists = existing.RootElement.ValueKind == JsonValueKind.Object;
+                var hasExtraOrRenamed = matchingContainers.Count > (exists ? 1 : 0)
+                    || (matchingContainers.Count == 1 && !string.Equals(matchingContainers[0].Name, containerName, StringComparison.OrdinalIgnoreCase));
 
-                bool needsRecreate = forceRecreate;
+                bool needsRecreate = forceRecreate || hasExtraOrRenamed;
                 if (exists)
                 {
                     var previousHash = existing.RootElement.TryGetProperty("Config", out var cfg)
@@ -686,17 +845,27 @@ public sealed class ComposeStackService
 
                     if (needsRecreate)
                     {
-                        await _store.SaveSnapshotAsync(new ContainerImageSnapshot
+                        if (!string.IsNullOrWhiteSpace(currentImageId)
+                            && (imageId is null || !string.Equals(currentImageId, imageId, StringComparison.OrdinalIgnoreCase)))
                         {
-                            StackName = name,
-                            ContainerName = containerName,
-                            Image = service.Image ?? "",
-                            ImageId = currentImageId ?? imageId ?? "",
-                            PreviousImageId = currentImageId,
-                            CapturedAt = DateTimeOffset.UtcNow
-                        }, ct).ConfigureAwait(false);
-                        await client.StopContainerAsync(containerName, 10, ct).ConfigureAwait(false);
-                        await client.RemoveContainerAsync(containerName, true, false, ct).ConfigureAwait(false);
+                            await _store.SaveSnapshotAsync(new ContainerImageSnapshot
+                            {
+                                StackName = name,
+                                ContainerName = containerName,
+                                Image = service.Image ?? "",
+                                ImageId = imageId ?? currentImageId,
+                                PreviousImageId = currentImageId,
+                                ImageTag = service.Image,
+                                CapturedAt = DateTimeOffset.UtcNow
+                            }, ct).ConfigureAwait(false);
+                        }
+                        if (matchingContainers.Count > 0)
+                            await RemoveContainersCleanlyAsync(client, matchingContainers, ct).ConfigureAwait(false);
+                        else
+                        {
+                            await client.StopContainerAsync(containerName, 10, ct).ConfigureAwait(false);
+                            await client.RemoveContainerAsync(containerName, true, false, ct).ConfigureAwait(false);
+                        }
                         recreated.Add(containerName);
                     }
                     else
@@ -706,6 +875,25 @@ public sealed class ComposeStackService
                         continue;
                     }
                 }
+                else if (matchingContainers.Count > 0)
+                {
+                    var prev = matchingContainers.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m.ImageId));
+                    if (prev?.ImageId is not null && !string.Equals(prev.ImageId, imageId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await _store.SaveSnapshotAsync(new ContainerImageSnapshot
+                        {
+                            StackName = name,
+                            ContainerName = containerName,
+                            Image = service.Image ?? "",
+                            ImageId = imageId ?? prev.ImageId,
+                            PreviousImageId = prev.ImageId,
+                            ImageTag = service.Image,
+                            CapturedAt = DateTimeOffset.UtcNow
+                        }, ct).ConfigureAwait(false);
+                    }
+                    await RemoveContainersCleanlyAsync(client, matchingContainers, ct).ConfigureAwait(false);
+                    recreated.Add(containerName);
+                }
 
                 var createConfig = BuildCreateConfig(name, service, environment, configHash, actor, actorDetail);
                 await client.CreateContainerAsync(containerName, createConfig, ct).ConfigureAwait(false);
@@ -713,6 +901,13 @@ public sealed class ComposeStackService
                 started.Add(containerName);
                 service.ImageId = imageId;
             }
+
+            // Clean up any orphaned containers belonging to this compose project whose service was removed.
+            var orphans = stackContainers
+                .Where(c => !handledIds.Contains(c.Id) && !string.IsNullOrWhiteSpace(c.ServiceName) && !doc.Services.ContainsKey(c.ServiceName))
+                .ToList();
+            if (orphans.Count > 0)
+                await RemoveContainersCleanlyAsync(client, orphans, ct).ConfigureAwait(false);
 
             meta.ConfigHash = configHash;
             meta.State = StackState.Running;
@@ -1003,79 +1198,405 @@ public sealed class ComposeStackService
         await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Pulls the latest images, recreates changed containers, verifies health for 25s, and rolls back on failure.</summary>
-    public async Task<StackDeployResult> AutoUpdateAsync(string name, CancellationToken ct = default, long? hostId = null)
+    /// <summary>Checks Docker registries for newer images without recreating containers, persisting exact check status.</summary>
+    public async Task<StackUpdateCheckResult> CheckUpdatesAsync(
+        string name, ActorKind actor, string? actorDetail, long? hostId = null, CancellationToken ct = default)
     {
-        var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? new StackMeta { Name = name };
+        var checkedAt = DateTimeOffset.UtcNow;
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
-        var containerNames = doc.Services.Values
-            .Select(s => s.ContainerName ?? $"{name}-{s.Name}").ToList();
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
+        var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? new StackMeta { Name = name };
+        var stackContainers = await ListStackContainersAsync(client, name, ct).ConfigureAwait(false);
 
-        var result = await DeployAsync(name, ActorKind.Updater, "auto-update", forceRecreate: false, hostId: hostId, ct: ct)
+        var checks = new List<StackServiceUpdateCheck>();
+        string? firstErr = null;
+        foreach (var service in doc.Services.Values)
+        {
+            if (string.IsNullOrEmpty(service.Image)) continue;
+            var containerName = service.ContainerName ?? $"{name}-{service.Name}";
+            var matched = MatchServiceContainers(stackContainers, name, service);
+            var currentImageId = matched.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m.ImageId))?.ImageId;
+            if (string.IsNullOrWhiteSpace(currentImageId))
+            {
+                try
+                {
+                    using var existing = await client.InspectContainerAsync(containerName, ct).ConfigureAwait(false);
+                    if (existing.RootElement.ValueKind == JsonValueKind.Object
+                        && existing.RootElement.TryGetProperty("Image", out var img))
+                        currentImageId = img.GetString();
+                }
+                catch { }
+            }
+
+            try
+            {
+                var registry = await _store.GetRegistryForHostAsync(RegistryHost(service.Image), ct).ConfigureAwait(false);
+                await PullImageAsync(client, service.Image, registry, ct).ConfigureAwait(false);
+                using var inspected = await client.InspectImageAsync(service.Image, ct).ConfigureAwait(false);
+                var latestImageId = inspected.RootElement.ValueKind == JsonValueKind.Object
+                    ? inspected.RootElement.GetProperty("Id").GetString()
+                    : null;
+                var hasUpdate = !string.IsNullOrWhiteSpace(currentImageId)
+                    && !string.IsNullOrWhiteSpace(latestImageId)
+                    && !string.Equals(currentImageId, latestImageId, StringComparison.OrdinalIgnoreCase);
+                checks.Add(new StackServiceUpdateCheck(service.Name, containerName, service.Image, currentImageId, latestImageId, hasUpdate));
+            }
+            catch (Exception ex)
+            {
+                firstErr ??= ex.Message;
+                checks.Add(new StackServiceUpdateCheck(service.Name, containerName, service.Image, currentImageId, null, false, ex.Message));
+            }
+        }
+
+        var anyUpdate = checks.Any(c => c.UpdateAvailable);
+        meta.LastUpdateCheckAt = checkedAt;
+        meta.LastUpdateFound = anyUpdate;
+        if (firstErr is not null) meta.LastError = firstErr;
+        else if (meta.LastError is not null && !anyUpdate) meta.LastError = null;
+        await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
+
+        var changed = checks.Where(c => c.UpdateAvailable).ToList();
+        var prevRefs = string.Join(", ", (changed.Count > 0 ? changed : checks).Select(c => c.Image).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
+        var prevIds = string.Join(", ", (changed.Count > 0 ? changed : checks).Select(c => ShortId(c.CurrentImageId)).Distinct());
+        var newIds = string.Join(", ", (changed.Count > 0 ? changed : checks).Select(c => ShortId(c.LatestImageId)).Distinct());
+        var detailMsg = firstErr is not null
+            ? $"Update check failed: {firstErr}"
+            : anyUpdate
+                ? $"Update available for {string.Join(", ", changed.Select(c => $"{c.ServiceName} ({ShortId(c.CurrentImageId)} -> {ShortId(c.LatestImageId)})"))}"
+                : $"Checked {checks.Count} service(s); all images up to date.";
+
+        await _store.AddUpdateHistoryAsync(new UpdateHistoryEntry
+        {
+            TargetKind = "stack",
+            TargetName = name,
+            HostId = hostId,
+            EventKind = "check",
+            CheckedAt = checkedAt,
+            UpdateAvailable = anyUpdate,
+            PreviousImageRef = prevRefs,
+            PreviousImageId = prevIds,
+            NewImageRef = prevRefs,
+            NewImageId = newIds,
+            Success = firstErr is null,
+            Outcome = firstErr is not null ? "failed" : (anyUpdate ? "update_available" : "no_update"),
+            Detail = detailMsg,
+            Actor = actor,
+            ActorDetail = actorDetail,
+            CreatedAt = checkedAt
+        }, ct).ConfigureAwait(false);
+
+        await _store.AddAuditAsync(new AuditLog
+        {
+            Actor = actor,
+            ActorDetail = actorDetail,
+            Action = "stack.update.check",
+            Target = name,
+            Detail = detailMsg,
+            Success = firstErr is null,
+            Timestamp = checkedAt
+        }, ct).ConfigureAwait(false);
+
+        return new StackUpdateCheckResult(name, checkedAt, anyUpdate, checks, firstErr);
+    }
+
+    /// <summary>Returns undeleted retained rollback images for a stack (newest first).</summary>
+    public async Task<List<RetainedImageInfo>> GetRetainedRollbackImagesAsync(
+        string name, long? hostId = null, CancellationToken ct = default)
+    {
+        var snapshots = await _store.GetRetainedSnapshotsAsync(name, includeDeleted: false, ct).ConfigureAwait(false);
+        var currentIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
+            var stackContainers = await ListStackContainersAsync(client, name, ct).ConfigureAwait(false);
+            foreach (var c in stackContainers)
+                if (!string.IsNullOrWhiteSpace(c.ImageId)) currentIds.Add(c.ImageId);
+        }
+        catch { }
+
+        return snapshots
+            .Where(s => !string.IsNullOrWhiteSpace(s.PreviousImageId))
+            .GroupBy(s => $"{s.ContainerName}|{s.PreviousImageId}", StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .Select(s => new RetainedImageInfo(
+                s.PreviousImageId!,
+                s.Image,
+                s.ContainerName,
+                s.CapturedAt,
+                currentIds.Contains(s.PreviousImageId!)))
+            .ToList();
+    }
+
+    /// <summary>Pulls the latest images, recreates changed containers, verifies health for 25s, enforces rollback-image retention, and rolls back on failure.</summary>
+    public async Task<StackDeployResult> AutoUpdateAsync(
+        string name, CancellationToken ct = default, long? hostId = null,
+        ActorKind actor = ActorKind.Updater, string? actorDetail = "auto-update")
+    {
+        var check = await CheckUpdatesAsync(name, actor, actorDetail, hostId, ct).ConfigureAwait(false);
+        var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? new StackMeta { Name = name };
+        if (check.Error is not null)
+        {
+            return new StackDeployResult(false, name, meta.ConfigHash, new List<string>(), new List<string>(),
+                check.Error, CheckedAt: check.CheckedAt, UpdateAvailable: false);
+        }
+
+        if (!check.UpdateAvailable)
+        {
+            return new StackDeployResult(true, name, meta.ConfigHash, new List<string>(), new List<string>(),
+                null, CheckedAt: check.CheckedAt, UpdateAvailable: false);
+        }
+
+        var result = await DeployAsync(name, actor, actorDetail, forceRecreate: false, hostId: hostId, ct: ct)
             .ConfigureAwait(false);
 
         meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? meta;
-        meta.LastUpdateCheckAt = DateTimeOffset.UtcNow;
+        meta.LastUpdateCheckAt = check.CheckedAt;
+        meta.LastUpdateFound = true;
         if (!result.Success)
         {
             meta.LastError = result.Error;
             await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
-            return result;
+            await _store.AddUpdateHistoryAsync(new UpdateHistoryEntry
+            {
+                TargetKind = "stack",
+                TargetName = name,
+                HostId = hostId,
+                EventKind = "update",
+                CheckedAt = check.CheckedAt,
+                UpdateAvailable = true,
+                Success = false,
+                Outcome = "failed",
+                Detail = result.Error,
+                Actor = actor,
+                ActorDetail = actorDetail,
+                CreatedAt = DateTimeOffset.UtcNow
+            }, ct).ConfigureAwait(false);
+            return result with { CheckedAt = check.CheckedAt, UpdateAvailable = true };
         }
 
         if (result.Recreated.Count == 0)
         {
             await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
-            return result;
+            return result with { CheckedAt = check.CheckedAt, UpdateAvailable = false };
         }
 
         var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         var healthy = await VerifyHealthyAsync(client, result.Recreated, TimeSpan.FromSeconds(25), ct)
             .ConfigureAwait(false);
+        var changedServices = check.Services.Where(s => s.UpdateAvailable).ToList();
+        var prevImgId = string.Join(", ", changedServices.Select(s => s.CurrentImageId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
+        var newImgId = string.Join(", ", changedServices.Select(s => s.LatestImageId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
+        var imgRefs = string.Join(", ", changedServices.Select(s => s.Image).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
+
         if (healthy)
         {
+            var appliedAt = DateTimeOffset.UtcNow;
+            var (prevDeleted, deletedAt, deletedImages, keptImages) =
+                await PruneRetainedStackImagesAsync(client, name, meta, changedServices, ct).ConfigureAwait(false);
+
             meta.State = StackState.Running;
-            meta.LastUpdatedAt = DateTimeOffset.UtcNow;
+            meta.LastUpdatedAt = appliedAt;
             meta.UpdateCount++;
             meta.LastError = null;
+            meta.LastPreviousImageDeleted = prevDeleted;
+            meta.LastPreviousImageDeletedAt = deletedAt;
+            meta.LastPreviousImageId = string.IsNullOrWhiteSpace(prevImgId) ? null : prevImgId;
             await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
 
-            if (meta.PruneOldImages)
+            var detailText = $"Updated {string.Join(", ", result.Recreated)} ({ShortId(prevImgId)} -> {ShortId(newImgId)}). " +
+                             (prevDeleted
+                                 ? $"Previous image deleted at {deletedAt?.ToString("u")}."
+                                 : $"Previous image kept for rollback (retention={Math.Clamp(meta.KeepRollbackImages, 0, 10)}).");
+            if (deletedImages.Count > 0)
+                detailText += $" Pruned {deletedImages.Count} older image(s): {string.Join(", ", deletedImages.Select(ShortId))}.";
+
+            await _store.AddUpdateHistoryAsync(new UpdateHistoryEntry
             {
-                try { await client.PruneImagesAsync(danglingOnly: false, ct).ConfigureAwait(false); }
-                catch (Exception ex) { _log.LogWarning(ex, "Image prune after update failed."); }
+                TargetKind = "stack",
+                TargetName = name,
+                HostId = hostId,
+                EventKind = "update",
+                CheckedAt = check.CheckedAt,
+                UpdateAvailable = true,
+                AppliedAt = appliedAt,
+                PreviousImageRef = imgRefs,
+                PreviousImageId = prevImgId,
+                NewImageRef = imgRefs,
+                NewImageId = newImgId,
+                PreviousImageDeleted = prevDeleted,
+                PreviousImageDeletedAt = deletedAt,
+                DeletedImagesJson = JsonSerializer.Serialize(deletedImages),
+                KeptRollbackImagesJson = JsonSerializer.Serialize(keptImages),
+                Success = true,
+                Outcome = "updated",
+                Detail = detailText,
+                Actor = actor,
+                ActorDetail = actorDetail,
+                CreatedAt = appliedAt
+            }, ct).ConfigureAwait(false);
+
+            await _store.AddAuditAsync(new AuditLog
+            {
+                Actor = actor,
+                ActorDetail = actorDetail,
+                Action = "stack.update.apply",
+                Target = name,
+                Detail = detailText,
+                Success = true,
+                Timestamp = appliedAt
+            }, ct).ConfigureAwait(false);
+
+            if (deletedImages.Count > 0 && deletedAt.HasValue)
+            {
+                await _store.AddAuditAsync(new AuditLog
+                {
+                    Actor = actor,
+                    ActorDetail = actorDetail,
+                    Action = "stack.image.prune",
+                    Target = name,
+                    Detail = $"Deleted {deletedImages.Count} old image(s) [{string.Join(", ", deletedImages.Select(ShortId))}] at {deletedAt.Value:u}; kept [{string.Join(", ", keptImages.Select(ShortId))}]",
+                    Success = true,
+                    Timestamp = deletedAt.Value
+                }, ct).ConfigureAwait(false);
             }
-            return result;
+
+            return result with
+            {
+                CheckedAt = check.CheckedAt,
+                UpdateAvailable = true,
+                PreviousImageDeleted = prevDeleted,
+                PreviousImageDeletedAt = deletedAt,
+                DeletedImages = deletedImages,
+                KeptRollbackImages = keptImages
+            };
         }
 
         if (meta.RollbackOnFailure)
         {
             _log.LogWarning("Stack {Stack} failed health check after update; rolling back.", name);
-            var rolledBack = await RollbackAsync(name, ct, hostId).ConfigureAwait(false);
-            meta.RollbackCount++;
+            var rolledBack = await RollbackAsync(name, ct, hostId, actor: actor, actorDetail: "auto-rollback",
+                checkedAt: check.CheckedAt, failedNewImageId: newImgId).ConfigureAwait(false);
+            meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? meta;
             meta.State = rolledBack ? StackState.Running : StackState.Degraded;
             meta.LastError = rolledBack ? "Auto-update rolled back after failed health check." : "Auto-update and rollback both failed.";
             await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
-            return result with { Success = rolledBack, Error = meta.LastError };
+            return result with { Success = rolledBack, Error = meta.LastError, CheckedAt = check.CheckedAt, UpdateAvailable = true };
         }
 
         meta.State = StackState.Degraded;
         meta.LastError = "Containers unhealthy after auto-update.";
         await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
-        return result with { Success = false, Error = meta.LastError };
+        await _store.AddUpdateHistoryAsync(new UpdateHistoryEntry
+        {
+            TargetKind = "stack",
+            TargetName = name,
+            HostId = hostId,
+            EventKind = "update",
+            CheckedAt = check.CheckedAt,
+            UpdateAvailable = true,
+            PreviousImageRef = imgRefs,
+            PreviousImageId = prevImgId,
+            NewImageRef = imgRefs,
+            NewImageId = newImgId,
+            Success = false,
+            Outcome = "failed",
+            Detail = meta.LastError,
+            Actor = actor,
+            ActorDetail = actorDetail,
+            CreatedAt = DateTimeOffset.UtcNow
+        }, ct).ConfigureAwait(false);
+        return result with { Success = false, Error = meta.LastError, CheckedAt = check.CheckedAt, UpdateAvailable = true };
     }
 
-    /// <summary>Recreates containers from the most recent pre-update image snapshots.</summary>
-    public async Task<bool> RollbackAsync(string name, CancellationToken ct = default, long? hostId = null)
+    private async Task<(bool PreviousDeleted, DateTimeOffset? DeletedAt, List<string> DeletedImages, List<string> KeptImages)>
+        PruneRetainedStackImagesAsync(
+            DockerSocketClient client, string stackName, StackMeta meta,
+            List<StackServiceUpdateCheck> changedServices, CancellationToken ct)
     {
-        var snapshots = await _store.GetSnapshotsAsync(name, ct).ConfigureAwait(false);
+        var keep = Math.Clamp(meta.KeepRollbackImages, 0, 10);
+        var snapshots = await _store.GetRetainedSnapshotsAsync(stackName, includeDeleted: false, ct).ConfigureAwait(false);
+        var inUseIds = await GetInUseImageIdsAsync(client, ct).ConfigureAwait(false);
+
+        var keptIds = new List<string>();
+        var candidateDeleteIds = new List<string>();
+
+        foreach (var group in snapshots.Where(s => !string.IsNullOrWhiteSpace(s.PreviousImageId))
+                     .GroupBy(s => s.ContainerName, StringComparer.OrdinalIgnoreCase))
+        {
+            var distinctPrev = group
+                .Select(s => s.PreviousImageId!)
+                .Where(id => !inUseIds.Contains(id))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            keptIds.AddRange(distinctPrev.Take(keep));
+            if (meta.PruneOldImages && distinctPrev.Count > keep)
+                candidateDeleteIds.AddRange(distinctPrev.Skip(keep));
+        }
+
+        var keptSet = keptIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var deletedImages = new List<string>();
+        DateTimeOffset? deletedAt = null;
+        if (meta.PruneOldImages)
+        {
+            foreach (var imgId in candidateDeleteIds.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (keptSet.Contains(imgId) || inUseIds.Contains(imgId)) continue;
+                if (await RemoveImageIfUnusedAsync(client, imgId, inUseIds, ct).ConfigureAwait(false))
+                {
+                    deletedAt ??= DateTimeOffset.UtcNow;
+                    deletedImages.Add(imgId);
+                    await _store.MarkSnapshotsDeletedByImageAsync(stackName, imgId, deletedAt.Value, ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        var replacedPrevIds = changedServices.Select(s => s.CurrentImageId).Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
+        var immediatePrevDeleted = replacedPrevIds.Count > 0
+            && replacedPrevIds.All(p => deletedImages.Contains(p!, StringComparer.OrdinalIgnoreCase));
+        return (immediatePrevDeleted || (keep == 0 && deletedImages.Count > 0), deletedAt, deletedImages,
+            keptIds.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
+    /// <summary>Recreates containers from retained pre-update image snapshots (latest or explicit targetImageId).</summary>
+    public async Task<bool> RollbackAsync(
+        string name, CancellationToken ct = default, long? hostId = null,
+        string? targetImageId = null, string? serviceName = null,
+        ActorKind actor = ActorKind.Updater, string? actorDetail = "rollback",
+        DateTimeOffset? checkedAt = null, string? failedNewImageId = null)
+    {
+        var snapshots = await _store.GetRetainedSnapshotsAsync(name, includeDeleted: false, ct).ConfigureAwait(false);
         if (snapshots.Count == 0) return false;
         var doc = await LoadAsync(name, ct).ConfigureAwait(false);
         var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
+        var stackContainers = await ListStackContainersAsync(client, name, ct).ConfigureAwait(false);
 
+        IEnumerable<ContainerImageSnapshot> selected = snapshots
+            .Where(s => !string.IsNullOrWhiteSpace(s.PreviousImageId));
+        if (!string.IsNullOrWhiteSpace(targetImageId))
+        {
+            selected = selected.Where(s =>
+                string.Equals(s.PreviousImageId, targetImageId, StringComparison.OrdinalIgnoreCase)
+                || s.PreviousImageId!.Replace("sha256:", "").StartsWith(targetImageId.Replace("sha256:", ""), StringComparison.OrdinalIgnoreCase));
+        }
+        if (!string.IsNullOrWhiteSpace(serviceName))
+        {
+            var expectedContainer = doc.Services.TryGetValue(serviceName, out var svcMatch)
+                ? (svcMatch.ContainerName ?? $"{name}-{svcMatch.Name}")
+                : $"{name}-{serviceName}";
+            selected = selected.Where(s => string.Equals(s.ContainerName, expectedContainer, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var toApply = selected
+            .GroupBy(s => s.ContainerName, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+        if (toApply.Count == 0) return false;
+
+        var rolledContainers = new List<string>();
+        var rolledImages = new List<string>();
         try
         {
-            foreach (var snapshot in snapshots.Where(s => !string.IsNullOrEmpty(s.PreviousImageId)))
+            foreach (var snapshot in toApply)
             {
                 var service = doc.Services.Values.FirstOrDefault(s =>
                     (s.ContainerName ?? $"{name}-{s.Name}") == snapshot.ContainerName);
@@ -1083,21 +1604,78 @@ public sealed class ComposeStackService
 
                 service.Image = snapshot.PreviousImageId;
                 var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
-                await client.RemoveContainerAsync(snapshot.ContainerName, true, false, ct).ConfigureAwait(false);
+                var existingMatches = MatchServiceContainers(stackContainers, name, service);
+                if (existingMatches.Count > 0)
+                    await RemoveContainersCleanlyAsync(client, existingMatches, ct).ConfigureAwait(false);
+                else
+                {
+                    try { await client.RemoveContainerAsync(snapshot.ContainerName, true, false, ct).ConfigureAwait(false); }
+                    catch { }
+                }
+
                 var config = BuildCreateConfig(name, service, environment,
-                    doc.ComputeHash() + "-rollback", ActorKind.Updater, "rollback");
+                    doc.ComputeHash() + "-rollback", actor, actorDetail);
                 await client.CreateContainerAsync(snapshot.ContainerName, config, ct).ConfigureAwait(false);
                 await client.StartContainerAsync(snapshot.ContainerName, ct).ConfigureAwait(false);
+                rolledContainers.Add(snapshot.ContainerName);
+                rolledImages.Add(snapshot.PreviousImageId!);
             }
-            await VerifyHealthyAsync(client, snapshots.Select(s => s.ContainerName),
+
+            var healthy = await VerifyHealthyAsync(client, rolledContainers,
                 TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
-            return true;
+            var rolledAt = DateTimeOffset.UtcNow;
+            var meta = await _store.GetStackAsync(name, ct).ConfigureAwait(false) ?? new StackMeta { Name = name };
+            meta.LastRollbackAt = rolledAt;
+            meta.RollbackCount++;
+            meta.State = healthy ? StackState.Running : StackState.Degraded;
+            if (healthy) meta.LastError = null;
+            await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
+
+            var detail = $"Rolled back [{string.Join(", ", rolledContainers)}] to image(s) [{string.Join(", ", rolledImages.Select(ShortId))}]" +
+                         (failedNewImageId is not null ? $" from {ShortId(failedNewImageId)}" : "");
+            await _store.AddUpdateHistoryAsync(new UpdateHistoryEntry
+            {
+                TargetKind = "stack",
+                TargetName = name,
+                HostId = hostId,
+                EventKind = "rollback",
+                CheckedAt = checkedAt ?? rolledAt,
+                UpdateAvailable = true,
+                RolledBackAt = rolledAt,
+                PreviousImageId = failedNewImageId,
+                NewImageId = string.Join(", ", rolledImages),
+                Success = healthy,
+                Outcome = healthy ? "rolled_back" : "failed",
+                Detail = detail,
+                Actor = actor,
+                ActorDetail = actorDetail,
+                CreatedAt = rolledAt
+            }, ct).ConfigureAwait(false);
+
+            await _store.AddAuditAsync(new AuditLog
+            {
+                Actor = actor,
+                ActorDetail = actorDetail,
+                Action = "stack.update.rollback",
+                Target = name,
+                Detail = detail,
+                Success = healthy,
+                Timestamp = rolledAt
+            }, ct).ConfigureAwait(false);
+            return healthy;
         }
         catch (Exception ex)
         {
             _log.LogError(ex, "Rollback of stack {Stack} failed.", name);
             return false;
         }
+    }
+
+    private static string ShortId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return "unknown";
+        var clean = id.Replace("sha256:", "");
+        return clean.Length > 12 ? clean[..12] : clean;
     }
 
     private async Task<bool> VerifyHealthyAsync(DockerSocketClient client, IEnumerable<string> containerNames,
@@ -1524,7 +2102,7 @@ public sealed class StackAutoUpdateWorker : BackgroundService
 
     public static bool IsDue(StackMeta meta, DateTimeOffset nowLocal)
         => ScheduleEvaluator.IsDue(meta.AutoUpdateEnabled, meta.AutoUpdateIntervalMinutes,
-            meta.AutoUpdateSchedule, null, meta.LastUpdateCheckAt, nowLocal);
+            meta.AutoUpdateSchedule, null, meta.LastUpdateCheckAt ?? meta.ScheduleBaselineAt ?? meta.CreatedAt, nowLocal);
 
     private async Task RunCycleAsync(CancellationToken ct)
     {

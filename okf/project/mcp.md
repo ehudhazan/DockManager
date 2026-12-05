@@ -4,7 +4,7 @@ title: MCP server permissions & audit
 description: How the built-in MCP server authenticates scoped bearer keys, the resource:action[:target] scope grammar it enforces, the tool surface it exposes, and how every MCP action is attributed in the audit log.
 tags: [mcp, security, permissions, audit, api, scopes]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
+generated: { by: opencode/antigravity, at: 2026-12-05T11:50:00Z }
 sources:
   - id: mcp-src
     resource: ../../src/eh.DockManager.Server/McpAndWebhooks/McpAndWebhookEngine.cs
@@ -108,6 +108,10 @@ Destructive tools (`delete_stack`, `delete_stack_secret`, `container_action(remo
 `delete_host`, `delete_cluster`, `delete_pod`, `delete_deployment`, `delete_webhook`,
 `delete_portal_app`, `restore_backup`, `signal_host_process`) require
 `confirm: true` and return a dry-run preview without writing an audit row when omitted or false.
+Read/list tool calls and rejected calls (scope denials, errors) that have no bespoke audit row are
+recorded centrally by `AuditUnloggedToolCallAsync` as `<resource>.<tool_name>` with `ActorDetail` = key name
+(e.g. `container.list_containers`), so a read-only agent such as a key named `hermes` is visible in the
+Activity log (filter `MCP` or search the key name).
 `create_container` accepts compose-service-shaped options (`volumes`, `networks`, `networkMode`,
 `labels`, `devices`, `privileged`, `capAdd`, `capDrop`, `memoryLimitMb`, `cpuLimit`, `workingDir`,
 `user`, `entrypoint`, `command` string or argv array, `healthcheck`), `list_portal_apps` returns the

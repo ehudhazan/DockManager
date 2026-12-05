@@ -315,7 +315,12 @@ public sealed class McpServer
                     });
 
                 case "tools/call":
-                    return await CallToolAsync(request, idNode, key, scopes, ct).ConfigureAwait(false);
+                {
+                    var audited = new System.Runtime.CompilerServices.StrongBox<bool>(false);
+                    var response = await CallToolAsync(request, idNode, key, scopes, audited, ct).ConfigureAwait(false);
+                    await AuditUnloggedToolCallAsync(request, key, response, audited.Value, ct).ConfigureAwait(false);
+                    return response;
+                }
 
                 default:
                     return Error(idNode, -32601, $"Method '{method}' not found.");
@@ -328,8 +333,57 @@ public sealed class McpServer
         }
     }
 
+    /// <summary>
+    /// Read/list tools and rejected calls have no bespoke audit row; record them here so every
+    /// MCP key's activity (including read-only agents) is visible in the Activity log.
+    /// Dry-run previews of destructive tools stay unaudited by design.
+    /// </summary>
+    private async Task AuditUnloggedToolCallAsync(JsonElement request, McpApiKey key, JsonNode? response,
+        bool alreadyAudited, CancellationToken ct)
+    {
+        try
+        {
+            if (alreadyAudited) return;
+            if (!request.TryGetProperty("params", out var p)) return;
+            var toolName = p.TryGetProperty("name", out var n) ? n.GetString() : null;
+            if (string.IsNullOrEmpty(toolName) || !Access.TryGetValue(toolName, out var access)) return;
+            var error = (response as JsonObject)?["error"] as JsonObject;
+            var isRead = access.Action is "read" or "list";
+            if (!isRead && error is null) return;
+
+            string? detail = null;
+            if (p.TryGetProperty("arguments", out var a) && a.ValueKind == JsonValueKind.Object)
+            {
+                var raw = a.GetRawText();
+                detail = raw.Length > 300 ? raw[..300] + "…" : raw;
+            }
+            if (error is not null)
+                detail = $"error {error["code"]}: {error["message"]}" + (detail is null ? "" : $" | args={detail}");
+
+            string? target = null;
+            if (access.TargetArg is not null && p.TryGetProperty("arguments", out var ta)
+                && ta.ValueKind == JsonValueKind.Object && ta.TryGetProperty(access.TargetArg, out var tv))
+                target = tv.ValueKind == JsonValueKind.String ? tv.GetString() : tv.ToString();
+
+            await _store.AddAuditAsync(new AuditLog
+            {
+                Actor = ActorKind.Mcp,
+                ActorDetail = key.Name,
+                Action = $"{access.Resource}.{toolName}",
+                Target = target,
+                Detail = detail,
+                Success = error is null,
+                Timestamp = DateTimeOffset.UtcNow
+            }, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Failed to audit MCP tool call.");
+        }
+    }
+
     private async Task<JsonNode?> CallToolAsync(JsonElement request, JsonNode? idNode, McpApiKey key,
-        McpScopes scopes, CancellationToken ct)
+        McpScopes scopes, System.Runtime.CompilerServices.StrongBox<bool> audited, CancellationToken ct)
     {
         if (!request.TryGetProperty("params", out var p)) return Error(idNode, -32602, "Missing params.");
 
@@ -413,7 +467,9 @@ public sealed class McpServer
         }
 
         async Task Audit(string actionName, string? targetName, string? detail, bool success = true)
-            => await _store.AddAuditAsync(new AuditLog
+        {
+            audited.Value = true;
+            await _store.AddAuditAsync(new AuditLog
             {
                 Actor = ActorKind.Mcp,
                 ActorDetail = key.Name,
@@ -423,6 +479,7 @@ public sealed class McpServer
                 Success = success,
                 Timestamp = DateTimeOffset.UtcNow
             }, ct).ConfigureAwait(false);
+        }
 
         switch (toolName)
         {

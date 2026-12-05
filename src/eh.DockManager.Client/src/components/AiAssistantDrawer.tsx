@@ -294,6 +294,35 @@ function saveTurnsForContext(contextKey: string, turns: ChatTurn[]): void {
   }
 }
 
+const AI_ARCHIVE_STORAGE_KEY = 'ehdm_ai_chat_archive_v1';
+const MAX_ARCHIVED_SESSIONS = 10;
+
+type ArchivedSession = { archivedAt: number; turns: ChatTurn[] };
+
+function loadArchive(contextKey: string): ArchivedSession[] {
+  try {
+    const raw = localStorage.getItem(AI_ARCHIVE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Record<string, ArchivedSession[]>;
+    const list = parsed?.[contextKey];
+    return Array.isArray(list) ? list.filter((s) => Array.isArray(s.turns) && s.turns.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveArchive(contextKey: string, sessions: ArchivedSession[]): void {
+  try {
+    const raw = localStorage.getItem(AI_ARCHIVE_STORAGE_KEY);
+    const parsed: Record<string, ArchivedSession[]> = raw ? (JSON.parse(raw) as Record<string, ArchivedSession[]>) : {};
+    if (sessions.length === 0) delete parsed[contextKey];
+    else parsed[contextKey] = sessions.slice(0, MAX_ARCHIVED_SESSIONS);
+    localStorage.setItem(AI_ARCHIVE_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
 export function AiAssistantDrawer({
   open,
   onClose,
@@ -320,10 +349,40 @@ export function AiAssistantDrawer({
   const [busy, setBusy] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [archive, setArchive] = useState<ArchivedSession[]>(() => loadArchive(contextKey));
 
   useEffect(() => {
     setTurns(loadSavedTurns(contextKey));
+    setArchive(loadArchive(contextKey));
+    setShowHistory(false);
   }, [contextKey]);
+
+  const archiveCurrent = (current: ChatTurn[]): ArchivedSession[] => {
+    if (current.length === 0) return archive;
+    const next = [{ archivedAt: Date.now(), turns: current.slice(-MAX_SAVED_TURNS) }, ...archive].slice(
+      0,
+      MAX_ARCHIVED_SESSIONS
+    );
+    saveArchive(contextKey, next);
+    return next;
+  };
+
+  const clearChat = () => {
+    setArchive(archiveCurrent(turns));
+    setTurns([]);
+  };
+
+  const restoreSession = (index: number) => {
+    const target = archive[index];
+    if (!target) return;
+    const withCurrent = archiveCurrent(turns);
+    const remaining = withCurrent.filter((s) => s.archivedAt !== target.archivedAt);
+    saveArchive(contextKey, remaining);
+    setArchive(remaining);
+    setTurns(target.turns);
+    setShowHistory(false);
+  };
 
   useEffect(() => {
     saveTurnsForContext(contextKey, turns);
@@ -473,9 +532,17 @@ export function AiAssistantDrawer({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setTurns([])}
+              onClick={() => setShowHistory((v) => !v)}
               className="btn-ghost px-2 py-1 text-xs"
-              title="Clear conversation"
+              title="Previous chat sessions"
+            >
+              History{archive.length > 0 ? ` (${archive.length})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={clearChat}
+              className="btn-ghost px-2 py-1 text-xs"
+              title="Clear conversation (saved to History)"
             >
               Clear
             </button>
@@ -484,6 +551,30 @@ export function AiAssistantDrawer({
             </button>
           </div>
         </div>
+
+        {showHistory && (
+          <div className="max-h-56 space-y-1 overflow-y-auto border-b border-ink-800 bg-ink-900/70 px-4 py-2 text-xs">
+            {archive.length === 0 ? (
+              <div className="text-slate-400">No previous sessions for this page.</div>
+            ) : (
+              archive.map((s, i) => (
+                <button
+                  key={s.archivedAt}
+                  type="button"
+                  onClick={() => restoreSession(i)}
+                  className="block w-full rounded bg-ink-800 px-2 py-1.5 text-left hover:bg-ink-700"
+                >
+                  <div className="text-[10px] text-slate-400">
+                    {new Date(s.archivedAt).toLocaleString()} · {s.turns.length} messages
+                  </div>
+                  <div className="truncate">
+                    {(s.turns.find((t) => t.role === 'user')?.content ?? s.turns[0]?.content ?? '').slice(0, 100)}
+                  </div>
+                </button>
+              ))
+            )}
+          </div>
+        )}
 
         {/* Active context + Guardrails summary + Provider selector */}
         <div className="space-y-2 border-b border-ink-800 bg-ink-900/50 px-4 py-2.5 text-xs">

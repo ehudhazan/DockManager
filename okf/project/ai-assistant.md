@@ -4,7 +4,7 @@ title: Contextual AI assistant and smart recommendations
 description: How the built-in contextual AI assistant connects to 7 BYOK LLM providers securely via CryptoVault and pure-C# AWS SigV4, generates contextual recommendations, and runs read-only or user-confirmed MCP tools.
 tags: [ai, llm, bedrock, sigv4, recommendations, mcp, security, ssrf]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-05T10:25:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-05T11:55:00Z }
 sources:
   - id: llm-service
     resource: ../../src/eh.DockManager.Server/Ai/LlmAssistantService.cs
@@ -84,6 +84,7 @@ A dedicated admin **AI & Guardrails** view (`#ai`, `Configure` group in `NAV`, r
   fenced code blocks) while preserving snake_case identifiers (`list_vault_secrets`,
   `eufy_security_ws`) and stripping any residual LLM protocol markup (`sanitizeAiDisplayText`). When
   `AiChatResponse.StepLimitReached` is true, the drawer shows a subtle amber notice below the reply.[^ai-drawer][^ai-format]
+* **Chat persistence \& History:** The active chat per view is kept in `localStorage` (`ehdm_ai_chat_history_v1`, 20 turns, 20 views). **Clear** now archives the chat into `ehdm_ai_chat_archive_v1` (max 10 sessions per view) instead of discarding it; the drawer's **History** button lists archived sessions and restoring one swaps it in (the current chat is archived first). Browser-local only, never sent to the server.[^ai-drawer]
 * **Prioritized context tools (`GetContextToolsAsync`):** The per-turn tool window selects up to **40**
   scored MCP tools, including a dedicated `vault` view and boosted priority (`viewKeyTools`) for Vault
   and stack/container diagnostic tools (`list_vault_secrets`, `sync_stack_secrets`,

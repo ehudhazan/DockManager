@@ -42,8 +42,34 @@ public sealed class ComposeService
     public string? Build { get; set; }
     public string? ContainerName { get; set; }
     public bool? Privileged { get; set; }
+    public bool? ReadOnly { get; set; }
+    public bool? Init { get; set; }
+    public bool? StdinOpen { get; set; }
+    public bool? Tty { get; set; }
+    public bool? OomKillDisable { get; set; }
+    public int? OomScoreAdj { get; set; }
+    public long? PidsLimit { get; set; }
     public long? ShmSize { get; set; }
     public string? ShmSizeRaw { get; set; }
+    public long? MemLimit { get; set; }
+    public long? NanoCpus { get; set; }
+    public string? Hostname { get; set; }
+    public string? Domainname { get; set; }
+    public string? MacAddress { get; set; }
+    public string? IpcMode { get; set; }
+    public string? PidMode { get; set; }
+    public string? UsernsMode { get; set; }
+    public string? Runtime { get; set; }
+    public string? CgroupParent { get; set; }
+    public string? StopSignal { get; set; }
+    public int? StopGracePeriodSeconds { get; set; }
+    public List<string> SecurityOpt { get; set; } = new();
+    public List<string> Tmpfs { get; set; } = new();
+    public List<string> ExtraHosts { get; set; } = new();
+    public List<string> Dns { get; set; } = new();
+    public List<string> DnsSearch { get; set; } = new();
+    public List<string> Expose { get; set; } = new();
+    public Dictionary<string, string> Sysctls { get; set; } = new();
     public string? Restart { get; set; }
     public string? NetworkMode { get; set; }
     public string? Platform { get; set; }
@@ -270,7 +296,12 @@ public sealed class ComposeParser
     public static readonly HashSet<string> AppliedServiceKeys = new(StringComparer.Ordinal)
     {
         "image", "build", "container_name", "restart", "network_mode", "platform",
-        "user", "working_dir", "privileged", "shm_size", "entrypoint", "command",
+        "user", "working_dir", "privileged", "read_only", "init", "stdin_open", "tty",
+        "oom_kill_disable", "oom_score_adj", "pids_limit", "shm_size", "mem_limit", "cpus",
+        "hostname", "domainname", "mac_address", "ipc", "pid", "userns_mode", "runtime",
+        "cgroup_parent", "stop_signal", "stop_grace_period", "security_opt", "tmpfs",
+        "extra_hosts", "dns", "dns_search", "expose", "sysctls",
+        "entrypoint", "command",
         "ports", "volumes", "devices", "device_cgroup_rules", "networks",
         "depends_on", "env_file", "cap_add", "cap_drop", "environment", "labels", "healthcheck",
         "secrets"
@@ -297,12 +328,52 @@ public sealed class ComposeParser
         svc.User = Get("user")?.ToString();
         svc.WorkingDir = Get("working_dir")?.ToString();
         svc.Privileged = ParseBool(Get("privileged"));
+        svc.ReadOnly = ParseBool(Get("read_only"));
+        svc.Init = ParseBool(Get("init"));
+        svc.StdinOpen = ParseBool(Get("stdin_open"));
+        svc.Tty = ParseBool(Get("tty"));
+        svc.OomKillDisable = ParseBool(Get("oom_kill_disable"));
+        if (int.TryParse(Get("oom_score_adj")?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var oomScore))
+            svc.OomScoreAdj = oomScore;
+        if (long.TryParse(Get("pids_limit")?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var pidsLimit))
+            svc.PidsLimit = pidsLimit;
         var rawShmSize = Get("shm_size");
         if (rawShmSize is not null)
         {
             svc.ShmSizeRaw = rawShmSize.ToString()?.Trim();
             svc.ShmSize = ParseByteSize(svc.ShmSizeRaw);
         }
+        var rawMemLimit = Get("mem_limit");
+        if (rawMemLimit is not null)
+            svc.MemLimit = ParseByteSize(rawMemLimit.ToString()?.Trim());
+        if (double.TryParse(Get("cpus")?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var cpus) && cpus > 0)
+            svc.NanoCpus = (long)Math.Round(cpus * 1_000_000_000d);
+        svc.Hostname = Get("hostname")?.ToString();
+        svc.Domainname = Get("domainname")?.ToString();
+        svc.MacAddress = Get("mac_address")?.ToString();
+        svc.IpcMode = Get("ipc")?.ToString();
+        svc.PidMode = Get("pid")?.ToString();
+        svc.UsernsMode = Get("userns_mode")?.ToString();
+        svc.Runtime = Get("runtime")?.ToString();
+        svc.CgroupParent = Get("cgroup_parent")?.ToString();
+        svc.StopSignal = Get("stop_signal")?.ToString();
+        var rawStopGrace = Get("stop_grace_period")?.ToString()?.Trim();
+        if (!string.IsNullOrWhiteSpace(rawStopGrace))
+        {
+            if (int.TryParse(rawStopGrace, NumberStyles.Integer, CultureInfo.InvariantCulture, out var secs))
+                svc.StopGracePeriodSeconds = secs;
+            else if (rawStopGrace.EndsWith('s') && int.TryParse(rawStopGrace[..^1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var sVal))
+                svc.StopGracePeriodSeconds = sVal;
+            else if (rawStopGrace.EndsWith('m') && int.TryParse(rawStopGrace[..^1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mVal))
+                svc.StopGracePeriodSeconds = mVal * 60;
+        }
+        svc.SecurityOpt = StringList(Get("security_opt"));
+        svc.Tmpfs = StringList(Get("tmpfs"));
+        svc.ExtraHosts = StringList(Get("extra_hosts"));
+        svc.Dns = StringList(Get("dns"));
+        svc.DnsSearch = StringList(Get("dns_search"));
+        svc.Expose = StringList(Get("expose"));
+        svc.Sysctls = KeyValues(Get("sysctls"));
 
         var rawEntrypoint = Get("entrypoint");
         if (rawEntrypoint is IEnumerable<object> epList && rawEntrypoint is not string)
@@ -1381,6 +1452,42 @@ public sealed class ComposeStackService
         if (devices.Count > 0) hostConfig["Devices"] = devices;
         if (service.DeviceCgroupRules.Count > 0) hostConfig["DeviceCgroupRules"] = service.DeviceCgroupRules;
         if (service.ShmSize is > 0) hostConfig["ShmSize"] = service.ShmSize.Value;
+        if (service.ReadOnly.HasValue) hostConfig["ReadonlyRootfs"] = service.ReadOnly.Value;
+        if (service.Init.HasValue) hostConfig["Init"] = service.Init.Value;
+        if (service.OomKillDisable.HasValue) hostConfig["OomKillDisable"] = service.OomKillDisable.Value;
+        if (service.OomScoreAdj.HasValue) hostConfig["OomScoreAdj"] = service.OomScoreAdj.Value;
+        if (service.PidsLimit.HasValue) hostConfig["PidsLimit"] = service.PidsLimit.Value;
+        if (service.MemLimit is > 0) hostConfig["Memory"] = service.MemLimit.Value;
+        if (service.NanoCpus is > 0) hostConfig["NanoCpus"] = service.NanoCpus.Value;
+        if (!string.IsNullOrEmpty(service.IpcMode)) hostConfig["IpcMode"] = service.IpcMode;
+        if (!string.IsNullOrEmpty(service.PidMode)) hostConfig["PidMode"] = service.PidMode;
+        if (!string.IsNullOrEmpty(service.UsernsMode)) hostConfig["UsernsMode"] = service.UsernsMode;
+        if (!string.IsNullOrEmpty(service.Runtime)) hostConfig["Runtime"] = service.Runtime;
+        if (!string.IsNullOrEmpty(service.CgroupParent)) hostConfig["CgroupParent"] = service.CgroupParent;
+        if (service.SecurityOpt.Count > 0) hostConfig["SecurityOpt"] = service.SecurityOpt;
+        if (service.ExtraHosts.Count > 0) hostConfig["ExtraHosts"] = service.ExtraHosts;
+        if (service.Dns.Count > 0) hostConfig["Dns"] = service.Dns;
+        if (service.DnsSearch.Count > 0) hostConfig["DnsSearch"] = service.DnsSearch;
+        if (service.Sysctls.Count > 0) hostConfig["Sysctls"] = service.Sysctls;
+        if (service.Tmpfs.Count > 0)
+        {
+            var tmpfsMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var entry in service.Tmpfs)
+            {
+                var colon = entry.IndexOf(':');
+                if (colon > 0) tmpfsMap[entry[..colon]] = entry[(colon + 1)..];
+                else if (!string.IsNullOrWhiteSpace(entry)) tmpfsMap[entry] = string.Empty;
+            }
+            if (tmpfsMap.Count > 0) hostConfig["Tmpfs"] = tmpfsMap;
+        }
+        foreach (var exp in service.Expose)
+        {
+            var trimmedExp = exp.Trim();
+            if (trimmedExp.Length == 0) continue;
+            var expKey = trimmedExp.Contains('/') ? trimmedExp : trimmedExp + "/tcp";
+            if (!exposedPorts.ContainsKey(expKey))
+                exposedPorts[expKey] = new Dictionary<string, object>();
+        }
 
         var mergedEnv = new Dictionary<string, string>(environment, StringComparer.Ordinal);
         if (service.ExtraEnv is not null)
@@ -1398,6 +1505,13 @@ public sealed class ComposeStackService
             ["Volumes"] = volumes,
             ["HostConfig"] = hostConfig
         };
+        if (!string.IsNullOrEmpty(service.Hostname)) config["Hostname"] = service.Hostname;
+        if (!string.IsNullOrEmpty(service.Domainname)) config["Domainname"] = service.Domainname;
+        if (!string.IsNullOrEmpty(service.MacAddress)) config["MacAddress"] = service.MacAddress;
+        if (!string.IsNullOrEmpty(service.StopSignal)) config["StopSignal"] = service.StopSignal;
+        if (service.StopGracePeriodSeconds is > 0) config["StopTimeout"] = service.StopGracePeriodSeconds.Value;
+        if (service.StdinOpen.HasValue) config["OpenStdin"] = service.StdinOpen.Value;
+        if (service.Tty.HasValue) config["Tty"] = service.Tty.Value;
         if (service.OverrideCommand is { Count: > 0 })
             config["Cmd"] = service.OverrideCommand.ToArray();
         else if (service.CommandArgs is { Count: > 0 })

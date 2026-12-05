@@ -190,9 +190,6 @@ export function AiSettingsView({
             <button type="button" className="btn-primary text-xs" onClick={openAddProvider}>
               <Icon name="plus" className="h-4 w-4" /> Add Provider
             </button>
-            <button type="button" className="btn-ghost text-xs" onClick={() => onOpenAi()}>
-              <Icon name="bot" className="h-4 w-4" /> Open AI Assistant
-            </button>
             <button type="button" className="btn-ghost text-xs" onClick={() => void load()}>
               <Icon name="refreshCw" className="h-4 w-4" /> Refresh
             </button>

@@ -2772,13 +2772,33 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     var body = await ctx.Request.ReadFromJsonAsync<ImportRequest>(cancellationToken: ctx.RequestAborted);
     if (body is null || string.IsNullOrWhiteSpace(body.Name) || string.IsNullOrWhiteSpace(body.Url))
         return Results.BadRequest(new { error = "name and url required" });
-    var (allowed, urlError) = await UrlSecurity.ValidateOutboundUrlAsync(body.Url, allowPrivateNetworks: false, ctx.RequestAborted);
-    if (!allowed) return Results.BadRequest(new { error = urlError ?? "Invalid import URL." });
 
+    var candidates = ResolveComposeImportCandidates(body.Url.Trim());
     var client = services.GetRequiredService<IHttpClientFactory>().CreateClient("import");
-    using var response = await client.GetAsync(body.Url, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
-    if (!response.IsSuccessStatusCode)
-        return Results.BadRequest(new { error = $"Remote server returned {(int)response.StatusCode}." });
+    HttpResponseMessage? response = null;
+    string? resolvedUrl = null;
+    string? lastError = null;
+    foreach (var candidateUrl in candidates)
+    {
+        var (allowed, urlError) = await UrlSecurity.ValidateOutboundUrlAsync(candidateUrl, allowPrivateNetworks: false, ctx.RequestAborted);
+        if (!allowed)
+        {
+            lastError = urlError ?? "Invalid import URL.";
+            continue;
+        }
+        var resp = await client.GetAsync(candidateUrl, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
+        if (resp.IsSuccessStatusCode)
+        {
+            response = resp;
+            resolvedUrl = candidateUrl;
+            break;
+        }
+        lastError = $"Remote server returned {(int)resp.StatusCode}.";
+        resp.Dispose();
+    }
+    if (response is null || resolvedUrl is null)
+        return Results.BadRequest(new { error = lastError ?? "Unable to fetch compose file from URL." });
+    using var ownedResponse = response;
     const int maxImportBytes = 1024 * 1024;
     if (response.Content.Headers.ContentLength > maxImportBytes)
         return Results.BadRequest(new { error = "Remote compose file exceeds 1 MB limit." });
@@ -2799,7 +2819,7 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     var isNewStack = !compose.ListStackNames().Contains(body.Name, StringComparer.OrdinalIgnoreCase)
         && await store.GetStackAsync(body.Name, ctx.RequestAborted) is null;
     await compose.SaveAsync(body.Name, yaml, ctx.RequestAborted,
-        ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value, "import", body.Url);
+        ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value, "import", resolvedUrl);
     if (isNewStack)
         await store.UpsertStackAsync(CreateDefaultStackMeta(body.Name), ctx.RequestAborted);
     await store.AddAuditAsync(new AuditLog
@@ -2811,8 +2831,59 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
         Detail = body.Url,
         Timestamp = DateTimeOffset.UtcNow
     }, ctx.RequestAborted);
-    return Results.Json(new { imported = true, name = body.Name });
+    return Results.Json(new { imported = true, name = body.Name, url = resolvedUrl });
 });
+
+static IReadOnlyList<string> ResolveComposeImportCandidates(string rawUrl)
+{
+    if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
+        return new[] { rawUrl };
+
+    if (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+        uri.Host.Equals("www.github.com", StringComparison.OrdinalIgnoreCase))
+    {
+        var segs = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segs.Length >= 2)
+        {
+            var owner = segs[0];
+            var repo = segs[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? segs[1][..^4] : segs[1];
+            if (segs.Length >= 5 && segs[2].Equals("blob", StringComparison.OrdinalIgnoreCase))
+            {
+                var rest = string.Join('/', segs.Skip(3));
+                return new[] { $"https://raw.githubusercontent.com/{owner}/{repo}/{rest}" };
+            }
+            var branch = "HEAD";
+            var subPath = string.Empty;
+            if (segs.Length >= 4 && segs[2].Equals("tree", StringComparison.OrdinalIgnoreCase))
+            {
+                branch = segs[3];
+                if (segs.Length > 4)
+                    subPath = string.Join('/', segs.Skip(4)) + "/";
+            }
+            return new[]
+            {
+                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}compose.yaml",
+                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}compose.yml",
+                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}docker-compose.yaml",
+                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}docker-compose.yml"
+            };
+        }
+    }
+
+    if (uri.Host.Equals("gitlab.com", StringComparison.OrdinalIgnoreCase) ||
+        uri.Host.Equals("www.gitlab.com", StringComparison.OrdinalIgnoreCase))
+    {
+        var path = uri.AbsolutePath;
+        var blobIdx = path.IndexOf("/-/blob/", StringComparison.OrdinalIgnoreCase);
+        if (blobIdx >= 0)
+        {
+            var rawPath = path[..blobIdx] + "/-/raw/" + path[(blobIdx + "/-/blob/".Length)..];
+            return new[] { $"https://{uri.Host}{rawPath}" };
+        }
+    }
+
+    return new[] { rawUrl };
+}
 
 app.MapGet("/api/stacks/secrets", async (HttpContext ctx, CancellationToken ct) =>
 {

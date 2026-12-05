@@ -237,6 +237,63 @@ const CONTEXT_PROMPTS: Record<string, string[]> = {
   ]
 };
 
+const AI_CHAT_STORAGE_KEY = 'ehdm_ai_chat_history_v1';
+const MAX_SAVED_CONTEXTS = 20;
+const MAX_SAVED_TURNS = 20;
+
+type SavedChatEntry = {
+  updatedAt: number;
+  turns: ChatTurn[];
+};
+
+function getContextKey(context: AiPageContext): string {
+  return context.view;
+}
+
+function loadSavedTurns(contextKey: string): ChatTurn[] {
+  try {
+    const raw = localStorage.getItem(AI_CHAT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Record<string, SavedChatEntry>;
+    const entry = parsed?.[contextKey];
+    if (!entry || !Array.isArray(entry.turns)) return [];
+    return entry.turns.slice(-MAX_SAVED_TURNS);
+  } catch {
+    return [];
+  }
+}
+
+function saveTurnsForContext(contextKey: string, turns: ChatTurn[]): void {
+  try {
+    const raw = localStorage.getItem(AI_CHAT_STORAGE_KEY);
+    const parsed: Record<string, SavedChatEntry> = raw ? (JSON.parse(raw) as Record<string, SavedChatEntry>) : {};
+    if (turns.length === 0) {
+      delete parsed[contextKey];
+    } else {
+      parsed[contextKey] = {
+        updatedAt: Date.now(),
+        turns: turns.slice(-MAX_SAVED_TURNS).map(({ id, role, content, toolTrace, usage }) => ({
+          id,
+          role,
+          content,
+          ...(toolTrace ? { toolTrace } : {}),
+          ...(usage ? { usage } : {})
+        }))
+      };
+      const keys = Object.keys(parsed);
+      if (keys.length > MAX_SAVED_CONTEXTS) {
+        keys
+          .sort((a, b) => (parsed[a]?.updatedAt ?? 0) - (parsed[b]?.updatedAt ?? 0))
+          .slice(0, keys.length - MAX_SAVED_CONTEXTS)
+          .forEach((k) => delete parsed[k]);
+      }
+    }
+    localStorage.setItem(AI_CHAT_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
 export function AiAssistantDrawer({
   open,
   onClose,
@@ -254,14 +311,23 @@ export function AiAssistantDrawer({
   onNavigate?: (view: ViewKey) => void;
   notify: Notify;
 }) {
+  const contextKey = getContextKey(context);
   const [providers, setProviders] = useState<LlmProviderInfo[]>([]);
   const [guardrails, setGuardrails] = useState<AiGuardrailsConfig | null>(null);
   const [providerId, setProviderId] = useState<number | ''>('');
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [turns, setTurns] = useState<ChatTurn[]>(() => loadSavedTurns(contextKey));
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setTurns(loadSavedTurns(contextKey));
+  }, [contextKey]);
+
+  useEffect(() => {
+    saveTurnsForContext(contextKey, turns);
+  }, [contextKey, turns]);
 
   const loadProviders = useCallback(async () => {
     try {

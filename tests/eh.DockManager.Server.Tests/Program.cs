@@ -1537,7 +1537,7 @@ try
                   - NET_ADMIN
                 command: ["sh", "-c", "echo A B; sleep 3"]
                 shm_size: 128m
-                stop_signal: SIGTERM
+                blkio_config: { weight: 300 }
             """;
         var doc1 = parser.Parse(yaml1, "fidelity-test");
         var svc1 = doc1.Services["app"];
@@ -1548,7 +1548,7 @@ try
         Assert(svc1.CommandArgs is { Count: 3 } && svc1.CommandArgs[2] == "echo A B; sleep 3",
             $"List-form command must preserve spaces 1:1, got: {string.Join("|", svc1.CommandArgs ?? new())}");
         Assert(!svc1.UnsupportedKeys.Contains("shm_size"), "shm_size is now supported and must not be in UnsupportedKeys");
-        Assert(svc1.UnsupportedKeys.Contains("stop_signal"), "Unsupported key stop_signal must be recorded on ComposeService");
+        Assert(svc1.UnsupportedKeys.Contains("blkio_config"), "Unsupported key blkio_config must be recorded on ComposeService");
 
         var createJson = ComposeStackService.BuildCreateConfig("fidelity-test", svc1, new Dictionary<string, string>(), doc1.ComputeHash(), ActorKind.Mcp, "test");
         using var createDoc = JsonDocument.Parse(createJson);
@@ -1589,9 +1589,9 @@ try
         var strCmd = createStrDoc.RootElement.GetProperty("Cmd");
         Assert(strCmd.GetArrayLength() == 3 && strCmd[2].GetString() == "echo A B", "String-form command must shell-split respecting quotes");
 
-        // validate_stack must warn on unsupported key stop_signal
+        // validate_stack must warn on unsupported key blkio_config
         var valRes = validator.Validate(yaml1);
-        Assert(valRes.Issues.Any(i => i.Severity == "warning" && i.Message.Contains("stop_signal", StringComparison.Ordinal)),
+        Assert(valRes.Issues.Any(i => i.Severity == "warning" && i.Message.Contains("blkio_config", StringComparison.Ordinal)),
             "ComposeSchemaValidator must warn when a compose key is not applied by the deploy engine");
         return Task.CompletedTask;
     });

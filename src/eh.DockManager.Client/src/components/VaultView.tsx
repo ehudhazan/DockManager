@@ -958,26 +958,38 @@ export function VaultView({
                 {vaultSettings && canBackup && (
                   <div className="space-y-2 rounded-lg border border-ink-800 bg-ink-900/40 p-3">
                     <div className="font-semibold text-slate-200">Vault Audit &amp; Webhook Controls</div>
-                    <Toggle
-                      checked={vaultSettings.kv2CompatEnabled}
-                      onChange={(v) => setVaultSettings({ ...vaultSettings, kv2CompatEnabled: v })}
-                      label="Enable HashiCorp KV v2 compatibility shim (/v1/secret/data/*)"
-                    />
-                    <Toggle
-                      checked={vaultSettings.requireTotpForReveal}
-                      onChange={(v) => setVaultSettings({ ...vaultSettings, requireTotpForReveal: v })}
-                      label="Require TOTP step-up to reveal plaintext secrets"
-                    />
-                    <Toggle
-                      checked={vaultSettings.webhookOnFetchDenied}
-                      onChange={(v) => setVaultSettings({ ...vaultSettings, webhookOnFetchDenied: v })}
-                      label="Send Webhook alerts on denied container pulls"
-                    />
-                    <Toggle
-                      checked={vaultSettings.webhookOnReveal}
-                      onChange={(v) => setVaultSettings({ ...vaultSettings, webhookOnReveal: v })}
-                      label="Send Webhook alerts on every plaintext reveal"
-                    />
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
+                      <span className="text-slate-300">Enable HashiCorp KV v2 compatibility shim (/v1/secret/data/*)</span>
+                      <Toggle
+                        checked={vaultSettings.kv2CompatEnabled}
+                        onChange={(v) => setVaultSettings({ ...vaultSettings, kv2CompatEnabled: v })}
+                        label="Enable HashiCorp KV v2 compatibility shim (/v1/secret/data/*)"
+                      />
+                    </label>
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
+                      <span className="text-slate-300">Require TOTP step-up to reveal plaintext secrets</span>
+                      <Toggle
+                        checked={vaultSettings.requireTotpForReveal}
+                        onChange={(v) => setVaultSettings({ ...vaultSettings, requireTotpForReveal: v })}
+                        label="Require TOTP step-up to reveal plaintext secrets"
+                      />
+                    </label>
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
+                      <span className="text-slate-300">Send Webhook alerts on denied container pulls</span>
+                      <Toggle
+                        checked={vaultSettings.webhookOnFetchDenied}
+                        onChange={(v) => setVaultSettings({ ...vaultSettings, webhookOnFetchDenied: v })}
+                        label="Send Webhook alerts on denied container pulls"
+                      />
+                    </label>
+                    <label className="flex cursor-pointer items-center justify-between gap-3">
+                      <span className="text-slate-300">Send Webhook alerts on every plaintext reveal</span>
+                      <Toggle
+                        checked={vaultSettings.webhookOnReveal}
+                        onChange={(v) => setVaultSettings({ ...vaultSettings, webhookOnReveal: v })}
+                        label="Send Webhook alerts on every plaintext reveal"
+                      />
+                    </label>
                     <div className="flex items-center justify-between pt-1">
                       <span className="text-slate-400">Fetch audit coalescing window (seconds)</span>
                       <input

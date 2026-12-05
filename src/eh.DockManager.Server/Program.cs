@@ -2773,7 +2773,7 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     if (body is null || string.IsNullOrWhiteSpace(body.Name) || string.IsNullOrWhiteSpace(body.Url))
         return Results.BadRequest(new { error = "name and url required" });
 
-    var candidates = ResolveComposeImportCandidates(body.Url.Trim());
+    var candidates = UrlSecurity.ResolveComposeImportCandidates(body.Url.Trim());
     var client = services.GetRequiredService<IHttpClientFactory>().CreateClient("import");
     HttpResponseMessage? response = null;
     string? resolvedUrl = null;
@@ -2833,57 +2833,6 @@ stacks.MapPost("/import", async (HttpContext ctx) =>
     }, ctx.RequestAborted);
     return Results.Json(new { imported = true, name = body.Name, url = resolvedUrl });
 });
-
-static IReadOnlyList<string> ResolveComposeImportCandidates(string rawUrl)
-{
-    if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
-        return new[] { rawUrl };
-
-    if (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
-        uri.Host.Equals("www.github.com", StringComparison.OrdinalIgnoreCase))
-    {
-        var segs = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segs.Length >= 2)
-        {
-            var owner = segs[0];
-            var repo = segs[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? segs[1][..^4] : segs[1];
-            if (segs.Length >= 5 && segs[2].Equals("blob", StringComparison.OrdinalIgnoreCase))
-            {
-                var rest = string.Join('/', segs.Skip(3));
-                return new[] { $"https://raw.githubusercontent.com/{owner}/{repo}/{rest}" };
-            }
-            var branch = "HEAD";
-            var subPath = string.Empty;
-            if (segs.Length >= 4 && segs[2].Equals("tree", StringComparison.OrdinalIgnoreCase))
-            {
-                branch = segs[3];
-                if (segs.Length > 4)
-                    subPath = string.Join('/', segs.Skip(4)) + "/";
-            }
-            return new[]
-            {
-                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}compose.yaml",
-                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}compose.yml",
-                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}docker-compose.yaml",
-                $"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subPath}docker-compose.yml"
-            };
-        }
-    }
-
-    if (uri.Host.Equals("gitlab.com", StringComparison.OrdinalIgnoreCase) ||
-        uri.Host.Equals("www.gitlab.com", StringComparison.OrdinalIgnoreCase))
-    {
-        var path = uri.AbsolutePath;
-        var blobIdx = path.IndexOf("/-/blob/", StringComparison.OrdinalIgnoreCase);
-        if (blobIdx >= 0)
-        {
-            var rawPath = path[..blobIdx] + "/-/raw/" + path[(blobIdx + "/-/blob/".Length)..];
-            return new[] { $"https://{uri.Host}{rawPath}" };
-        }
-    }
-
-    return new[] { rawUrl };
-}
 
 app.MapGet("/api/stacks/secrets", async (HttpContext ctx, CancellationToken ct) =>
 {

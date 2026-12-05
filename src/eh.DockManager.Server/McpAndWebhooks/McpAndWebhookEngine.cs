@@ -2141,14 +2141,22 @@ public sealed class McpServer
                 var url = Arg("url");
                 if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
                     return Error(idNode, -32602, "name and url are required.");
-                var (allowed, urlError) = await UrlSecurity.ValidateOutboundUrlAsync(url, allowPrivateNetworks: false, ct).ConfigureAwait(false);
-                if (!allowed) return Error(idNode, -32602, urlError ?? "Invalid import URL.");
                 var httpFactory = OptionalService<IHttpClientFactory>();
                 if (httpFactory is null) return Error(idNode, -32603, "HttpClientFactory is unavailable.");
                 var httpClient = httpFactory.CreateClient("import");
-                using var response = await httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode)
-                    return Error(idNode, -32603, $"Remote server returned {(int)response.StatusCode}.");
+                HttpResponseMessage? response = null;
+                string? lastImportError = null;
+                foreach (var candidateUrl in UrlSecurity.ResolveComposeImportCandidates(url.Trim()))
+                {
+                    var (allowed, urlError) = await UrlSecurity.ValidateOutboundUrlAsync(candidateUrl, allowPrivateNetworks: false, ct).ConfigureAwait(false);
+                    if (!allowed) { lastImportError = urlError ?? "Invalid import URL."; continue; }
+                    var resp = await httpClient.GetAsync(candidateUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode) { response = resp; url = candidateUrl; break; }
+                    lastImportError = $"Remote server returned {(int)resp.StatusCode}.";
+                    resp.Dispose();
+                }
+                if (response is null) return Error(idNode, -32602, lastImportError ?? "Unable to fetch compose file from URL.");
+                using var ownedResponse = response;
                 const int maxImportBytes = 1024 * 1024;
                 if (response.Content.Headers.ContentLength > maxImportBytes)
                     return Error(idNode, -32602, "Remote compose file exceeds 1 MB limit.");
@@ -4282,7 +4290,7 @@ public sealed class McpServer
             ("export_container_compose", Tool("export_container_compose", "Export a container's inspect configuration as a compose YAML document. Optional hostId targets a remote Docker host.", new JsonObject { ["id"] = Str("Container id or name"), ["hostId"] = Num("Docker host id (optional)") }, Req("id"))),
             ("write_container_file", Tool("write_container_file", "Write a base64-encoded file into a container via /archive (1 MB cap). Optional hostId targets a remote Docker host.", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("Target file path inside container"), ["contentBase64"] = Str("Base64-encoded file bytes (max 1 MB)"), ["hostId"] = Num("Docker host id (optional)") }, Req("id", "path", "contentBase64"))),
             ("download_container_file", Tool("download_container_file", "Download a file from a container as base64 with byte size (1 MB cap; oversized files are rejected). Optional hostId targets a remote Docker host.", new JsonObject { ["id"] = Str("Container id or name"), ["path"] = Str("File path inside container"), ["hostId"] = Num("Docker host id (optional)") }, Req("id", "path"))),
-            ("import_stack", Tool("import_stack", "Import a compose stack YAML from an HTTPS URL (1 MB cap, SSRF-guarded). Optional hostId is accepted for parity.", new JsonObject { ["name"] = Str("Stack name"), ["url"] = Str("Compose YAML URL"), ["hostId"] = Num("Docker host id (optional)") }, Req("name", "url"))),
+            ("import_stack", Tool("import_stack", "Import a compose stack YAML from an HTTPS URL, including GitHub/GitLab file, tree, and repo URLs (1 MB cap, SSRF-guarded). Optional hostId is accepted for parity.", new JsonObject { ["name"] = Str("Stack name"), ["url"] = Str("Compose YAML URL"), ["hostId"] = Num("Docker host id (optional)") }, Req("name", "url"))),
             ("get_stack_stats", Tool("get_stack_stats", "Read per-service container state and resource stats for a compose stack. Optional hostId targets a remote Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)") }, Req("name"))),
             ("list_stack_secrets", Tool("list_stack_secrets", "List stored vault secret names and metadata (values are never returned). Optional stack filters to one stack.", new JsonObject { ["stack"] = Str("Stack name (optional)") }, Req())),
             ("delete_stack_secret", Tool("delete_stack_secret", "Delete a stored vault secret by name (optionally scoped to a stack). Returns a dry-run preview unless confirm: true. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Secret name"), ["stack"] = Str("Stack name (optional)"), ["hostId"] = Num("Docker host id (optional)"), ["confirm"] = Bool("Set true to execute deletion; omit or false for dry-run preview") }, Req("name"))),

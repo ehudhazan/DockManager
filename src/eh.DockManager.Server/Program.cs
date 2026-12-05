@@ -3869,7 +3869,7 @@ stacks.MapPut("/{name}", async (string name, HttpContext ctx) =>
 stacks.MapDelete("/{name}", async (string name, HttpContext ctx, CancellationToken ct) =>
 {
     if (await RequireStepUpResultAsync(ctx, $"delete stack '{name}'", ct) is { } stepUp) return stepUp;
-    await compose.DeleteAsync(name, ct);
+    await compose.DeleteAsync(name, ct, long.TryParse(ctx.Request.Query["hostId"], out var delHost) ? delHost : (long?)null);
     await store.AddAuditAsync(new AuditLog
     {
         Actor = ActorKind.WebUi,

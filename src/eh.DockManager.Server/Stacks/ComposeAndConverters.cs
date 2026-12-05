@@ -851,9 +851,27 @@ public sealed class ComposeStackService
     public Task<int> ClearYamlHistoryAsync(string name, CancellationToken ct = default)
         => _store.DeleteAllStackYamlRevisionsAsync(ValidateStackName(name), ct);
 
-    public async Task DeleteAsync(string name, CancellationToken ct = default)
+    public async Task DeleteAsync(string name, CancellationToken ct = default, long? hostId = null)
     {
         name = ValidateStackName(name);
+        // Stop and delete the stack's containers before its definition disappears.
+        try
+        {
+            var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
+            var found = await ListStackContainersAsync(client, name, ct).ConfigureAwait(false);
+            try
+            {
+                var doc = await LoadAsync(name, ct).ConfigureAwait(false);
+                foreach (var service in doc.Services.Values)
+                    found.AddRange(MatchServiceContainers(found, name, service));
+            }
+            catch (Exception ex) { _log.LogDebug(ex, "Could not load stack {Stack} definition for container cleanup.", name); }
+            await RemoveContainersCleanlyAsync(client, found.DistinctBy(c => c.Id).ToList(), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning(ex, "Could not remove containers of stack {Stack} during delete.", name);
+        }
         if (_vaultService is not null)
         {
             await _vaultService.CleanupStackRuntimeAsync(name, null, ct).ConfigureAwait(false);

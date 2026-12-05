@@ -4,7 +4,7 @@ title: Delivered implementation
 description: What was actually built and verified for eh.DockManager, the generated file set, runtime behaviours exercised, and the deviations from PROMPT.md discovered during the build.
 tags: [status, implementation, build, deviations]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T21:25:18Z }
+generated: { by: opencode/antigravity, at: 2026-12-05T11:45:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -672,3 +672,4 @@ literal reading, the departure is listed above and explained; a follow-up should
 revert it (once the noble images ship) or amend the requirement.[^prompt-md]
 
 [^prompt-md]: PROMPT.md — build brief and requirements
+- Stack delete (`DELETE /api/stacks/{name}`, MCP `delete_stack`) stops and removes the stack's containers first.

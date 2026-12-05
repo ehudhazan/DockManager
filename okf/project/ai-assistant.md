@@ -4,7 +4,7 @@ title: Contextual AI assistant and smart recommendations
 description: How the built-in contextual AI assistant connects to 7 BYOK LLM providers securely via CryptoVault and pure-C# AWS SigV4, generates contextual recommendations, and runs read-only or user-confirmed MCP tools.
 tags: [ai, llm, bedrock, sigv4, recommendations, mcp, security, ssrf]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T20:49:24Z }
+generated: { by: opencode/antigravity, at: 2026-12-05T10:25:00Z }
 sources:
   - id: llm-service
     resource: ../../src/eh.DockManager.Server/Ai/LlmAssistantService.cs

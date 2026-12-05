@@ -648,7 +648,11 @@ export function AiAssistantDrawer({
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                const isMobileTouch =
+                  typeof window !== 'undefined' &&
+                  typeof window.matchMedia === 'function' &&
+                  window.matchMedia('(pointer: coarse)').matches;
+                if (e.key === 'Enter' && !e.shiftKey && !isMobileTouch) {
                   e.preventDefault();
                   void sendMessage(draft);
                 }

@@ -445,20 +445,27 @@ export function AiSettingsView({
                 />
               </Field>
               <Field label="Max Output Tokens / Call (256–16,384)" hint="Completion cap sent to all LLM providers">
-                <input
-                  type="number"
-                  min={256}
-                  max={16384}
-                  step={256}
+                <select
                   className="input text-xs"
                   value={guardrails.maxOutputTokensPerCall}
                   onChange={(e) =>
                     setGuardrails({
                       ...guardrails,
-                      maxOutputTokensPerCall: Math.max(256, Math.min(16384, Number(e.target.value) || 2048))
+                      maxOutputTokensPerCall: Number(e.target.value) || 2048
                     })
                   }
-                />
+                >
+                  {[256, 512, 1024, 2048, 4096, 8192, 16384].includes(guardrails.maxOutputTokensPerCall) ? null : (
+                    <option value={guardrails.maxOutputTokensPerCall}>
+                      {guardrails.maxOutputTokensPerCall.toLocaleString()} tokens
+                    </option>
+                  )}
+                  {[256, 512, 1024, 2048, 4096, 8192, 16384].map((v) => (
+                    <option key={v} value={v}>
+                      {v.toLocaleString()} tokens{v === 2048 ? ' (default)' : ''}
+                    </option>
+                  ))}
+                </select>
               </Field>
               <Field label="Daily Org Token Budget (0 = unlimited)" hint="UTC-day ceiling across all users">
                 <input

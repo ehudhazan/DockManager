@@ -42,6 +42,8 @@ public sealed class ComposeService
     public string? Build { get; set; }
     public string? ContainerName { get; set; }
     public bool? Privileged { get; set; }
+    public long? ShmSize { get; set; }
+    public string? ShmSizeRaw { get; set; }
     public string? Restart { get; set; }
     public string? NetworkMode { get; set; }
     public string? Platform { get; set; }
@@ -104,6 +106,7 @@ public sealed class ComposeDocument
                 .Append(string.Join(',', svc.Devices.OrderBy(d => d, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(',', svc.DeviceCgroupRules.OrderBy(r => r, StringComparer.Ordinal))).Append('|')
                 .Append(svc.Privileged == true ? "priv=1" : "priv=0").Append('|')
+                .Append(svc.ShmSize.HasValue ? $"shm={svc.ShmSize.Value}" : string.Empty).Append('|')
                 .Append(string.Join(',', svc.CapAdd.OrderBy(c => c, StringComparer.Ordinal))).Append('|')
                 .Append(string.Join(',', svc.CapDrop.OrderBy(c => c, StringComparer.Ordinal))).Append('|')
                 .Append(svc.Restart).Append('|').Append(svc.NetworkMode).Append('|')
@@ -267,7 +270,7 @@ public sealed class ComposeParser
     public static readonly HashSet<string> AppliedServiceKeys = new(StringComparer.Ordinal)
     {
         "image", "build", "container_name", "restart", "network_mode", "platform",
-        "user", "working_dir", "privileged", "entrypoint", "command",
+        "user", "working_dir", "privileged", "shm_size", "entrypoint", "command",
         "ports", "volumes", "devices", "device_cgroup_rules", "networks",
         "depends_on", "env_file", "cap_add", "cap_drop", "environment", "labels", "healthcheck",
         "secrets"
@@ -294,6 +297,12 @@ public sealed class ComposeParser
         svc.User = Get("user")?.ToString();
         svc.WorkingDir = Get("working_dir")?.ToString();
         svc.Privileged = ParseBool(Get("privileged"));
+        var rawShmSize = Get("shm_size");
+        if (rawShmSize is not null)
+        {
+            svc.ShmSizeRaw = rawShmSize.ToString()?.Trim();
+            svc.ShmSize = ParseByteSize(svc.ShmSizeRaw);
+        }
 
         var rawEntrypoint = Get("entrypoint");
         if (rawEntrypoint is IEnumerable<object> epList && rawEntrypoint is not string)
@@ -359,6 +368,30 @@ public sealed class ComposeParser
         if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || s == "0" || string.Equals(s, "no", StringComparison.OrdinalIgnoreCase))
             return false;
         return null;
+    }
+
+    private static long? ParseByteSize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim();
+        var i = 0;
+        while (i < s.Length && (char.IsDigit(s[i]) || s[i] == '.')) i++;
+        if (i == 0) return null;
+        if (!double.TryParse(s[..i], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var num) || num <= 0)
+            return null;
+        var unit = s[i..].Trim().ToLowerInvariant();
+        long multiplier = unit switch
+        {
+            "" or "b" => 1L,
+            "k" or "kb" or "kib" => 1024L,
+            "m" or "mb" or "mib" => 1024L * 1024L,
+            "g" or "gb" or "gib" => 1024L * 1024L * 1024L,
+            _ => -1L
+        };
+        if (multiplier < 0) return null;
+        var bytes = (long)Math.Round(num * multiplier);
+        return bytes > 0 ? bytes : null;
     }
 
     private static List<string> DeviceList(object? value)
@@ -474,6 +507,8 @@ public sealed class ComposeParser
             if (svc.DependsOn.Count > 0) map["depends_on"] = svc.DependsOn;
             if (!string.IsNullOrEmpty(svc.Command)) map["command"] = svc.Command!;
             if (svc.Privileged == true) map["privileged"] = true;
+            if (!string.IsNullOrWhiteSpace(svc.ShmSizeRaw)) map["shm_size"] = svc.ShmSizeRaw!;
+            else if (svc.ShmSize is > 0) map["shm_size"] = svc.ShmSize.Value;
             if (svc.Secrets.Count > 0)
             {
                 map["secrets"] = svc.Secrets.Select(s =>
@@ -1345,6 +1380,7 @@ public sealed class ComposeStackService
         };
         if (devices.Count > 0) hostConfig["Devices"] = devices;
         if (service.DeviceCgroupRules.Count > 0) hostConfig["DeviceCgroupRules"] = service.DeviceCgroupRules;
+        if (service.ShmSize is > 0) hostConfig["ShmSize"] = service.ShmSize.Value;
 
         var mergedEnv = new Dictionary<string, string>(environment, StringComparer.Ordinal);
         if (service.ExtraEnv is not null)

@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
+import { InfoTip } from '../ui';
 import { expiryCountdown } from './vaultHelpers';
 import type {
   AuditLogEntry,
@@ -847,7 +848,7 @@ export function VaultView({
                       <input
                         type="password"
                         className="input min-w-0 flex-1 text-xs"
-                        placeholder={status?.sealedMode ? 'Vault passphrase (required for SealedMode KEK ops)' : 'Optional passphrase for enabling SealedMode'}
+                        placeholder={status?.sealedMode ? 'Vault passphrase (required for Seal Mode KEK ops)' : 'Optional passphrase for enabling Seal Mode'}
                         value={sealModePass}
                         onChange={(e) => setSealModePass(e.target.value)}
                       />
@@ -858,7 +859,7 @@ export function VaultView({
                           onClick={async () => {
                             try {
                               await api.vault.setSealMode(!status?.sealedMode, sealModePass || undefined);
-                              notify(`SealedMode ${!status?.sealedMode ? 'enabled' : 'disabled'}`, 'success');
+                              notify(`Seal Mode ${!status?.sealedMode ? 'enabled' : 'disabled'}`, 'success');
                               setSealModePass('');
                               await loadAll();
                             } catch (err) {
@@ -866,9 +867,10 @@ export function VaultView({
                             }
                           }}
                         >
-                          {status?.sealedMode ? 'Switch to AutoUnseal' : 'Enable SealedMode'}
+                          {status?.sealedMode ? 'Switch to Auto-Unseal' : 'Enable Seal Mode'}
                         </button>
                       )}
+                      <InfoTip label="Seal Mode">Auto-Unseal unlocks the Vault automatically on server startup. Seal Mode locks the Vault on startup and requires a passphrase to unseal the Master KEK.</InfoTip>
                       {!status?.sealed && (
                         <button
                           type="button"
@@ -921,6 +923,7 @@ export function VaultView({
                         onChange={(e) => setGraceDays(Number(e.target.value) || 7)}
                       />
                       <span className="text-slate-400">days grace</span>
+                      <InfoTip label="Dual-CA grace window">Both the old and new Root CAs remain trusted in ca-bundle.pem during this period so running containers and remote agents stay connected while picking up new certificates.</InfoTip>
                       <ConfirmButton
                         label="Rotate Root CA + Re-sync"
                         confirmLabel="Issue new CA (dual trust)"

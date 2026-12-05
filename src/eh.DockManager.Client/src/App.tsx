@@ -4983,7 +4983,7 @@ function AuditLogsView({
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
             <StatTile label="Total logged" value={formatNumber(facets.total)} icon="activity" active={actorFilter === 'all' && statusFilter === 'all'} onClick={() => { setActorFilter('all'); setStatusFilter('all'); }} />
             <StatTile label="Web UI users" value={formatNumber(webUiCount)} icon="users" active={actorFilter === 'webui'} onClick={() => { setActorFilter('webui'); setStatusFilter('all'); }} />
-            <StatTile label="MCP agents" value={formatNumber(mcpCount)} icon="key" active={actorFilter === 'mcp'} onClick={() => { setActorFilter('mcp'); setStatusFilter('all'); }} />
+            <StatTile label="MCP agents" value={formatNumber(mcpCount)} icon="key" active={actorFilter === 'mcp'} onClick={() => { setActorFilter('mcp'); setCategoryFilter(''); setStatusFilter('all'); }} />
             <StatTile label="Auto-Updater" value={formatNumber(updaterCount)} icon="refreshCw" active={actorFilter === 'updater'} onClick={() => { setActorFilter('updater'); setStatusFilter('all'); }} />
             <StatTile
               label="Failed actions"

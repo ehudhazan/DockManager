@@ -405,20 +405,6 @@ export function AiAssistantDrawer({
             </div>
           </div>
           <div className="flex items-center gap-1">
-            {onNavigate && (
-              <button
-                type="button"
-                onClick={() => {
-                  onNavigate('ai');
-                  onClose();
-                }}
-                className="btn-ghost px-2 py-1 text-xs"
-                title="AI Settings, Limitations & Guardrails"
-              >
-                <Icon name="sliders" className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Guardrails</span>
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setTurns([])}

@@ -414,7 +414,7 @@ function RoleEditorModal({
             Cancel
           </button>
           <button type="submit" disabled={saving} className="btn-primary text-xs">
-            <Icon name="check" className="h-3.5 w-3.5" />
+            <Icon name={saving ? 'loader' : 'check'} className={classNames('h-3.5 w-3.5', saving && 'animate-spin')} />
             {saving ? 'Saving…' : isEditing ? 'Update Role' : 'Create Role'}
           </button>
         </div>
@@ -832,7 +832,7 @@ function TeamEditorModal({
             Cancel
           </button>
           <button type="submit" disabled={saving} className="btn-primary text-xs">
-            <Icon name="check" className="h-3.5 w-3.5" />
+            <Icon name={saving ? 'loader' : 'check'} className={classNames('h-3.5 w-3.5', saving && 'animate-spin')} />
             {saving ? 'Saving…' : isEditing ? 'Update Team' : 'Create Team'}
           </button>
         </div>

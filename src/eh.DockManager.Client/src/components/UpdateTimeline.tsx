@@ -112,8 +112,10 @@ export function UpdateTimeline({
                 <ConfirmButton
                   label="Roll back"
                   confirmLabel="Confirm rollback"
+                  busyLabel="Rolling back…"
                   icon="rotateCcw"
-                  busy={rollbackBusy || !effectiveRollbackId}
+                  busy={rollbackBusy}
+                  disabled={!effectiveRollbackId}
                   onConfirm={() => {
                     if (effectiveRollbackId) return onRollback(effectiveRollbackId);
                   }}

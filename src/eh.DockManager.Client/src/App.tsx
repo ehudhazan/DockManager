@@ -2855,7 +2855,10 @@ function PortalAppEditor({
             />
           )}
           <button className="btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="btn-primary" disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save'}</button>
+          <button className="btn-primary" disabled={busy} onClick={save}>
+            {busy && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
+            {busy ? 'Saving…' : 'Save'}
+          </button>
         </div>
       </div>
     </Modal>
@@ -5702,7 +5705,7 @@ function StacksView({
                           }
                         }}
                       >
-                        <Icon name="plus" className="h-3.5 w-3.5" /> {savingSecret ? 'Saving…' : 'Save secret'}
+                        <Icon name={savingSecret ? 'loader' : 'plus'} className={classNames('h-3.5 w-3.5', savingSecret && 'animate-spin')} /> {savingSecret ? 'Saving…' : 'Save secret'}
                       </button>
                     </div>
 
@@ -5844,13 +5847,14 @@ function StacksView({
               </div>
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button className="btn-primary px-3 py-1.5 text-xs" onClick={async () => {
+                <button className="btn-primary px-3 py-1.5 text-xs" disabled={busyAction !== null} onClick={async () => {
                   const issues = mergeIssues(serverIssues, lintEnums(yaml));
                   const errors = issues.filter((issue) => issue.severity === 'error');
                   if (errors.length > 0) {
                     notify(`Fix ${errors.length} error(s) before saving — line ${errors[0].line}: ${errors[0].message}`, 'error');
                     return;
                   }
+                  setBusyAction('save');
                   try {
                     await api.saveStack(selected, { yaml, env: envText });
                     setOriginal(yaml);
@@ -5861,9 +5865,11 @@ function StacksView({
                     notify('Stack and .env saved', 'success');
                   } catch (error) {
                     notify((error as Error).message, 'error');
+                  } finally {
+                    setBusyAction(null);
                   }
                 }}>
-                  <Icon name="check" className="h-3.5 w-3.5" /> Save
+                  <Icon name={busyAction === 'save' ? 'loader' : 'check'} className={classNames('h-3.5 w-3.5', busyAction === 'save' && 'animate-spin')} /> {busyAction === 'save' ? 'Saving…' : 'Save'}
                 </button>
                 <button className="btn-ghost px-3 py-1.5 text-xs" onClick={() => validateYaml(yaml)}>
                   <Icon name="shieldCheck" className="h-3.5 w-3.5" /> Validate
@@ -5896,7 +5902,7 @@ function StacksView({
                     return api.deployStack(selected, activeHost);
                   }, `Deployed & started ${selected}`)}
                 >
-                  <Icon name="rocket" className="h-3.5 w-3.5" /> {busyAction === 'deploy' ? 'Deploying…' : 'Deploy'}
+                  <Icon name={busyAction === 'deploy' ? 'loader' : 'rocket'} className={classNames('h-3.5 w-3.5', busyAction === 'deploy' && 'animate-spin')} /> {busyAction === 'deploy' ? 'Deploying…' : 'Deploy'}
                 </button>
                 {(['start', 'stop', 'restart', 'update'] as const).map((action) => (
                   <button
@@ -5905,12 +5911,15 @@ function StacksView({
                     disabled={busyAction !== null}
                     onClick={() => void runStackOp(action, () => api.stackAction(selected, action, activeHost), `Stack ${selected}: ${action} completed`)}
                   >
+                    {busyAction === action && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
                     {busyAction === action ? `${action}…` : action}
                   </button>
                 ))}
                 <ConfirmButton
                   label="down"
                   confirmLabel="Confirm down"
+                  busyLabel="Tearing down…"
+                  disabled={busyAction !== null}
                   busy={busyAction === 'down'}
                   onConfirm={() => runStackOp('down', () => api.stackAction(selected, 'down', activeHost), `Stack ${selected} torn down`)}
                 />
@@ -5936,7 +5945,7 @@ function StacksView({
                     }
                   }}
                 >
-                  <Icon name="search" className="h-3.5 w-3.5" /> {busyAction === 'check' ? 'Checking…' : 'Check updates'}
+                  <Icon name={busyAction === 'check' ? 'loader' : 'search'} className={classNames('h-3.5 w-3.5', busyAction === 'check' && 'animate-spin')} /> {busyAction === 'check' ? 'Checking…' : 'Check updates'}
                 </button>
                 <button
                   type="button"
@@ -5972,6 +5981,8 @@ function StacksView({
                   className="ml-auto"
                   label="Delete stack"
                   confirmLabel="Delete permanently"
+                  busyLabel="Deleting…"
+                  disabled={busyAction !== null}
                   onConfirm={async () => {
                     try {
                       await api.deleteStack(selected);
@@ -6679,7 +6690,7 @@ function StackSettingsConfig({
   );
 }
 
-function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (payload: Record<string, unknown>) => void }) {
+function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (payload: Record<string, unknown>) => void | Promise<void> }) {
   const [enabled, setEnabled] = useState(stack?.autoUpdateEnabled ?? false);
   const [interval, setInterval] = useState(stack?.autoUpdateIntervalMinutes ?? 1440);
   const [schedule, setSchedule] = useState<{ day: number; time: string }[]>(
@@ -6688,6 +6699,7 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
   const [prune, setPrune] = useState(stack?.pruneOldImages ?? true);
   const [keepRollbackImages, setKeepRollbackImages] = useState(stack?.keepRollbackImages ?? 2);
   const [rollback, setRollback] = useState(stack?.rollbackOnFailure ?? true);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setEnabled(stack?.autoUpdateEnabled ?? false);
@@ -6771,16 +6783,25 @@ function AutoUpdateConfig({ stack, onSave }: { stack?: StackSummary; onSave: (pa
         </label>
         <button
           className="btn-primary w-full justify-center px-3 py-1.5 text-xs sm:w-auto"
-          onClick={() => onSave({
-            enabled,
-            intervalMinutes: interval,
-            schedule: interval === 10080 ? schedule : null,
-            pruneOldImages: prune,
-            keepRollbackImages,
-            rollbackOnFailure: rollback
-          })}
+          disabled={saving}
+          onClick={async () => {
+            setSaving(true);
+            try {
+              await onSave({
+                enabled,
+                intervalMinutes: interval,
+                schedule: interval === 10080 ? schedule : null,
+                pruneOldImages: prune,
+                keepRollbackImages,
+                rollbackOnFailure: rollback
+              });
+            } finally {
+              setSaving(false);
+            }
+          }}
         >
-          Save
+          {saving && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
+          {saving ? 'Saving…' : 'Save'}
         </button>
       </div>
 
@@ -6884,8 +6905,8 @@ function ContainersView({
   const [query, setQuery] = useState('');
   const [stateFilter, setStateFilter] = useState<'all' | 'running' | 'stopped' | 'paused'>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [bulkBusy, setBulkBusy] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [bulkAction, setBulkAction] = useState<'start' | 'stop' | 'restart' | 'remove' | null>(null);
+  const [busyOp, setBusyOp] = useState<{ id: string; action: string } | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.containers', 5);
 
@@ -6946,7 +6967,7 @@ function ContainersView({
   const runBulk = async (action: 'start' | 'stop' | 'restart' | 'remove') => {
     const ids = [...selected];
     if (ids.length === 0) return;
-    setBulkBusy(true);
+    setBulkAction(action);
     let ok = 0;
     const errors: string[] = [];
     for (const id of ids) {
@@ -6957,7 +6978,7 @@ function ContainersView({
         errors.push((error as Error).message);
       }
     }
-    setBulkBusy(false);
+    setBulkAction(null);
     setSelected(new Set());
     load();
     if (errors.length === 0) notify(`${action}: completed for ${ok} container${ok === 1 ? '' : 's'}`, 'success');
@@ -6965,35 +6986,46 @@ function ContainersView({
   };
 
   const act = async (id: string, action: string) => {
-    setBusyId(id);
+    setBusyOp({ id, action });
     try {
       await api.containerAction(id, action, activeHost);
       load();
     } catch (error) {
       notify((error as Error).message, 'error');
     } finally {
-      setBusyId(null);
+      setBusyOp(null);
     }
   };
 
-  const actions = (container: DockerContainerSummary, compact: boolean) => (
-    <div className={classNames('flex flex-wrap items-center gap-1', compact ? '' : 'shrink-0 justify-end')}>
-      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => inspect(container.Id, containerName(container))}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
-      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
-      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, 'restart')}><Icon name="rotateCw" className="h-3.5 w-3.5" /> Restart</button>
-      <button className="btn-ghost min-h-0 px-2 py-1 text-xs" disabled={busyId === container.Id} onClick={() => act(container.Id, container.State === 'running' ? 'stop' : 'start')}>
-        <Icon name={container.State === 'running' ? 'stopCircle' : 'play'} className="h-3.5 w-3.5" />
-        {container.State === 'running' ? 'Stop' : 'Start'}
-      </button>
-      <ConfirmButton
-        className="min-h-0 px-2 py-1 text-xs"
-        label="Remove"
-        confirmLabel="Confirm remove"
-        busy={busyId === container.Id}
-        onConfirm={() => act(container.Id, 'remove')}
-      />
-    </div>
-  );
+  const actions = (container: DockerContainerSummary, compact: boolean) => {
+    const rowBusy = busyOp?.id === container.Id;
+    const toggleAction = container.State === 'running' ? 'stop' : 'start';
+    return (
+      <div className={classNames('flex flex-wrap items-center gap-1', compact ? '' : 'shrink-0 justify-end')}>
+        <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => inspect(container.Id, containerName(container))}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
+        <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
+        <button className="btn-ghost min-h-0 px-2 py-1 text-xs" disabled={rowBusy} onClick={() => act(container.Id, 'restart')}>
+          <Icon name={rowBusy && busyOp?.action === 'restart' ? 'loader' : 'rotateCw'} className={classNames('h-3.5 w-3.5', rowBusy && busyOp?.action === 'restart' && 'animate-spin')} /> Restart
+        </button>
+        <button className="btn-ghost min-h-0 px-2 py-1 text-xs" disabled={rowBusy} onClick={() => act(container.Id, toggleAction)}>
+          <Icon
+            name={rowBusy && busyOp?.action === toggleAction ? 'loader' : (container.State === 'running' ? 'stopCircle' : 'play')}
+            className={classNames('h-3.5 w-3.5', rowBusy && busyOp?.action === toggleAction && 'animate-spin')}
+          />
+          {container.State === 'running' ? 'Stop' : 'Start'}
+        </button>
+        <ConfirmButton
+          className="min-h-0 px-2 py-1 text-xs"
+          label="Remove"
+          confirmLabel="Confirm remove"
+          busyLabel="Removing…"
+          disabled={rowBusy}
+          busy={rowBusy && busyOp?.action === 'remove'}
+          onConfirm={() => act(container.Id, 'remove')}
+        />
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-4">
@@ -7047,13 +7079,21 @@ function ContainersView({
           <span className="text-sm font-medium">{selected.size} selected</span>
           <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setSelected(new Set())}>Clear</button>
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkBusy} onClick={() => void runBulk('start')}><Icon name="play" className="h-3.5 w-3.5" /> Start</button>
-            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkBusy} onClick={() => void runBulk('stop')}><Icon name="stopCircle" className="h-3.5 w-3.5" /> Stop</button>
-            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkBusy} onClick={() => void runBulk('restart')}><Icon name="rotateCw" className="h-3.5 w-3.5" /> Restart</button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkAction !== null} onClick={() => void runBulk('start')}>
+              <Icon name={bulkAction === 'start' ? 'loader' : 'play'} className={classNames('h-3.5 w-3.5', bulkAction === 'start' && 'animate-spin')} /> Start
+            </button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkAction !== null} onClick={() => void runBulk('stop')}>
+              <Icon name={bulkAction === 'stop' ? 'loader' : 'stopCircle'} className={classNames('h-3.5 w-3.5', bulkAction === 'stop' && 'animate-spin')} /> Stop
+            </button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" disabled={bulkAction !== null} onClick={() => void runBulk('restart')}>
+              <Icon name={bulkAction === 'restart' ? 'loader' : 'rotateCw'} className={classNames('h-3.5 w-3.5', bulkAction === 'restart' && 'animate-spin')} /> Restart
+            </button>
             <ConfirmButton
               label={`Remove (${selected.size})`}
               confirmLabel={`Remove ${selected.size} container${selected.size === 1 ? '' : 's'}`}
-              busy={bulkBusy}
+              busyLabel="Removing…"
+              disabled={bulkAction !== null}
+              busy={bulkAction === 'remove'}
               onConfirm={() => runBulk('remove')}
             />
           </div>
@@ -7152,7 +7192,7 @@ function ContainersView({
           <SwipeableContainerCard
             key={container.Id}
             container={container}
-            busy={busyId === container.Id}
+            busy={busyOp?.id === container.Id}
             onStartStop={() => act(container.Id, container.State === 'running' ? 'stop' : 'start')}
             onRestart={() => act(container.Id, 'restart')}
             onExec={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}
@@ -8264,7 +8304,7 @@ function ContainerInspector({
                       }
                     }}
                   >
-                    <Icon name="check" className="h-4 w-4" /> {fileModal.saving ? 'Saving…' : 'Save to container'}
+                    <Icon name={fileModal.saving ? 'loader' : 'check'} className={classNames('h-4 w-4', fileModal.saving && 'animate-spin')} /> {fileModal.saving ? 'Saving…' : 'Save to container'}
                   </button>
                 </div>
               </>
@@ -8379,7 +8419,7 @@ function ContainerInspector({
                   }
                 }}
               >
-                <Icon name="layers" className="h-4 w-4" /> {exportModal.saving ? 'Saving…' : 'Save & open in Stacks'}
+                <Icon name={exportModal.saving ? 'loader' : 'layers'} className={classNames('h-4 w-4', exportModal.saving && 'animate-spin')} /> {exportModal.saving ? 'Saving…' : 'Save & open in Stacks'}
               </button>
             </div>
           </div>
@@ -9274,6 +9314,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
             icon="trash"
             label="Prune unused"
             confirmLabel="Prune unused images"
+            busyLabel="Pruning…"
             onConfirm={async () => {
               try {
                 const result = await api.pruneImages(false, activeHost);
@@ -9306,6 +9347,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
             className="ml-auto"
             label={`Delete selected (${selected.size})`}
             confirmLabel={`Delete ${selected.size} image${selected.size === 1 ? '' : 's'}`}
+            busyLabel="Deleting…"
             onConfirm={deleteSelected}
           />
         </div>
@@ -9386,7 +9428,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
                   <td className="px-3 py-2 text-right">
                     <div className="flex justify-end gap-1">
                       <button className="btn-primary px-2 py-1 text-xs" onClick={() => setRunTarget(image)}><Icon name="play" className="h-3.5 w-3.5" /> Run</button>
-                      <ConfirmButton label="Remove" confirmLabel="Remove image" onConfirm={async () => { try { await api.removeImage(image.Id, activeHost); load(); } catch (e) { notify((e as Error).message, 'error'); } }} />
+                      <ConfirmButton label="Remove" confirmLabel="Remove image" busyLabel="Removing…" onConfirm={async () => { try { await api.removeImage(image.Id, activeHost); load(); } catch (e) { notify((e as Error).message, 'error'); } }} />
                     </div>
                   </td>
                 </tr>
@@ -9433,7 +9475,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
               <div className="flex items-center gap-1">
                 <button className="btn-primary px-2 py-1 text-xs" onClick={() => setRunTarget(image)}><Icon name="play" className="h-3.5 w-3.5" /> Run</button>
                 <button className="btn-ghost px-2 py-1 text-xs" onClick={() => { const t = imageTag(image)?.split(':'); setPushRepo(t?.[0] ?? ''); setPushTag(t?.[1] ?? 'latest'); setPushLog([]); setPushTarget(image); }}><Icon name="layers" className="h-3.5 w-3.5" /> Tag/Push</button>
-                <ConfirmButton label="Remove image" confirmLabel="Remove image" onConfirm={async () => { try { await api.removeImage(image.Id, activeHost); load(); } catch (e) { notify((e as Error).message, 'error'); } }} />
+                <ConfirmButton label="Remove image" confirmLabel="Remove image" busyLabel="Removing…" onConfirm={async () => { try { await api.removeImage(image.Id, activeHost); load(); } catch (e) { notify((e as Error).message, 'error'); } }} />
               </div>
             </div>
           );
@@ -9878,6 +9920,7 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
                   }
                 }}
               >
+                {deletingHost && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
                 {deletingHost ? 'Removing…' : 'Remove host'}
               </button>
             </div>
@@ -10940,7 +10983,7 @@ function EditUserAccessModal({
         <div className="flex justify-end gap-2 border-t border-ink-800 pt-3">
           <button type="button" className="btn-ghost text-xs" onClick={onClose}>Cancel</button>
           <button type="submit" disabled={busy} className="btn-primary text-xs">
-            <Icon name="check" className="h-3.5 w-3.5" />
+            <Icon name={busy ? 'loader' : 'check'} className={classNames('h-3.5 w-3.5', busy && 'animate-spin')} />
             {busy ? 'Saving…' : 'Save Access'}
           </button>
         </div>
@@ -11406,7 +11449,10 @@ function McpKeyEditModal({
 
         <div className="flex justify-end gap-2 pt-1">
           <button className="btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="btn-primary" disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save changes'}</button>
+          <button className="btn-primary" disabled={busy} onClick={save}>
+            {busy && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
+            {busy ? 'Saving…' : 'Save changes'}
+          </button>
         </div>
       </div>
     </Modal>
@@ -12177,12 +12223,15 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <button type="button" className="btn-ghost" disabled={busy !== null || !status?.supported} onClick={checkNow}>
-          <Icon name="refreshCw" className="h-4 w-4" /> {busy === 'check' ? 'Checking…' : 'Check for new version'}
+          <Icon name="refreshCw" className={classNames('h-4 w-4', busy === 'check' && 'animate-spin')} /> {busy === 'check' ? 'Checking…' : 'Check for new version'}
         </button>
         {status?.updateAvailable && (
           <ConfirmButton
-            label={busy === 'apply' ? 'Updating…' : 'Update now'}
+            icon="downloadCloud"
+            label="Update now"
             confirmLabel="Confirm self-update"
+            busyLabel="Updating…"
+            disabled={busy !== null}
             busy={busy === 'apply'}
             onConfirm={applyNow}
           />
@@ -12247,6 +12296,7 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
             />
           </div>
           <button type="button" className="btn-primary w-full justify-center px-3 py-1.5 text-xs sm:w-auto" disabled={busy !== null} onClick={saveSchedule}>
+            {busy === 'save' && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
             {busy === 'save' ? 'Saving…' : 'Save schedule'}
           </button>
         </div>

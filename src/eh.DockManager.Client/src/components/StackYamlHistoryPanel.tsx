@@ -98,7 +98,8 @@ export function StackYamlHistoryPanel({
             <ConfirmButton
               label="Clear history"
               confirmLabel="Delete all revisions"
-              busy={busy}
+              busyLabel="Clearing…"
+              disabled={busy}
               onConfirm={onClearAll}
             />
           )}
@@ -155,7 +156,7 @@ export function StackYamlHistoryPanel({
                         label={`Delete v${rev.version}`}
                         confirmLabel="Delete"
                         iconOnly
-                        busy={busy}
+                        disabled={busy}
                         title={`Delete revision v${rev.version}`}
                         onConfirm={() => onDelete(rev.id)}
                       />
@@ -278,22 +279,25 @@ export function StackYamlHistoryPanel({
                 <ConfirmButton
                   label="Restore YAML"
                   confirmLabel={`Restore v${selectedRev.version}`}
+                  busyLabel="Restoring…"
                   icon="rotateCcw"
-                  busy={busy}
+                  disabled={busy}
                   onConfirm={() => onRestore(selectedRev.id, false)}
                 />
                 <ConfirmButton
                   label="Restore & Deploy"
                   confirmLabel={`Restore v${selectedRev.version} & Deploy`}
+                  busyLabel="Deploying…"
                   icon="rocket"
-                  busy={busy}
+                  disabled={busy}
                   onConfirm={() => onRestore(selectedRev.id, true)}
                 />
                 <ConfirmButton
                   className="ml-auto"
                   label="Delete item"
                   confirmLabel={`Delete v${selectedRev.version}`}
-                  busy={busy}
+                  busyLabel="Deleting…"
+                  disabled={busy}
                   onConfirm={() => onDelete(selectedRev.id)}
                 />
               </div>

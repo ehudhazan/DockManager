@@ -51,6 +51,7 @@ import {
   LifeBuoy,
   Lightbulb,
   Link2,
+  Loader2,
   Lock,
   LockKeyhole,
   LogOut,
@@ -197,7 +198,8 @@ export type IconName =
   | 'fileKey'
   | 'shieldAlert'
   | 'wand'
-  | 'upload';
+  | 'upload'
+  | 'loader';
 
 const ICONS: Record<IconName, LucideIcon> = {
   layoutGrid: LayoutGrid,
@@ -296,7 +298,8 @@ const ICONS: Record<IconName, LucideIcon> = {
   fileKey: FileKey2,
   shieldAlert: ShieldAlert,
   wand: Wand2,
-  upload: Upload
+  upload: Upload,
+  loader: Loader2
 };
 
 export function Icon({

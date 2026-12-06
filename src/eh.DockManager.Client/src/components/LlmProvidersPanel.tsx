@@ -255,6 +255,7 @@ export function LlmProvidersPanel({
                             className="btn-ghost px-2 py-1 text-[11px]"
                             title="Set as default provider"
                           >
+                            {defaultBusyId === p.id && <Icon name="loader" className="h-3 w-3 animate-spin" />}
                             {defaultBusyId === p.id ? 'Saving…' : 'Set Default'}
                           </button>
                         )}
@@ -1062,7 +1063,7 @@ function ProviderEditorModal({
               Cancel
             </button>
             <button type="submit" disabled={saving} className="btn-primary text-xs">
-              <Icon name="check" className="h-3.5 w-3.5" />
+              <Icon name={saving ? 'loader' : 'check'} className={classNames('h-3.5 w-3.5', saving && 'animate-spin')} />
               {saving ? 'Saving…' : isEditing ? 'Update Provider' : 'Save Provider'}
             </button>
           </div>

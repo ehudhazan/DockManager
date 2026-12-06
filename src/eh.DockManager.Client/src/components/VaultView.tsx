@@ -1146,7 +1146,8 @@ export function VaultView({
                           }
                         }}
                       >
-                        Rotate to v{detail.summary.currentVersion + 1}
+                        {drawerBusy && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
+                        {drawerBusy ? 'Rotating…' : `Rotate to v${detail.summary.currentVersion + 1}`}
                       </button>
                     </div>
                   </div>
@@ -1532,6 +1533,7 @@ export function VaultView({
                 disabled={createBusy || !newName.trim() || !effectiveCreateValue}
                 onClick={() => void handleCreateSecret()}
               >
+                {createBusy && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
                 {createBusy ? 'Saving…' : 'Create Encrypted Secret'}
               </button>
             </div>

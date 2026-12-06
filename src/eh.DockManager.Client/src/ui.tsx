@@ -926,24 +926,37 @@ export function Field({ label, hint, info, children, className }: { label: strin
 export function ConfirmButton({
   label,
   confirmLabel = 'Confirm',
+  busyLabel,
   onConfirm,
   className,
   icon = 'trash',
   busy = false,
+  disabled = false,
   iconOnly = false,
   title
 }: {
   label: string;
   confirmLabel?: string;
+  busyLabel?: string;
   onConfirm: () => void | Promise<void>;
   className?: string;
   icon?: IconName;
   busy?: boolean;
+  disabled?: boolean;
   iconOnly?: boolean;
   title?: string;
 }) {
   const [armed, setArmed] = useState(false);
+  const [pending, setPending] = useState(false);
   const timer = useRef<number | null>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!armed) return undefined;
@@ -953,17 +966,49 @@ export function ConfirmButton({
     };
   }, [armed]);
 
+  const isBusy = busy || pending;
+  const isDisabled = disabled || isBusy;
+
+  if (isBusy) {
+    const activeLabel = busyLabel ?? label;
+    return (
+      <button
+        type="button"
+        className={classNames('btn-danger px-2 py-1 text-xs', className)}
+        disabled
+        aria-busy="true"
+        title={title ?? activeLabel}
+        aria-label={title ?? activeLabel}
+      >
+        <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />
+        {!iconOnly && activeLabel}
+      </button>
+    );
+  }
+
   if (armed) {
     return (
       <button
         type="button"
         className={classNames('btn-danger px-2 py-1 text-xs', className)}
-        disabled={busy}
+        disabled={isDisabled}
         title={confirmLabel}
         aria-label={confirmLabel}
         onClick={() => {
+          if (isDisabled) return;
           setArmed(false);
-          void onConfirm();
+          const result = onConfirm();
+          if (result && typeof (result as Promise<void>).then === 'function') {
+            setPending(true);
+            void result.then(
+              () => {
+                if (mounted.current) setPending(false);
+              },
+              () => {
+                if (mounted.current) setPending(false);
+              }
+            );
+          }
         }}
       >
         <Icon name="alertTriangle" className="h-3.5 w-3.5" />
@@ -975,6 +1020,7 @@ export function ConfirmButton({
     <button
       type="button"
       className={classNames('btn-ghost px-2 py-1 text-xs', className)}
+      disabled={isDisabled}
       title={title ?? (iconOnly ? label : undefined)}
       aria-label={title ?? label}
       onClick={() => setArmed(true)}

@@ -38,6 +38,8 @@ export function VolumesView({
     reclaimableBytes: number;
     volumes: { name: string; sizeBytes: number }[];
   } | null>(null);
+  const [pruningPreview, setPruningPreview] = useState(false);
+  const [pruning, setPruning] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.volumes', 0);
 
   const load = useCallback(() => {
@@ -128,7 +130,9 @@ export function VolumesView({
           <button
             type="button"
             className="btn-ghost"
+            disabled={pruningPreview}
             onClick={async () => {
+              setPruningPreview(true);
               try {
                 const preview = await api.pruneVolumes(false, activeHost);
                 setPrunePreview({
@@ -138,10 +142,12 @@ export function VolumesView({
                 });
               } catch (e) {
                 notify((e as Error).message, 'error');
+              } finally {
+                setPruningPreview(false);
               }
             }}
           >
-            <Icon name="trash" className="h-4 w-4" /> Prune dangling
+            <Icon name={pruningPreview ? 'loader' : 'trash'} className={`h-4 w-4${pruningPreview ? ' animate-spin' : ''}`} /> {pruningPreview ? 'Checking…' : 'Prune dangling'}
           </button>
         </div>
       </Section>
@@ -269,14 +275,15 @@ export function VolumesView({
               </ul>
             )}
             <div className="flex justify-end gap-2">
-              <button type="button" className="btn-ghost" onClick={() => setPrunePreview(null)}>
+              <button type="button" className="btn-ghost" disabled={pruning} onClick={() => setPrunePreview(null)}>
                 Cancel
               </button>
               <button
                 type="button"
                 className="btn-danger"
-                disabled={prunePreview.count === 0}
+                disabled={pruning || prunePreview.count === 0}
                 onClick={async () => {
+                  setPruning(true);
                   try {
                     const res = await api.pruneVolumes(true, activeHost);
                     notify(
@@ -287,10 +294,13 @@ export function VolumesView({
                     load();
                   } catch (e) {
                     notify((e as Error).message, 'error');
+                  } finally {
+                    setPruning(false);
                   }
                 }}
               >
-                Prune volumes
+                {pruning && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
+                {pruning ? 'Pruning…' : 'Prune volumes'}
               </button>
             </div>
           </div>

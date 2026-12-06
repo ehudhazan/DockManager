@@ -1083,27 +1083,47 @@ export function intervalLabel(seconds: number): string {
 // ────────────────────────────────────────────────────────────────────────────
 // Persisted UI preference (localStorage) so display settings survive reloads
 // ────────────────────────────────────────────────────────────────────────────
-export function usePersistentState<T>(key: string, initial: T): [T, (value: T) => void] {
+export function usePersistentState<T>(
+  key: string,
+  initial: T
+): [T, (value: T | ((prev: T) => T)) => void] {
+  const initialRef = useRef(initial);
+  initialRef.current = initial;
+
+  const parseStored = (raw: string | null): T => {
+    if (raw === null) return initialRef.current;
+    try {
+      const parsed = JSON.parse(raw) as T;
+      if (Array.isArray(initialRef.current) && !Array.isArray(parsed)) {
+        return initialRef.current;
+      }
+      return parsed;
+    } catch {
+      return initialRef.current;
+    }
+  };
+
   const [value, setValue] = useState<T>(() => {
     try {
-      const raw = window.localStorage.getItem(key);
-      return raw === null ? initial : (JSON.parse(raw) as T);
+      return parseStored(window.localStorage.getItem(key));
     } catch {
       return initial;
     }
   });
+
   useEffect(() => {
+    try {
+      setValue(parseStored(window.localStorage.getItem(key)));
+    } catch {
+      setValue(initialRef.current);
+    }
     const onSync = (event: Event) => {
       const detail = (event as CustomEvent<{ key: string; value: T }>).detail;
       if (detail?.key === key) setValue(detail.value);
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key !== key) return;
-      try {
-        setValue(event.newValue === null ? initial : (JSON.parse(event.newValue) as T));
-      } catch {
-        setValue(initial);
-      }
+      setValue(parseStored(event.newValue));
     };
     window.addEventListener('ehdm-persistent-state', onSync);
     window.addEventListener('storage', onStorage);
@@ -1111,15 +1131,19 @@ export function usePersistentState<T>(key: string, initial: T): [T, (value: T) =
       window.removeEventListener('ehdm-persistent-state', onSync);
       window.removeEventListener('storage', onStorage);
     };
-  }, [key, initial]);
-  const update = (next: T) => {
-    setValue(next);
-    try {
-      window.localStorage.setItem(key, JSON.stringify(next));
-    } catch {
-      /* private mode: keep the in-memory value only */
-    }
-    window.dispatchEvent(new CustomEvent('ehdm-persistent-state', { detail: { key, value: next } }));
+  }, [key]);
+
+  const update = (next: T | ((prev: T) => T)) => {
+    setValue((prev) => {
+      const resolved = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
+      try {
+        window.localStorage.setItem(key, JSON.stringify(resolved));
+      } catch {
+        /* private mode: keep the in-memory value only */
+      }
+      window.dispatchEvent(new CustomEvent('ehdm-persistent-state', { detail: { key, value: resolved } }));
+      return resolved;
+    });
   };
   return [value, update];
 }

@@ -830,7 +830,7 @@ public sealed class SelfUpdateService
         return labels.Count > 0 ? labels : null;
     }
 
-    private static string BuildUpdaterConfig(JsonElement inspectRoot, string updaterImage, string targetId,
+    internal static string BuildUpdaterConfig(JsonElement inspectRoot, string updaterImage, string targetId,
         string targetName, string cloneConfigJson, bool pruneOld, string oldImageId,
         string oldVersion = "", string newVersion = "", bool isRollback = false)
     {
@@ -871,6 +871,11 @@ public sealed class SelfUpdateService
             ["Image"] = updaterImage,
             ["Cmd"] = new JsonArray("--self-update"),
             ["Env"] = env,
+            ["Labels"] = new JsonObject
+            {
+                ["eh.portal.enable"] = "false",
+                ["eh.dockmanager.internal"] = "self-updater"
+            },
             ["HostConfig"] = updaterHost
         };
         return updater.ToJsonString();

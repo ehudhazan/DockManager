@@ -1462,7 +1462,9 @@ public sealed class McpServer
                     ["disableOpen"] = a.DisableOpen,
                     ["sortOrder"] = a.SortOrder,
                     ["manual"] = a.Manual,
-                    ["autoDiscovered"] = a.AutoDiscovered
+                    ["autoDiscovered"] = a.AutoDiscovered,
+                    ["createdAt"] = a.CreatedAt.ToString("O"),
+                    ["updatedAt"] = a.UpdatedAt?.ToString("O")
                 }).ToArray());
                 var filtered = FilterTargets(scopes, "portal", array, "subdomain", "name");
                 return TextResult(idNode, PaginateList(filtered, args, 500, ["subdomain", "name", "category"], ["auth"]).ToJsonString());

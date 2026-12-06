@@ -116,6 +116,8 @@ public sealed class PortalCandidateService
                 var name = container.TryGetProperty("Names", out var names) && names.ValueKind == JsonValueKind.Array
                     ? names.EnumerateArray().FirstOrDefault().GetString()?.TrimStart('/')
                     : null;
+                if (PortalSelf.IsInternalEphemeralContainer(name, labels))
+                    continue;
                 var displayName = labels.GetValueOrDefault("eh.portal.name", name) ?? id[..Math.Min(12, id.Length)];
                 var subdomain = PortalDiscoveryService.ResolveSubdomain(labels, name, id);
                 var targetPort = PortalDiscoveryService.ResolvePort(labels, container);

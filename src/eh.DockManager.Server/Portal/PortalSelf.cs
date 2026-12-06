@@ -29,6 +29,31 @@ public static class PortalSelf
              app.ContainerId.StartsWith(selfHost, StringComparison.OrdinalIgnoreCase)) ||
             string.Equals(app.ContainerName, selfHost, StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// True for short-lived internal DockManager helper containers (such as detached self-update
+    /// containers <c>eh-dockmanager-updater-*</c>, temporary pre-cutover backup renames
+    /// <c>*__old_*</c>, or containers tagged with <c>eh.dockmanager.internal</c>) that must never
+    /// be auto-discovered or offered as Portal apps.
+    /// </summary>
+    public static bool IsInternalEphemeralContainer(
+        string? containerName,
+        IReadOnlyDictionary<string, string>? labels = null)
+    {
+        if (labels is not null
+            && labels.TryGetValue("eh.dockmanager.internal", out var internalKind)
+            && !string.IsNullOrWhiteSpace(internalKind))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(containerName))
+            return false;
+
+        var clean = containerName.Trim().TrimStart('/');
+        return clean.StartsWith("eh-dockmanager-updater-", StringComparison.OrdinalIgnoreCase)
+               || clean.Contains("__old_", StringComparison.OrdinalIgnoreCase);
+    }
 }
 
 /// <summary>

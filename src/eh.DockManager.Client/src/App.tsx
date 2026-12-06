@@ -1809,7 +1809,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   const [addingAvailable, setAddingAvailable] = useState(false);
   const [logsApp, setLogsApp] = useState<PortalApp | null>(null);
   const [collapsedGroups, setCollapsedGroups] = usePersistentState<string[]>('ehdm.portal.collapsedGroups', []);
-  const [controlsOpen, setControlsOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = usePersistentState<boolean>('ehdm.portal.controlsOpen', false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.portal', 30);
 
   const load = useCallback(() => {
@@ -2017,18 +2017,20 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
       </div>
 
       {categories.map(([category, apps]) => {
-        const isCollapsed = collapsedGroups.includes(category);
+        const safeCollapsed = Array.isArray(collapsedGroups) ? collapsedGroups : [];
+        const isCollapsed = safeCollapsed.includes(category);
         return (
           <section key={category} className="space-y-2">
             <button
               type="button"
               aria-expanded={!isCollapsed}
               onClick={() =>
-                setCollapsedGroups(
-                  collapsedGroups.includes(category)
-                    ? collapsedGroups.filter((item) => item !== category)
-                    : [...collapsedGroups, category]
-                )
+                setCollapsedGroups((prev) => {
+                  const list = Array.isArray(prev) ? prev : [];
+                  return list.includes(category)
+                    ? list.filter((item) => item !== category)
+                    : [...list, category];
+                })
               }
               className="group flex items-center gap-1.5 text-left text-xs font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-200"
             >
@@ -2653,6 +2655,16 @@ function PortalCard({
             <MetricRow label="Container" value={app.containerName ?? (app.externalUrl ? 'external link' : 'not linked')} />
             {app.externalUrl && <MetricRow label="External URL" value={<span className="font-mono text-[11px]">{app.externalUrl}</span>} />}
             <MetricRow label="Discovered" value={app.autoDiscovered ? 'automatically' : 'manually added'} />
+            <MetricRow
+              label="Created"
+              value={app.createdAt ? formatExactTimestamp(app.createdAt) : '—'}
+              hint={app.createdAt ? `(${formatRelative(app.createdAt)})` : undefined}
+            />
+            <MetricRow
+              label="Modified"
+              value={app.updatedAt ? formatExactTimestamp(app.updatedAt) : '—'}
+              hint={app.updatedAt ? `(${formatRelative(app.updatedAt)})` : undefined}
+            />
             {app.hidden && <MetricRow label="Visibility" value="hidden from the portal" />}
           </div>
           {live && app.containerName && (

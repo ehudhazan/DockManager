@@ -912,6 +912,7 @@ public sealed class PortalDiscoveryService : BackgroundService
     {
         var hosts = await _store.GetDockerHostsAsync(ct).ConfigureAwait(false);
         var seenContainerIds = new HashSet<string>(StringComparer.Ordinal);
+        var reconciledHostIds = new HashSet<long>();
 
         foreach (var host in hosts.Where(h => h.Enabled))
         {
@@ -923,6 +924,7 @@ public sealed class PortalDiscoveryService : BackgroundService
             try { containers = await client.ListContainersAsync(true, ct).ConfigureAwait(false); }
             catch (Exception ex) { _log.LogDebug(ex, "Cannot list containers on {Host}.", host.Name); continue; }
 
+            reconciledHostIds.Add(host.Id);
             using (containers)
             {
                 foreach (var container in containers.RootElement.EnumerateArray())
@@ -935,12 +937,12 @@ public sealed class PortalDiscoveryService : BackgroundService
                         ? names.EnumerateArray().FirstOrDefault().GetString()?.TrimStart('/')
                         : null;
 
-                    var expose = ShouldExpose(labels, container);
+                    var expose = ShouldExpose(labels, container, name);
                     if (!expose)
                     {
                         var legacy = await _store.GetPortalAppBySubdomainAsync(Slug(name ?? containerId), ct)
                             .ConfigureAwait(false);
-                        if (legacy is { AutoDiscovered: true })
+                        if (legacy is { AutoDiscovered: true, Manual: false })
                             await _store.DeleteAutoDiscoveredPortalAppAsync(containerId, ct).ConfigureAwait(false);
                         continue;
                     }
@@ -951,45 +953,104 @@ public sealed class PortalDiscoveryService : BackgroundService
                     var existing = await _store.GetPortalAppBySubdomainAsync(subdomain, ct).ConfigureAwait(false);
                     if (existing is { Manual: true }) continue;
 
-                    var app = existing ?? new PortalApp { Subdomain = subdomain, CreatedAt = DateTimeOffset.UtcNow };
-                    app.Name = labels.GetValueOrDefault("eh.portal.name", name ?? subdomain);
-                    app.Icon = labels.GetValueOrDefault("eh.portal.icon", app.Icon);
-                    app.Category = labels.GetValueOrDefault("eh.portal.category", app.Category ?? "Apps");
-                    app.TargetPort = port;
-                    if (labels.TryGetValue("eh.portal.scheme", out var schemeLabel))
-                        app.TargetScheme = string.Equals(schemeLabel.Trim(), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http";
-                    if (labels.TryGetValue("eh.portal.ignore_ssl", out var ignoreSslLabel))
-                        app.IgnoreSslErrors = ignoreSslLabel.Trim() is "1" or "true" or "yes";
-                    if (labels.TryGetValue("eh.portal.expected_host", out var expectedHostLabel) && !string.IsNullOrWhiteSpace(expectedHostLabel))
-                        app.ExpectedHost = expectedHostLabel.Trim();
-                    app.ContainerId = containerId;
-                    app.ContainerName = name;
-                    app.HostId = host.Id;
-                    app.AutoDiscovered = true;
-                    app.Auth = labels.GetValueOrDefault("eh.portal.auth") switch
+                    var nextName = labels.TryGetValue("eh.portal.name", out var nameLabel) ? nameLabel : (name ?? subdomain);
+                    var nextIcon = labels.TryGetValue("eh.portal.icon", out var iconLabel) ? iconLabel : existing?.Icon;
+                    var nextCategory = labels.TryGetValue("eh.portal.category", out var catLabel) ? catLabel : (existing?.Category ?? "Apps");
+                    var nextTargetScheme = labels.TryGetValue("eh.portal.scheme", out var schemeLabel)
+                        ? (string.Equals(schemeLabel.Trim(), "https", StringComparison.OrdinalIgnoreCase) ? "https" : "http")
+                        : (existing?.TargetScheme ?? "http");
+                    var nextIgnoreSsl = labels.TryGetValue("eh.portal.ignore_ssl", out var ignoreSslLabel)
+                        ? ignoreSslLabel.Trim() is "1" or "true" or "yes"
+                        : (existing?.IgnoreSslErrors ?? false);
+                    var nextExpectedHost = labels.TryGetValue("eh.portal.expected_host", out var expectedHostLabel) && !string.IsNullOrWhiteSpace(expectedHostLabel)
+                        ? expectedHostLabel.Trim()
+                        : existing?.ExpectedHost;
+                    var nextAuth = labels.GetValueOrDefault("eh.portal.auth") switch
                     {
                         "public" => PortalAuthMode.Public,
                         "admin" => PortalAuthMode.Admin,
                         "sso" => PortalAuthMode.Sso,
-                        _ => app.Auth
+                        _ => existing?.Auth ?? PortalAuthMode.Sso
                     };
-                    app.Autoscale = labels.GetValueOrDefault("eh.portal.autoscale") switch
+                    var nextAutoscale = labels.GetValueOrDefault("eh.portal.autoscale") switch
                     {
                         "idle-15m" => AutoscaleMode.Idle15m,
                         "idle-1h" => AutoscaleMode.Idle1h,
                         _ => AutoscaleMode.None
                     };
-                    app.StackName = labels.GetValueOrDefault(EhConstants.ComposeProjectLabel, app.StackName);
+                    var nextStackName = labels.TryGetValue(EhConstants.ComposeProjectLabel, out var stackLabel) ? stackLabel : existing?.StackName;
+
+                    if (existing is not null
+                        && string.Equals(existing.Name, nextName, StringComparison.Ordinal)
+                        && string.Equals(existing.Icon, nextIcon, StringComparison.Ordinal)
+                        && string.Equals(existing.Category, nextCategory, StringComparison.Ordinal)
+                        && existing.TargetPort == port
+                        && string.Equals(existing.TargetScheme, nextTargetScheme, StringComparison.OrdinalIgnoreCase)
+                        && existing.IgnoreSslErrors == nextIgnoreSsl
+                        && string.Equals(existing.ExpectedHost, nextExpectedHost, StringComparison.Ordinal)
+                        && string.Equals(existing.ContainerId, containerId, StringComparison.Ordinal)
+                        && string.Equals(existing.ContainerName, name, StringComparison.Ordinal)
+                        && existing.HostId == host.Id
+                        && existing.AutoDiscovered
+                        && existing.Auth == nextAuth
+                        && existing.Autoscale == nextAutoscale
+                        && string.Equals(existing.StackName, nextStackName, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var app = existing ?? new PortalApp { Subdomain = subdomain, CreatedAt = DateTimeOffset.UtcNow };
+                    app.Name = nextName;
+                    app.Icon = nextIcon;
+                    app.Category = nextCategory;
+                    app.TargetPort = port;
+                    app.TargetScheme = nextTargetScheme;
+                    app.IgnoreSslErrors = nextIgnoreSsl;
+                    app.ExpectedHost = nextExpectedHost;
+                    app.ContainerId = containerId;
+                    app.ContainerName = name;
+                    app.HostId = host.Id;
+                    app.AutoDiscovered = true;
+                    app.Auth = nextAuth;
+                    app.Autoscale = nextAutoscale;
+                    app.StackName = nextStackName;
                     await _store.UpsertPortalAppAsync(app, ct).ConfigureAwait(false);
                 }
             }
         }
 
+        // Prune stale auto-discovered apps whose containers have vanished (e.g. removed containers
+        // or ephemeral self-updater containers) on hosts that were successfully reconciled.
+        var existingApps = await _store.GetPortalAppsAsync(ct).ConfigureAwait(false);
+        foreach (var stale in existingApps)
+        {
+            if (!stale.AutoDiscovered || stale.Manual || !string.IsNullOrWhiteSpace(stale.ExternalUrl))
+                continue;
+
+            if (PortalSelf.IsInternalEphemeralContainer(stale.ContainerName)
+                || PortalSelf.IsInternalEphemeralContainer(stale.Subdomain))
+            {
+                await _store.DeletePortalAppAsync(stale.Subdomain, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(stale.ContainerId))
+                continue;
+
+            var hostReconciled = stale.HostId.HasValue
+                ? reconciledHostIds.Contains(stale.HostId.Value)
+                : reconciledHostIds.Count > 0;
+            if (hostReconciled && !seenContainerIds.Contains(stale.ContainerId))
+                await _store.DeleteAutoDiscoveredPortalAppAsync(stale.ContainerId, ct).ConfigureAwait(false);
+        }
+
         await _configurator.RebuildAsync(ct).ConfigureAwait(false);
     }
 
-    private static bool ShouldExpose(Dictionary<string, string> labels, JsonElement container)
+    internal static bool ShouldExpose(Dictionary<string, string> labels, JsonElement container, string? name = null)
     {
+        if (PortalSelf.IsInternalEphemeralContainer(name, labels))
+            return false;
         if (labels.TryGetValue("eh.portal.enable", out var enabled))
             return enabled.Equals("true", StringComparison.OrdinalIgnoreCase) || enabled == "1";
         if (!container.TryGetProperty("Ports", out var ports) || ports.ValueKind != JsonValueKind.Array)

@@ -3077,6 +3077,78 @@ try
         await Task.CompletedTask;
     });
 
+    await TestAsync("55. Self-updater portal exclusion & portal app CreatedAt/UpdatedAt persistence", async () =>
+    {
+        // 1. BuildUpdaterConfig stamps eh.portal.enable=false and eh.dockmanager.internal=self-updater.
+        using var selfInspect = JsonDocument.Parse("""
+        {
+          "Id": "abc123def456",
+          "Name": "/eh-dockmanager",
+          "HostConfig": { "Binds": ["/host/data:/data"] }
+        }
+        """);
+        var updaterJson = SelfUpdateService.BuildUpdaterConfig(
+            selfInspect.RootElement, "ehudhazan/dockmanager:latest", "abc123def456", "eh-dockmanager", "{}", true, "sha256:old");
+        using var updaterDoc = JsonDocument.Parse(updaterJson);
+        var updaterLabels = updaterDoc.RootElement.GetProperty("Labels");
+        Assert(updaterLabels.GetProperty("eh.portal.enable").GetString() == "false",
+            "Updater container config must set eh.portal.enable=false");
+        Assert(updaterLabels.GetProperty("eh.dockmanager.internal").GetString() == "self-updater",
+            "Updater container config must set eh.dockmanager.internal=self-updater");
+
+        // 2. PortalSelf.IsInternalEphemeralContainer matches updater & __old_ containers, not normal ones.
+        Assert(PortalSelf.IsInternalEphemeralContainer("eh-dockmanager-updater-41f8cb9a"),
+            "Updater container name must be classified as internal ephemeral");
+        Assert(PortalSelf.IsInternalEphemeralContainer("/eh-dockmanager__old_a1b2c3"),
+            "Backup __old_ container name must be classified as internal ephemeral");
+        Assert(PortalSelf.IsInternalEphemeralContainer("custom", new Dictionary<string, string> { ["eh.dockmanager.internal"] = "self-updater" }),
+            "eh.dockmanager.internal label must classify container as internal ephemeral");
+        Assert(!PortalSelf.IsInternalEphemeralContainer("eh-dockmanager"),
+            "DockManager main container must not be classified as internal ephemeral");
+        Assert(!PortalSelf.IsInternalEphemeralContainer("grafana"),
+            "Regular app container must not be classified as internal ephemeral");
+
+        // 3. PortalDiscoveryService.ShouldExpose rejects updater containers even with ports 80/443 exposed.
+        using var exposedContainer = JsonDocument.Parse("""{"Ports":[{"PrivatePort":80},{"PrivatePort":443}]}""");
+        Assert(!PortalDiscoveryService.ShouldExpose(new Dictionary<string, string>(), exposedContainer.RootElement, "eh-dockmanager-updater-41f8cb9a"),
+            "ShouldExpose must return false for eh-dockmanager-updater-* even with ports 80/443");
+        Assert(PortalDiscoveryService.ShouldExpose(new Dictionary<string, string>(), exposedContainer.RootElement, "grafana"),
+            "ShouldExpose must still return true for normal containers exposing port 80/443");
+
+        // 4. UpsertPortalAppAsync preserves CreatedAt on update & subdomain rename, and updates UpdatedAt.
+        var initialCreated = new DateTimeOffset(2026, 1, 15, 10, 0, 0, TimeSpan.Zero);
+        var app55 = new PortalApp
+        {
+            Subdomain = "test55-orig",
+            Name = "Test 55 App",
+            Category = "Apps",
+            ExternalUrl = "https://example.local",
+            Manual = true,
+            CreatedAt = initialCreated
+        };
+        var id55 = await store.UpsertPortalAppAsync(app55);
+        var fetched1 = await store.GetPortalAppBySubdomainAsync("test55-orig");
+        Assert(fetched1 is not null, "Inserted portal app must be readable");
+        Assert(fetched1!.CreatedAt == initialCreated, $"Expected CreatedAt={initialCreated:O}, got {fetched1.CreatedAt:O}");
+        Assert(fetched1.UpdatedAt is not null, "UpdatedAt must be populated on upsert");
+
+        var renamed = new PortalApp
+        {
+            Id = id55,
+            Subdomain = "test55-renamed",
+            Name = "Test 55 Renamed",
+            Category = "Apps",
+            ExternalUrl = "https://example.local",
+            Manual = true
+        };
+        await store.UpsertPortalAppAsync(renamed);
+        var fetched2 = await store.GetPortalAppBySubdomainAsync("test55-renamed");
+        Assert(fetched2 is not null, "Renamed portal app must exist");
+        Assert(fetched2!.CreatedAt == initialCreated, $"Subdomain rename must preserve CreatedAt ({initialCreated:O}), got {fetched2.CreatedAt:O}");
+        Assert(fetched2.UpdatedAt is not null && fetched2.UpdatedAt >= fetched1.UpdatedAt, "UpdatedAt must be updated on rename");
+        await store.DeletePortalAppAsync("test55-renamed");
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

@@ -5630,7 +5630,8 @@ portal.MapGet("/landing", async (HttpContext ctx, CancellationToken ct) =>
             ContainerName = isAdmin ? a.ContainerName : null,
             containerState = StateFor(a),
             a.ExternalUrl,
-            a.SortOrder, a.Hidden, a.DisableOpen, a.Manual, a.AutoDiscovered, self = PortalSelf.IsSelf(a), url = UrlFor(a)
+            a.SortOrder, a.Hidden, a.DisableOpen, a.Manual, a.AutoDiscovered, a.CreatedAt, a.UpdatedAt,
+            self = PortalSelf.IsSelf(a), url = UrlFor(a)
         })
     });
 }).AllowAnonymous();

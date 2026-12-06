@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/gemini-4-neon, at: 2026-12-02T10:16:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-06T17:55:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -59,10 +59,15 @@ portal" and is the opposite of the first implementation, which also dropped the 
   routes, and rewrites root-relative `Location` redirects on `portal-path-*` routes to preserve
   `/<app>`.
 * `GET /api/portal/landing` returns `TargetScheme`, `IgnoreSslErrors`, and `ExpectedHost` only to
-  admin callers (matching `TargetPort` and `ContainerName`), returns `DisableOpen` for all visible
-  apps, and `PortalAppEditor` groups the proxy fields under **Proxy settings** (`Target protocol`,
-  `Target port`, `External URL`, `Expected host`, and `Ignore SSL validation errors`) alongside a
-  **Disable Open button** toggle.
+  admin callers (matching `TargetPort` and `ContainerName`), returns `DisableOpen`, `CreatedAt`, and
+  `UpdatedAt` for all visible apps (matching `list_portal_apps` over MCP), and `PortalAppEditor`
+  groups the proxy fields under **Proxy settings** (`Target protocol`, `Target port`, `External URL`,
+  `Expected host`, and `Ignore SSL validation errors`) alongside a **Disable Open button** toggle.
+  `PortalCard`'s expanded info panel displays **Created** and **Modified** timestamps
+  (`formatExactTimestamp` + relative hint); `SqliteWalStore.UpsertPortalAppAsync` preserves
+  `CreatedAt` across updates and subdomain renames, and `PortalDiscoveryService.ReconcileAsync`
+  skips no-op upserts when an auto-discovered app's fields are unchanged so `UpdatedAt` reflects real
+  modifications rather than every 30-second reconcile tick.
 * The editor toggle reads "Hide from the portal" with an explanatory hint.
 * Hiding is not a pure visibility toggle at the data layer: `PUT /api/portal/apps` forces
   `Manual = true`, so using the card's hide button on an auto-discovered app converts it to a
@@ -93,6 +98,16 @@ admin-only `DELETE /api/portal/apps/{subdomain}` and the MCP tool `delete_portal
   returns within ~30 s. To remove one permanently, stop exposing it (drop `eh.portal.enable` /
   `eh.portal.*` labels or stop the container) or **hide** it instead. Only manually-added apps
   (external links and API/MCP-created rows whose container is not exposing a portal) stay deleted.
+* **Internal ephemeral containers are excluded and vanished auto-discovered apps are pruned.**
+  `SelfUpdateService.BuildUpdaterConfig` labels detached self-update containers
+  (`eh-dockmanager-updater-*`) with `eh.portal.enable=false` and
+  `eh.dockmanager.internal=self-updater`. `PortalSelf.IsInternalEphemeralContainer` also filters out
+  `eh-dockmanager-updater-*`, `*__old_*` pre-cutover backup renames, and any `eh.dockmanager.internal`
+  container in both `PortalDiscoveryService.ShouldExpose` and `PortalCandidateService.ForDockerHostAsync`.
+  After each reconcile cycle, `PortalDiscoveryService.ReconcileAsync` prunes stale
+  `AutoDiscovered && !Manual` portal rows whose container vanished on a successfully reconciled host
+  (or matches an internal ephemeral updater name), so lingering updater tiles clean themselves up
+  automatically.
 
 # Ordering apps
 
@@ -107,7 +122,7 @@ Order is data-driven by `PortalApp.SortOrder`; `GetPortalAppsAsync` returns
   `POST /api/portal/apps/reorder`. When more than one category exists, category filter chips (`All`
   plus each category) let users narrow the grid, `/` focuses the search input, and **More info**
   includes a one-click **Copy URL** button.
-* The client groups tiles by `category` and lists categories **alphabetically** as collapsible groups (persisted in `ehdm.portal.collapsedGroups`); the order
+* The client groups tiles by `category` and lists categories **alphabetically** as collapsible groups (persisted in `ehdm.portal.collapsedGroups` alongside the collapsible **App Portal** header controls in `ehdm.portal.controlsOpen`); the order
   inside a category is the stored `SortOrder`.
 * `PortalProxyLogService` ([`YarpPortalProxy.cs`](../../src/eh.DockManager.Server/Portal/YarpPortalProxy.cs)) records up to 250 recent reverse-proxy requests per app in memory inside `ServerlessWakeMiddleware`, exposed to admins via `GET`/`DELETE /api/portal/apps/{subdomain}/logs` and a **Proxy logs** modal on each Portal card.
 * `PortalAppIconService` ([`YarpPortalProxy.cs`](../../src/eh.DockManager.Server/Portal/YarpPortalProxy.cs)) serves `GET /api/portal/apps/{subdomain}/icon` (enforcing per-app `PortalAuthMode` and caching hits for 10 minutes), fetching `/favicon.ico` or `<link rel="icon">` from the app's resolved YARP proxy upstream (`TargetScheme`, `TargetPort`, `ExternalUrl`, `ExpectedHost`, `IgnoreSslErrors`), so `PortalCard` defaults to the app's proxy target icon when `Icon` is blank and falls back to the initial letter on 404/error.

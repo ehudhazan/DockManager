@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
 import type { RecommendationItem, ViewKey } from '../types';
-import { classNames } from '../ui';
+import { classNames, usePersistentState } from '../ui';
 
 const SEVERITY_STYLE: Record<string, string> = {
   critical: 'border-red-900/60 bg-red-950/40 text-red-200',
@@ -26,7 +26,7 @@ export function RecommendationsBar({
 }) {
   const [items, setItems] = useState<RecommendationItem[]>([]);
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = usePersistentState<boolean>(`ehdm.recommendations.collapsed.${view}`, false);
 
   const load = useCallback(async () => {
     try {

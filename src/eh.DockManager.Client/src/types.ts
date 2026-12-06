@@ -44,6 +44,8 @@ export interface PortalApp {
   disableOpen?: boolean;
   manual: boolean;
   autoDiscovered: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
   /** True when this is DockManager's own catalogue entry (its own container). */
   self?: boolean;
   url?: string;

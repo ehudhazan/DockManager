@@ -1287,16 +1287,21 @@ public sealed class SqliteWalStore
 
     public async Task<long> UpsertPortalAppAsync(PortalApp a, CancellationToken ct = default)
     {
+        if (a.CreatedAt == default) a.CreatedAt = DateTimeOffset.UtcNow;
         a.UpdatedAt = DateTimeOffset.UtcNow;
         if (a.Id > 0)
         {
             var byId = await QuerySingleAsync("SELECT * FROM PortalApps WHERE Id=$id", MapPortalApp, ct,
                 ("$id", a.Id)).ConfigureAwait(false);
-            if (byId is not null && !string.Equals(byId.Subdomain, a.Subdomain, StringComparison.OrdinalIgnoreCase))
+            if (byId is not null)
             {
-                var targetExists = await GetPortalAppBySubdomainAsync(a.Subdomain, ct).ConfigureAwait(false);
-                if (targetExists is null)
-                    await ExecAsync("DELETE FROM PortalApps WHERE Id=$id", ct, ("$id", a.Id)).ConfigureAwait(false);
+                a.CreatedAt = byId.CreatedAt;
+                if (!string.Equals(byId.Subdomain, a.Subdomain, StringComparison.OrdinalIgnoreCase))
+                {
+                    var targetExists = await GetPortalAppBySubdomainAsync(a.Subdomain, ct).ConfigureAwait(false);
+                    if (targetExists is null)
+                        await ExecAsync("DELETE FROM PortalApps WHERE Id=$id", ct, ("$id", a.Id)).ConfigureAwait(false);
+                }
             }
         }
         await ExecAsync(

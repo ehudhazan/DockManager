@@ -3149,6 +3149,322 @@ try
         await store.DeletePortalAppAsync("test55-renamed");
     });
 
+    // 56. Auto stack update & deploy behavior when Vault is sealed
+    await TestAsync("56. Sealed Vault stack auto-update: materialized Tier 1/3 reuse, non-destructive deferral & AuditLogEnricher", async () =>
+    {
+        var dir56 = Path.Combine(tempRoot, "t56");
+        Directory.CreateDirectory(dir56);
+        var stacksDir56 = Path.Combine(dir56, "stacks");
+        Directory.CreateDirectory(stacksDir56);
+        var secretsDir56 = Path.Combine(dir56, "secrets");
+        Directory.CreateDirectory(secretsDir56);
+
+        var prevStacksDir = Environment.GetEnvironmentVariable("EHDM_STACKS_DIR");
+        var prevSecretsDir = Environment.GetEnvironmentVariable("EHDM_SECRETS_DIR");
+        var prevHostSecretsDir = Environment.GetEnvironmentVariable("EHDM_HOST_SECRETS_DIR");
+        Environment.SetEnvironmentVariable("EHDM_STACKS_DIR", stacksDir56);
+        Environment.SetEnvironmentVariable("EHDM_SECRETS_DIR", secretsDir56);
+        Environment.SetEnvironmentVariable("EHDM_HOST_SECRETS_DIR", secretsDir56);
+
+        // Start a minimal in-process fake Docker HTTP server on loopback
+        using var dockerListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        dockerListener.Start();
+        var dockerPort = ((System.Net.IPEndPoint)dockerListener.LocalEndpoint).Port;
+        var dockerCalls = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var createdPayloads = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var serverCts = new CancellationTokenSource();
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try { tcp = await dockerListener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var ns = tcp.GetStream())
+                    {
+                        using var reader = new StreamReader(ns, Encoding.ASCII, leaveOpen: true);
+                        var reqLine = await reader.ReadLineAsync().ConfigureAwait(false);
+                        if (string.IsNullOrEmpty(reqLine)) return;
+                        var parts = reqLine.Split(' ');
+                        var method = parts.Length > 0 ? parts[0] : "GET";
+                        var rawTarget = parts.Length > 1 ? parts[1] : "/";
+                        var contentLen = 0;
+                        string? hdr;
+                        while (!string.IsNullOrEmpty(hdr = await reader.ReadLineAsync().ConfigureAwait(false)))
+                        {
+                            if (hdr.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                                && int.TryParse(hdr["Content-Length:".Length..].Trim(), out var cl))
+                                contentLen = cl;
+                        }
+                        var body = string.Empty;
+                        if (contentLen > 0)
+                        {
+                            var buf = new char[contentLen];
+                            var read = 0;
+                            while (read < contentLen)
+                            {
+                                var n = await reader.ReadAsync(buf, read, contentLen - read).ConfigureAwait(false);
+                                if (n <= 0) break;
+                                read += n;
+                            }
+                            body = new string(buf, 0, read);
+                        }
+
+                        var pathOnly = rawTarget.Split('?')[0];
+                        dockerCalls.Enqueue($"{method} {pathOnly}");
+
+                        string respJson;
+                        int statusCode = 200;
+                        if (method == "GET" && pathOnly.EndsWith("/containers/json", StringComparison.Ordinal))
+                        {
+                            respJson = """
+                            [
+                              {"Id":"cid-legacy-1","Names":["/sealed-legacy-app"],"Image":"alpine:latest","ImageID":"sha256:old111111111","State":"running","Labels":{"com.docker.compose.project":"sealed-legacy","com.docker.compose.service":"app"}},
+                              {"Id":"cid-tier1-1","Names":["/sealed-tier1-app"],"Image":"alpine:latest","ImageID":"sha256:old111111111","State":"running","Labels":{"com.docker.compose.project":"sealed-tier1","com.docker.compose.service":"app"}}
+                            ]
+                            """;
+                        }
+                        else if (method == "POST" && pathOnly.EndsWith("/images/create", StringComparison.Ordinal))
+                        {
+                            respJson = "{\"status\":\"Pull complete\"}\n";
+                        }
+                        else if (method == "GET" && pathOnly.Contains("/images/", StringComparison.Ordinal) && pathOnly.EndsWith("/json", StringComparison.Ordinal))
+                        {
+                            respJson = """{"Id":"sha256:new222222222","Config":{"Entrypoint":null,"Cmd":["/bin/sh","-c","sleep 60"]}}""";
+                        }
+                        else if (method == "GET" && pathOnly.Contains("/containers/", StringComparison.Ordinal) && pathOnly.EndsWith("/json", StringComparison.Ordinal))
+                        {
+                            respJson = """{"Id":"cid-1","Image":"sha256:old111111111","State":{"Running":true,"Status":"running"},"Config":{"Labels":{"eh.dockmanager.config_hash":"oldhash"}},"HostConfig":{"Binds":[]},"Mounts":[]}""";
+                        }
+                        else if (method == "POST" && pathOnly.EndsWith("/containers/create", StringComparison.Ordinal))
+                        {
+                            var qIdx = rawTarget.IndexOf("name=", StringComparison.Ordinal);
+                            var cname = qIdx >= 0 ? Uri.UnescapeDataString(rawTarget[(qIdx + 5)..].Split('&')[0]) : "unknown";
+                            createdPayloads[cname] = body;
+                            statusCode = 201;
+                            respJson = """{"Id":"cid-new-1"}""";
+                        }
+                        else if (method == "POST" && pathOnly.EndsWith("/start", StringComparison.Ordinal))
+                        {
+                            statusCode = 204;
+                            respJson = string.Empty;
+                        }
+                        else if (method == "POST" && pathOnly.EndsWith("/stop", StringComparison.Ordinal))
+                        {
+                            statusCode = 204;
+                            respJson = string.Empty;
+                        }
+                        else if (method == "DELETE" && pathOnly.Contains("/containers/", StringComparison.Ordinal))
+                        {
+                            statusCode = 204;
+                            respJson = string.Empty;
+                        }
+                        else
+                        {
+                            respJson = "{}";
+                        }
+
+                        var respBytes = Encoding.UTF8.GetBytes(respJson);
+                        var statusText = statusCode switch { 201 => "Created", 204 => "No Content", _ => "OK" };
+                        var headerText = $"HTTP/1.1 {statusCode} {statusText}\r\nContent-Type: application/json\r\nContent-Length: {respBytes.Length}\r\nConnection: close\r\n\r\n";
+                        var headerBytes = Encoding.ASCII.GetBytes(headerText);
+                        await ns.WriteAsync(headerBytes).ConfigureAwait(false);
+                        if (respBytes.Length > 0)
+                            await ns.WriteAsync(respBytes).ConfigureAwait(false);
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var store56 = new SqliteWalStore(Path.Combine(dir56, "t56.db"));
+            await store56.InitializeAsync();
+            var crypto56 = new CryptoVault(Path.Combine(dir56, "t56.key"));
+            var vaultCrypto56 = new VaultCryptoService(crypto56);
+            var certs56 = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(dir56, "certs"), null, crypto56);
+            var mat56 = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+            mat56.SetHostMounts(Array.Empty<ContainerHostMount>(), inContainerOverride: false);
+            var docker56 = new DockerClientFactory(store56, crypto56, certs56, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+            var notifier56 = new WebhookNotifier(store56, null!, crypto56, NullLogger<WebhookNotifier>.Instance);
+            var vaultSvc56 = new VaultService(store56, vaultCrypto56, certs56, mat56, docker56, notifier56, loggerFactory.CreateLogger<VaultService>());
+            await vaultSvc56.InitializeAsync();
+
+            var parser56 = new ComposeParser();
+            var compose56 = new ComposeStackService(store56, docker56, crypto56, parser56, loggerFactory.CreateLogger<ComposeStackService>(), vaultSvc56);
+
+            var fakeHostId = await store56.UpsertDockerHostAsync(new DockerHost
+            {
+                Name = "fake-local",
+                Kind = DockerHostKind.HttpsMutualTls,
+                Endpoint = $"http://127.0.0.1:{dockerPort}"
+            });
+
+            // 1) Materialize Tier-1 + Tier-3 + custom path secrets while unsealed (matching MaterializeServiceForDeployAsync naming)
+            mat56.MaterializeService("sealed-tier1", "app",
+                new List<MaterializedSecretFile>
+                {
+                    new("db_pass", "s3cr3t-value", "0444"),
+                    new("key.pem", "key-data", "0444", CustomContainerPath: "/etc/app/key.pem")
+                },
+                new List<EnvBridgeMapping> { new("DB_PASS", "db_pass") });
+
+            // 2) Seal the Vault
+            vaultCrypto56.Seal();
+            Assert(vaultSvc56.IsSealed, "Vault must be sealed");
+
+            // 2a) TryReuseExistingServiceMaterialization succeeds for matching files & bridge
+            var reused = mat56.TryReuseExistingServiceMaterialization("sealed-tier1", "app",
+                new List<(string, string?)> { ("db_pass", null), ("key.pem", "/etc/app/key.pem") },
+                new List<EnvBridgeMapping> { new("DB_PASS", "db_pass") });
+            Assert(reused is not null, "Materialized Tier 1/3 files must be reusable while Vault is sealed");
+            Assert(reused!.BindSpecs.Any(b => b.EndsWith(":/run/secrets:ro", StringComparison.Ordinal)), "Must include /run/secrets:ro bind");
+            Assert(reused.BindSpecs.Any(b => b.EndsWith(":/etc/app/key.pem:ro", StringComparison.Ordinal)), "Must include custom path bind");
+
+            // 2b) Missing secret or mismatched bridge mapping returns null
+            var missingSecret = mat56.TryReuseExistingServiceMaterialization("sealed-tier1", "app",
+                new List<(string, string?)> { ("db_pass", null), ("nonexistent", null) },
+                new List<EnvBridgeMapping> { new("DB_PASS", "db_pass") });
+            Assert(missingSecret is null, "Missing secret file must prevent sealed reuse");
+
+            var mismatchedBridge = mat56.TryReuseExistingServiceMaterialization("sealed-tier1", "app",
+                new List<(string, string?)> { ("db_pass", null) },
+                new List<EnvBridgeMapping> { new("OTHER_VAR", "db_pass") });
+            Assert(mismatchedBridge is null, "Mismatched bridge mapping must prevent sealed reuse");
+
+            // 3) Save stacks for unit + end-to-end sealed checks
+            var legacyYaml = """
+                services:
+                  app:
+                    image: alpine:latest
+                    environment:
+                      API_KEY: "${VAULT:API_KEY}"
+                """;
+            await compose56.SaveAsync("sealed-legacy", legacyYaml, CancellationToken.None, ActorKind.WebUi, "admin");
+            var legacyMeta = await store56.GetStackAsync("sealed-legacy") ?? new StackMeta { Name = "sealed-legacy" };
+            legacyMeta.State = StackState.Running;
+            await store56.UpsertStackAsync(legacyMeta);
+
+            var tier1Yaml = """
+                services:
+                  app:
+                    image: alpine:latest
+                    x-vault-env-bridge: "DB_PASS=db_pass"
+                    secrets:
+                      - db_pass
+                      - source: tls_key
+                        target: /etc/app/key.pem
+                secrets:
+                  db_pass:
+                    x-vault: db_pass
+                  tls_key:
+                    x-vault: tls_key
+                """;
+            await compose56.SaveAsync("sealed-tier1", tier1Yaml, CancellationToken.None, ActorKind.WebUi, "admin");
+
+            var tier2Doc = parser56.Parse("""
+                services:
+                  app:
+                    image: alpine:latest
+                    x-vault-pull: mtls
+                    secrets:
+                      - db_pass
+                secrets:
+                  db_pass:
+                    x-vault: db_pass
+                """, "sealed-tier2");
+            var fileOnlyDoc = parser56.Parse("""
+                services:
+                  app:
+                    image: alpine:latest
+                    secrets:
+                      - local_cfg
+                secrets:
+                  local_cfg:
+                    file: ./local.cfg
+                """, "sealed-fileonly");
+
+            var legacyDoc = await compose56.LoadAsync("sealed-legacy");
+            var tier1Doc = await compose56.LoadAsync("sealed-tier1");
+            Assert(compose56.ServiceUsesLegacyVaultEnv(legacyDoc.Services["app"], "sealed-legacy"), "Must detect ${VAULT:...} env var");
+            Assert(!compose56.CanServiceRecreateWhileSealed(legacyDoc, legacyDoc.Services["app"], isRemoteAgent: false), "Legacy ${VAULT:...} cannot recreate while sealed");
+            Assert(!compose56.CanServiceRecreateWhileSealed(tier2Doc, tier2Doc.Services["app"], isRemoteAgent: false), "Tier-2 pull auth cannot recreate while sealed");
+            Assert(compose56.CanServiceRecreateWhileSealed(fileOnlyDoc, fileOnlyDoc.Services["app"], isRemoteAgent: false), "Plain file: compose secret must work while sealed");
+            Assert(compose56.CanServiceRecreateWhileSealed(tier1Doc, tier1Doc.Services["app"], isRemoteAgent: false), "Materialized local Tier 1/3 must be recreatable while sealed");
+            Assert(!compose56.CanServiceRecreateWhileSealed(tier1Doc, tier1Doc.Services["app"], isRemoteAgent: true), "Remote agent Tier 1/3 cannot be verified locally while sealed");
+
+            // 4) Scheduled auto-update on blocked stack defers cleanly WITHOUT stopping/removing running container
+            var autoRes = await compose56.AutoUpdateAsync("sealed-legacy", CancellationToken.None, fakeHostId, ActorKind.Updater, "auto-update");
+            Assert(autoRes.Success, $"Scheduled auto-update deferral should succeed cleanly, got error: {autoRes.Error}");
+            Assert(autoRes.Deferred, "Scheduled auto-update must mark Deferred=true");
+            Assert(autoRes.UpdateAvailable == true, "UpdateAvailable must stay true when deferred");
+            Assert(autoRes.Recreated.Count == 0, "Deferred update must not recreate containers");
+            Assert(!dockerCalls.Any(c => c.StartsWith("DELETE /", StringComparison.Ordinal) || c.EndsWith("/stop", StringComparison.Ordinal)),
+                $"Deferred update must NEVER stop or delete containers; calls: [{string.Join(", ", dockerCalls)}]");
+
+            var legacyMetaAfter = await store56.GetStackAsync("sealed-legacy");
+            Assert(legacyMetaAfter is not null && legacyMetaAfter.State == StackState.Running,
+                $"Stack state must remain Running after sealed deferral, got {legacyMetaAfter?.State}");
+            Assert(legacyMetaAfter!.LastUpdateFound == true, "LastUpdateFound must remain true");
+
+            var hist56 = await store56.QueryUpdateHistoryAsync("stack", "sealed-legacy", null, 10);
+            Assert(hist56.Any(h => h.Outcome == "deferred" && h.Success), "UpdateHistory must record deferred outcome");
+
+            // 5) Manual WebUI update & DeployAsync on blocked stack fail cleanly WITHOUT destroying running container
+            var manualRes = await compose56.AutoUpdateAsync("sealed-legacy", CancellationToken.None, fakeHostId, ActorKind.WebUi, "admin");
+            Assert(!manualRes.Success && manualRes.Deferred, "Manual update on sealed-blocked stack must return Success=false, Deferred=true");
+            var deployBlocked = await compose56.DeployAsync("sealed-legacy", ActorKind.WebUi, "admin", forceRecreate: true, hostId: fakeHostId);
+            Assert(!deployBlocked.Success, "DeployAsync on sealed-blocked stack must fail");
+            Assert(!dockerCalls.Any(c => c.StartsWith("DELETE /", StringComparison.Ordinal) || c.EndsWith("/stop", StringComparison.Ordinal)),
+                $"Blocked DeployAsync/manual update must NEVER stop or delete running containers; calls: [{string.Join(", ", dockerCalls)}]");
+            var legacyMetaAfterDeploy = await store56.GetStackAsync("sealed-legacy");
+            Assert(legacyMetaAfterDeploy!.State == StackState.Running,
+                $"Blocked DeployAsync with 0 recreated containers must not flip stack to Degraded, got {legacyMetaAfterDeploy.State}");
+
+            // 6) DeployAsync on materialized Tier 1/3 stack SUCCEEDS while Vault is sealed!
+            var tier1Deploy = await compose56.DeployAsync("sealed-tier1", ActorKind.Updater, "auto-update", forceRecreate: false, hostId: fakeHostId);
+            Assert(tier1Deploy.Success, $"Materialized Tier 1/3 deploy while sealed must succeed, got error: {tier1Deploy.Error}");
+            Assert(tier1Deploy.Recreated.Contains("sealed-tier1-app"), "Materialized Tier 1/3 container must be recreated");
+            Assert(createdPayloads.TryGetValue("sealed-tier1-app", out var tier1Body)
+                && tier1Body.Contains(":/run/secrets:ro", StringComparison.Ordinal)
+                && tier1Body.Contains("/run/secrets/.vault-exec.sh", StringComparison.Ordinal),
+                "Recreated Tier 1/3 container must preserve /run/secrets bind and .vault-exec.sh entrypoint");
+
+            // 7) AuditLogEnricher handles stack.update.deferred
+            var enrichedDeferred = AuditLogEnricher.Enrich(new AuditLog
+            {
+                Actor = ActorKind.Updater,
+                ActorDetail = "auto-update",
+                Action = "stack.update.deferred",
+                Target = "sealed-legacy",
+                Detail = "Update deferred while Vault is sealed",
+                Success = true,
+                Timestamp = DateTimeOffset.UtcNow
+            });
+            Assert(enrichedDeferred.Category == "Updates & Rollbacks", $"Expected Updates & Rollbacks category, got {enrichedDeferred.Category}");
+            Assert(enrichedDeferred.Title == "Stack update deferred (Vault sealed)", $"Unexpected title: {enrichedDeferred.Title}");
+
+            // 8) After wiping tmpfs (simulating reboot), Tier 1/3 can no longer recreate while sealed
+            mat56.WipeService("sealed-tier1", "app");
+            Assert(!compose56.CanServiceRecreateWhileSealed(tier1Doc, tier1Doc.Services["app"], isRemoteAgent: false),
+                "Wiped/post-reboot Tier 1/3 service must not recreate while sealed");
+        }
+        finally
+        {
+            serverCts.Cancel();
+            dockerListener.Stop();
+            try { await serverTask.ConfigureAwait(false); } catch { }
+            Environment.SetEnvironmentVariable("EHDM_STACKS_DIR", prevStacksDir);
+            Environment.SetEnvironmentVariable("EHDM_SECRETS_DIR", prevSecretsDir);
+            Environment.SetEnvironmentVariable("EHDM_HOST_SECRETS_DIR", prevHostSecretsDir);
+        }
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

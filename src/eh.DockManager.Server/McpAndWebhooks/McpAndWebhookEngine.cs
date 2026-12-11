@@ -642,7 +642,7 @@ public sealed class McpServer
                     case "restart": await _compose.RestartStackAsync(name, ActorKind.Mcp, ct, requestedHostId).ConfigureAwait(false); break;
                     case "down": await _compose.DownStackAsync(name, ActorKind.Mcp, ct, requestedHostId).ConfigureAwait(false); break;
                     case "update":
-                        var updated = await _compose.AutoUpdateAsync(name, ct, requestedHostId).ConfigureAwait(false);
+                        var updated = await _compose.AutoUpdateAsync(name, ct, requestedHostId, ActorKind.Mcp, key.Name).ConfigureAwait(false);
                         await Audit("stack.update", name, null, updated.Success);
                         return TextResult(idNode, JsonSerializer.Serialize(updated), !updated.Success);
                     default: return Error(idNode, -32602, $"Unknown stack action '{actionName}'.");

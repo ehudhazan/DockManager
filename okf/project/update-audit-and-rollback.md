@@ -4,7 +4,7 @@ title: Update lifecycle, rollback retention, and self-explained audit logging
 description: How DockManager tracks exact update check, apply, rollback, and old-image deletion timestamps across Compose stacks and self-updates, retains rollback snapshots, and records self-explained searchable audit logs.
 tags: [updates, rollback, audit, logging, stacks, self-update, compliance]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
+generated: { by: opencode/antigravity, at: 2026-12-11T15:05:30Z }
 sources:
   - id: domain-models
     resource: ../../src/eh.DockManager.Server/Models/DomainModels.cs
@@ -40,9 +40,14 @@ exact lifecycle metadata and append structured `UpdateHistoryEntry` records to S
   and which snapshots remain retained for rollback.
 
 On the client, [`UpdateTimeline.tsx`](../../src/eh.DockManager.Client/src/components/UpdateTimeline.tsx)
-surfaces these exact timestamps and outcomes (`Updated`, `Update available`, `Rolled back`,
-`Cleaned up`, `Up to date`, `Failed`) in Stacks (`#stacks`), Self-Update (`#updates`), and the
-**Updates & Rollbacks** tab of Activity Logs (`#audit`).
+surfaces these exact timestamps and outcomes (`Updated`, `Update available`, `Deferred (Vault sealed)`,
+`Rolled back`, `Cleaned up`, `Up to date`, `Failed`) in Stacks (`#stacks`), Self-Update (`#updates`), and the
+**Updates & Rollbacks** tab of Activity Logs (`#audit`). When the Secret Vault is sealed,
+`ComposeStackService.AutoUpdateAsync` reuses already-materialized local Tier 1/3 secret mounts where
+safe, and cleanly defers (`Outcome = "deferred"`, `stack.update.deferred`) stacks whose updated
+services require an unsealed Vault without stopping running containers or flipping the stack to
+`Degraded`; `StackAutoUpdateWorker` tracks deferred stacks and retries them automatically once the
+Vault is unsealed.
 
 # Superseded container cleanup & rollback snapshot retention
 

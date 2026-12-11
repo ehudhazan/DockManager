@@ -72,6 +72,7 @@ public static class AuditLogEnricher
     {
         ["stack.update.check"] = ("Stack update check", "Checked stack images for newer registry digests"),
         ["stack.update.apply"] = ("Stack auto-update applied", "Pulled newer images and recreated affected stack containers"),
+        ["stack.update.deferred"] = ("Stack update deferred (Vault sealed)", "Deferred stack image update while the Secret Vault is sealed"),
         ["stack.update.rollback"] = ("Stack rollback", "Rolled stack services back to a previous retained image"),
         ["stack.image.prune"] = ("Stack old image cleanup", "Evaluated and pruned old stack images beyond the rollback retention limit"),
         ["stack.deploy"] = ("Stack deploy", "Deployed or updated stack services from compose definition"),

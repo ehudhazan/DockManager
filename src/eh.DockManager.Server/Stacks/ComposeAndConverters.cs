@@ -1,4 +1,5 @@
 // File: src/eh.DockManager.Server/Stacks/ComposeAndConverters.cs
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -634,7 +635,8 @@ public sealed record StackDeployResult(
     bool? PreviousImageDeleted = null,
     DateTimeOffset? PreviousImageDeletedAt = null,
     List<string>? DeletedImages = null,
-    List<string>? KeptRollbackImages = null);
+    List<string>? KeptRollbackImages = null,
+    bool Deferred = false);
 
 public sealed record StackServiceUpdateCheck(
     string ServiceName,
@@ -1045,6 +1047,8 @@ public sealed class ComposeStackService
             var match = Regex.Match(value, @"^\$\{VAULT:([A-Za-z0-9_\-.]+)\}$");
             if (match.Success)
             {
+                if (_vaultService is not null && _vaultService.IsSealed)
+                    throw new VaultSealedException("Vault is sealed. Unseal the Vault before deploying services that reference ${VAULT:...} secrets.");
                 result[key] = await GetSecretAsync(match.Groups[1].Value, ct, ownerStack).ConfigureAwait(false)
                               ?? throw new InvalidOperationException($"Vault secret '{match.Groups[1].Value}' is missing.");
             }
@@ -1199,6 +1203,7 @@ public sealed class ComposeStackService
         {
             var stackContainers = await ListStackContainersAsync(client, name, ct).ConfigureAwait(false);
             var handledIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var isRemoteAgent = client.Host.Kind == DockerHostKind.AgentMtls;
 
             foreach (var service in doc.Services.Values)
             {
@@ -1206,7 +1211,6 @@ public sealed class ComposeStackService
                     continue;
 
                 var containerName = service.ContainerName ?? $"{name}-{service.Name}";
-                var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
 
                 string? imageId = null;
                 List<string>? imageEntrypoint = null;
@@ -1249,6 +1253,7 @@ public sealed class ComposeStackService
                     || (matchingContainers.Count == 1 && !string.Equals(matchingContainers[0].Name, containerName, StringComparison.OrdinalIgnoreCase));
 
                 bool needsRecreate = forceRecreate || hasExtraOrRenamed;
+                string? currentImageId = null;
                 if (exists)
                 {
                     var previousHash = existing.RootElement.TryGetProperty("Config", out var cfg)
@@ -1257,15 +1262,25 @@ public sealed class ComposeStackService
                             ? h.GetString() : null;
                     if (previousHash != configHash) needsRecreate = true;
 
-                    var currentImageId = existing.RootElement.TryGetProperty("Image", out var img)
+                    currentImageId = existing.RootElement.TryGetProperty("Image", out var img)
                         ? img.GetString() : null;
                     if (imageId is not null && currentImageId is not null && !string.Equals(currentImageId, imageId))
                         needsRecreate = true;
 
                     if (!needsRecreate)
                     {
+                        var isAlreadyRunning = existing.RootElement.TryGetProperty("State", out var stEl)
+                            && stEl.ValueKind == JsonValueKind.Object
+                            && stEl.TryGetProperty("Running", out var runEl)
+                            && runEl.ValueKind == JsonValueKind.True;
+                        if (isAlreadyRunning && _vaultService is not null && _vaultService.IsSealed)
+                        {
+                            started.Add(containerName);
+                            continue;
+                        }
+
                         await PrepareServiceVaultSecretsAsync(doc, service, containerName, hostId,
-                            imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: false, ct).ConfigureAwait(false);
+                            imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: false, isRemoteAgent, ct).ConfigureAwait(false);
                         if (ExistingContainerMatchesVaultRuntime(existing.RootElement, service))
                         {
                             await client.StartContainerAsync(containerName, ct).ConfigureAwait(false);
@@ -1277,34 +1292,40 @@ public sealed class ComposeStackService
                             containerName);
                         needsRecreate = true;
                     }
-
-                    if (needsRecreate)
-                    {
-                        if (!string.IsNullOrWhiteSpace(currentImageId)
-                            && (imageId is null || !string.Equals(currentImageId, imageId, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            await _store.SaveSnapshotAsync(new ContainerImageSnapshot
-                            {
-                                StackName = name,
-                                ContainerName = containerName,
-                                Image = service.Image ?? "",
-                                ImageId = imageId ?? currentImageId,
-                                PreviousImageId = currentImageId,
-                                ImageTag = service.Image,
-                                CapturedAt = DateTimeOffset.UtcNow
-                            }, ct).ConfigureAwait(false);
-                        }
-                        if (matchingContainers.Count > 0)
-                            await RemoveContainersCleanlyAsync(client, matchingContainers, ct).ConfigureAwait(false);
-                        else
-                        {
-                            await client.StopContainerAsync(containerName, 10, ct).ConfigureAwait(false);
-                            await client.RemoveContainerAsync(containerName, true, false, ct).ConfigureAwait(false);
-                        }
-                        recreated.Add(containerName);
-                    }
                 }
-                else if (matchingContainers.Count > 0)
+
+                // Resolve environment and Vault runtime BEFORE stopping or removing any running container,
+                // so a sealed Vault or missing secret never leaves a previously running service deleted/down.
+                var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
+                await PrepareServiceVaultSecretsAsync(doc, service, containerName, hostId,
+                    imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: true, isRemoteAgent, ct).ConfigureAwait(false);
+
+                if (exists && needsRecreate)
+                {
+                    if (!string.IsNullOrWhiteSpace(currentImageId)
+                        && (imageId is null || !string.Equals(currentImageId, imageId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        await _store.SaveSnapshotAsync(new ContainerImageSnapshot
+                        {
+                            StackName = name,
+                            ContainerName = containerName,
+                            Image = service.Image ?? "",
+                            ImageId = imageId ?? currentImageId,
+                            PreviousImageId = currentImageId,
+                            ImageTag = service.Image,
+                            CapturedAt = DateTimeOffset.UtcNow
+                        }, ct).ConfigureAwait(false);
+                    }
+                    if (matchingContainers.Count > 0)
+                        await RemoveContainersCleanlyAsync(client, matchingContainers, ct).ConfigureAwait(false);
+                    else
+                    {
+                        await client.StopContainerAsync(containerName, 10, ct).ConfigureAwait(false);
+                        await client.RemoveContainerAsync(containerName, true, false, ct).ConfigureAwait(false);
+                    }
+                    recreated.Add(containerName);
+                }
+                else if (!exists && matchingContainers.Count > 0)
                 {
                     var prev = matchingContainers.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m.ImageId));
                     if (prev?.ImageId is not null && !string.Equals(prev.ImageId, imageId, StringComparison.OrdinalIgnoreCase))
@@ -1323,9 +1344,6 @@ public sealed class ComposeStackService
                     await RemoveContainersCleanlyAsync(client, matchingContainers, ct).ConfigureAwait(false);
                     recreated.Add(containerName);
                 }
-
-                await PrepareServiceVaultSecretsAsync(doc, service, containerName, hostId,
-                    imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: true, ct).ConfigureAwait(false);
 
                 var createConfig = BuildCreateConfig(name, service, environment, configHash, actor, actorDetail);
                 await client.CreateContainerAsync(containerName, createConfig, ct).ConfigureAwait(false);
@@ -1358,6 +1376,17 @@ public sealed class ComposeStackService
             }, ct).ConfigureAwait(false);
 
             return new StackDeployResult(true, name, configHash, recreated, started, null, warnings.Count > 0 ? warnings : null);
+        }
+        catch (VaultSealedException ex)
+        {
+            if (recreated.Count > 0)
+            {
+                meta.State = StackState.Degraded;
+                meta.LastError = ex.Message;
+                await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
+            }
+            _log.LogWarning("Deploying stack {Stack} blocked because Vault is sealed: {Message}", name, ex.Message);
+            return new StackDeployResult(false, name, configHash, recreated, started, ex.Message, warnings.Count > 0 ? warnings : null);
         }
         catch (Exception ex)
         {
@@ -1646,6 +1675,179 @@ public sealed class ComposeStackService
         return (ReadArray("Entrypoint"), ReadArray("Cmd"));
     }
 
+    private static readonly Regex LegacyVaultEnvRegex = new(@"^\$\{VAULT:([A-Za-z0-9_\-.]+)\}$", RegexOptions.Compiled);
+
+    internal bool ServiceUsesLegacyVaultEnv(ComposeService service, string stackName)
+    {
+        foreach (var value in service.Environment.Values)
+        {
+            if (LegacyVaultEnvRegex.IsMatch(value))
+                return true;
+        }
+        if (service.EnvFiles.Count == 0) return false;
+        var ownerStack = !string.IsNullOrWhiteSpace(stackName) ? stackName : service.Name;
+        var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(StackDirectory(ownerStack)));
+        var dirPrefix = dir + Path.DirectorySeparatorChar;
+        foreach (var file in service.EnvFiles)
+        {
+            if (string.IsNullOrWhiteSpace(file) || Path.IsPathRooted(file)) continue;
+            var path = Path.GetFullPath(Path.Combine(dir, file));
+            if (!path.StartsWith(dirPrefix, StringComparison.Ordinal) || !File.Exists(path)) continue;
+            try
+            {
+                foreach (var line in File.ReadLines(path))
+                {
+                    var trimmed = line.Trim();
+                    if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
+                    var idx = trimmed.IndexOf('=');
+                    if (idx > 0 && LegacyVaultEnvRegex.IsMatch(trimmed[(idx + 1)..]))
+                        return true;
+                }
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    private static bool IsPlainFileOnlySecret(ComposeDocument doc, ComposeServiceSecret sec)
+    {
+        return doc.Secrets.TryGetValue(sec.Source, out var topDef)
+            && !string.IsNullOrWhiteSpace(topDef?.File)
+            && string.IsNullOrWhiteSpace(topDef?.VaultRef)
+            && string.IsNullOrWhiteSpace(topDef?.ExternalName);
+    }
+
+    private bool TryBuildSealedVaultRuntime(
+        ComposeDocument doc,
+        ComposeService service,
+        bool isRemoteAgent,
+        out List<string> secretBinds,
+        out List<EnvBridgeMapping> envBridge,
+        out bool usesVaultSecrets)
+    {
+        secretBinds = new List<string>();
+        envBridge = new List<EnvBridgeMapping>();
+        usesVaultSecrets = false;
+
+        var bridgePairs = ParseEnvBridgeMappings(service.VaultEnvBridge, service.Secrets);
+        var effectiveSecrets = service.Secrets.Select(s => s).ToList();
+        foreach (var (_, secName) in bridgePairs)
+        {
+            if (!effectiveSecrets.Any(s => string.Equals(s.Source, secName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(s.Target, secName, StringComparison.OrdinalIgnoreCase)))
+            {
+                effectiveSecrets.Add(new ComposeServiceSecret { Source = secName });
+            }
+        }
+
+        var expectedFiles = new List<(string TargetFileName, string? CustomContainerPath)>();
+        foreach (var sec in effectiveSecrets)
+        {
+            if (IsPlainFileOnlySecret(doc, sec))
+            {
+                doc.Secrets.TryGetValue(sec.Source, out var topDef);
+                var stackRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(StackDirectory(doc.Name)));
+                var hostFile = Path.GetFullPath(Path.Combine(stackRoot, topDef!.File!));
+                if (hostFile.StartsWith(stackRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                    && File.Exists(hostFile))
+                {
+                    var tgt = string.IsNullOrWhiteSpace(sec.Target)
+                        ? "/run/secrets/" + sec.Source
+                        : sec.Target!.StartsWith('/') ? VaultTmpfsMaterializer.ValidateCustomContainerPath(sec.Target!)
+                        : "/run/secrets/" + sec.Target!;
+                    secretBinds.Add($"{hostFile}:{tgt}:ro");
+                }
+                continue;
+            }
+
+            usesVaultSecrets = true;
+            doc.Secrets.TryGetValue(sec.Source, out var vaultDef);
+            var lookupName = !string.IsNullOrWhiteSpace(vaultDef?.VaultRef) ? vaultDef!.VaultRef!
+                : !string.IsNullOrWhiteSpace(vaultDef?.ExternalName) ? vaultDef!.ExternalName!
+                : sec.Source;
+
+            string targetPath;
+            string? customContainerPath = null;
+            if (string.IsNullOrWhiteSpace(sec.Target))
+                targetPath = "/run/secrets/" + sec.Source;
+            else if (sec.Target!.StartsWith('/'))
+            {
+                targetPath = VaultTmpfsMaterializer.ValidateCustomContainerPath(sec.Target!);
+                if (!targetPath.StartsWith("/run/secrets/", StringComparison.Ordinal))
+                    customContainerPath = targetPath;
+            }
+            else
+                targetPath = "/run/secrets/" + sec.Target!;
+
+            var targetFileName = targetPath.StartsWith("/run/secrets/", StringComparison.Ordinal)
+                ? targetPath["/run/secrets/".Length..]
+                : Path.GetFileName(targetPath);
+
+            expectedFiles.Add((targetFileName, customContainerPath));
+
+            var explicitBridgeEnv = !string.IsNullOrWhiteSpace(sec.EnvVarName)
+                ? sec.EnvVarName
+                : bridgePairs.FirstOrDefault(p =>
+                    string.Equals(p.SecretName, sec.Source, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.SecretName, lookupName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.SecretName, targetFileName, StringComparison.OrdinalIgnoreCase)).EnvVar;
+            if (!string.IsNullOrWhiteSpace(explicitBridgeEnv))
+                envBridge.Add(new EnvBridgeMapping(explicitBridgeEnv!, targetFileName));
+        }
+
+        if (!string.IsNullOrWhiteSpace(service.VaultPullAuth))
+            usesVaultSecrets = true;
+
+        if (!usesVaultSecrets)
+            return true;
+
+        // Tier-2 pull API requires issuing fresh wrapped tokens/leases and calling the unsealed pull endpoint.
+        if (!string.IsNullOrWhiteSpace(service.VaultPullAuth))
+            return false;
+
+        // Remote agent tmpfs cannot be verified locally while sealed.
+        if (isRemoteAgent || _vaultService is null)
+            return false;
+
+        var reused = _vaultService.Materializer.TryReuseExistingServiceMaterialization(
+            doc.Name, service.Name, expectedFiles, envBridge);
+        if (reused is null)
+            return false;
+
+        foreach (var b in reused.BindSpecs)
+        {
+            if (!secretBinds.Contains(b, StringComparer.Ordinal))
+                secretBinds.Add(b);
+        }
+        return true;
+    }
+
+    internal bool CanServiceRecreateWhileSealed(ComposeDocument doc, ComposeService service, bool isRemoteAgent)
+    {
+        if (_vaultService is null || !_vaultService.IsSealed)
+            return true;
+        if (ServiceUsesLegacyVaultEnv(service, doc.Name))
+            return false;
+        return TryBuildSealedVaultRuntime(doc, service, isRemoteAgent, out _, out _, out _);
+    }
+
+    private static void ApplyEnvBridgeEntrypoint(ComposeService service, List<string>? imageEntrypoint, List<string>? imageCmd)
+    {
+        var hasExplicitEntrypoint = service.EntrypointArgs is { Count: > 0 }
+            || !string.IsNullOrWhiteSpace(service.Entrypoint);
+        var origEntry = service.EntrypointArgs is { Count: > 0 } ? service.EntrypointArgs
+            : !string.IsNullOrWhiteSpace(service.Entrypoint) ? ShellSplit(service.Entrypoint!)
+            : imageEntrypoint;
+        var origCmd = service.CommandArgs is { Count: > 0 } ? service.CommandArgs
+            : !string.IsNullOrWhiteSpace(service.Command) ? ShellSplit(service.Command!)
+            : (!hasExplicitEntrypoint ? imageCmd : null);
+        var combined = new List<string>();
+        if (origEntry is not null) combined.AddRange(origEntry);
+        if (origCmd is not null) combined.AddRange(origCmd);
+        service.OverrideEntrypoint = new List<string> { "/bin/sh", "/run/secrets/.vault-exec.sh" };
+        service.OverrideCommand = combined.Count > 0 ? combined : null;
+    }
+
     private async Task PrepareServiceVaultSecretsAsync(
         ComposeDocument doc,
         ComposeService service,
@@ -1656,6 +1858,7 @@ public sealed class ComposeStackService
         ActorKind actor,
         string? actorDetail,
         bool issuePullCredentials,
+        bool isRemoteAgent,
         CancellationToken ct)
     {
         service.ExtraSecretBinds.Clear();
@@ -1674,7 +1877,27 @@ public sealed class ComposeStackService
         }
 
         if (_vaultService.IsSealed)
+        {
+            if (TryBuildSealedVaultRuntime(doc, service, isRemoteAgent, out var sealedBinds, out var sealedEnvBridge, out var usesVault))
+            {
+                foreach (var b in sealedBinds)
+                {
+                    if (!service.ExtraSecretBinds.Contains(b, StringComparer.Ordinal))
+                        service.ExtraSecretBinds.Add(b);
+                }
+                if (sealedEnvBridge.Count > 0)
+                    ApplyEnvBridgeEntrypoint(service, imageEntrypoint, imageCmd);
+                if (usesVault)
+                {
+                    _log.LogInformation(
+                        "Vault is sealed; reusing already-materialized secret files for {Stack}/{Service}.",
+                        doc.Name, service.Name);
+                }
+                return;
+            }
+
             throw new VaultSealedException("Vault is sealed. Unseal the Vault before deploying services that consume Vault secrets.");
+        }
 
         var effectiveSecrets = service.Secrets.Select(s => s).ToList();
         foreach (var (_, secName) in bridgePairs)
@@ -1832,21 +2055,7 @@ public sealed class ComposeStackService
         }
 
         if (envBridge.Count > 0)
-        {
-            var hasExplicitEntrypoint = service.EntrypointArgs is { Count: > 0 }
-                || !string.IsNullOrWhiteSpace(service.Entrypoint);
-            var origEntry = service.EntrypointArgs is { Count: > 0 } ? service.EntrypointArgs
-                : !string.IsNullOrWhiteSpace(service.Entrypoint) ? ShellSplit(service.Entrypoint!)
-                : imageEntrypoint;
-            var origCmd = service.CommandArgs is { Count: > 0 } ? service.CommandArgs
-                : !string.IsNullOrWhiteSpace(service.Command) ? ShellSplit(service.Command!)
-                : (!hasExplicitEntrypoint ? imageCmd : null);
-            var combined = new List<string>();
-            if (origEntry is not null) combined.AddRange(origEntry);
-            if (origCmd is not null) combined.AddRange(origCmd);
-            service.OverrideEntrypoint = new List<string> { "/bin/sh", "/run/secrets/.vault-exec.sh" };
-            service.OverrideCommand = combined.Count > 0 ? combined : null;
-        }
+            ApplyEnvBridgeEntrypoint(service, imageEntrypoint, imageCmd);
     }
 
     internal static bool ExistingContainerMatchesVaultRuntime(JsonElement existingRoot, ComposeService service)
@@ -2323,6 +2532,83 @@ public sealed class ComposeStackService
                 null, CheckedAt: check.CheckedAt, UpdateAvailable: false);
         }
 
+        var changedServices = check.Services.Where(s => s.UpdateAvailable).ToList();
+        var prevImgId = string.Join(", ", changedServices.Select(s => s.CurrentImageId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
+        var newImgId = string.Join(", ", changedServices.Select(s => s.LatestImageId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
+        var imgRefs = string.Join(", ", changedServices.Select(s => s.Image).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
+
+        if (_vaultService is not null && _vaultService.IsSealed)
+        {
+            var doc = await LoadAsync(name, ct).ConfigureAwait(false);
+            var preflightClient = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
+            var isRemoteAgent = preflightClient.Host.Kind == DockerHostKind.AgentMtls;
+            var blockedServices = changedServices
+                .Where(cs => doc.Services.TryGetValue(cs.ServiceName, out var svc)
+                    && !CanServiceRecreateWhileSealed(doc, svc, isRemoteAgent))
+                .Select(cs => cs.ServiceName)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (blockedServices.Count > 0)
+            {
+                var blockedList = string.Join(", ", blockedServices);
+                var nowUtc = DateTimeOffset.UtcNow;
+                var isScheduled = actor == ActorKind.Updater;
+                var detailMsg = isScheduled
+                    ? $"Update deferred while Vault is sealed; service(s) [{blockedList}] require an unsealed Vault to recreate. Unseal the Vault to apply the pending update."
+                    : $"Vault is sealed. Unseal the Vault before updating stack '{name}' (service(s) requiring unsealed Vault: {blockedList}).";
+
+                meta.LastUpdateCheckAt = check.CheckedAt;
+                meta.LastUpdateFound = true;
+                await _store.UpsertStackAsync(meta, ct).ConfigureAwait(false);
+
+                await _store.AddUpdateHistoryAsync(new UpdateHistoryEntry
+                {
+                    TargetKind = "stack",
+                    TargetName = name,
+                    HostId = hostId,
+                    EventKind = "update",
+                    CheckedAt = check.CheckedAt,
+                    UpdateAvailable = true,
+                    PreviousImageRef = imgRefs,
+                    PreviousImageId = prevImgId,
+                    NewImageRef = imgRefs,
+                    NewImageId = newImgId,
+                    Success = isScheduled,
+                    Outcome = "deferred",
+                    Detail = detailMsg,
+                    Actor = actor,
+                    ActorDetail = actorDetail,
+                    CreatedAt = nowUtc
+                }, ct).ConfigureAwait(false);
+
+                await _store.AddAuditAsync(new AuditLog
+                {
+                    Actor = actor,
+                    ActorDetail = actorDetail,
+                    Action = "stack.update.deferred",
+                    Target = name,
+                    Detail = detailMsg,
+                    Success = isScheduled,
+                    Timestamp = nowUtc
+                }, ct).ConfigureAwait(false);
+
+                _log.LogWarning("Auto-update for stack {Stack} deferred while Vault is sealed (services: {Services}).",
+                    name, blockedList);
+
+                return new StackDeployResult(
+                    Success: isScheduled,
+                    StackName: name,
+                    ConfigHash: meta.ConfigHash,
+                    Recreated: new List<string>(),
+                    Started: new List<string>(),
+                    Error: isScheduled ? null : detailMsg,
+                    CheckedAt: check.CheckedAt,
+                    UpdateAvailable: true,
+                    Deferred: true);
+            }
+        }
+
         var result = await DeployAsync(name, actor, actorDetail, forceRecreate: false, hostId: hostId, ct: ct)
             .ConfigureAwait(false);
 
@@ -2360,10 +2646,6 @@ public sealed class ComposeStackService
         var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         var healthy = await VerifyHealthyAsync(client, result.Recreated, TimeSpan.FromSeconds(25), ct)
             .ConfigureAwait(false);
-        var changedServices = check.Services.Where(s => s.UpdateAvailable).ToList();
-        var prevImgId = string.Join(", ", changedServices.Select(s => s.CurrentImageId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
-        var newImgId = string.Join(", ", changedServices.Select(s => s.LatestImageId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
-        var imgRefs = string.Join(", ", changedServices.Select(s => s.Image).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
 
         if (healthy)
         {
@@ -2572,6 +2854,7 @@ public sealed class ComposeStackService
 
         var rolledContainers = new List<string>();
         var rolledImages = new List<string>();
+        var isRemoteAgent = client.Host.Kind == DockerHostKind.AgentMtls;
         try
         {
             foreach (var snapshot in toApply)
@@ -2593,6 +2876,9 @@ public sealed class ComposeStackService
                     catch { }
                 }
                 var environment = await ResolveEnvironmentAsync(service, ct, name).ConfigureAwait(false);
+                await PrepareServiceVaultSecretsAsync(doc, service, snapshot.ContainerName, hostId,
+                    imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: true, isRemoteAgent, ct).ConfigureAwait(false);
+
                 var existingMatches = MatchServiceContainers(stackContainers, name, service);
                 if (existingMatches.Count > 0)
                     await RemoveContainersCleanlyAsync(client, existingMatches, ct).ConfigureAwait(false);
@@ -2601,9 +2887,6 @@ public sealed class ComposeStackService
                     try { await client.RemoveContainerAsync(snapshot.ContainerName, true, false, ct).ConfigureAwait(false); }
                     catch { }
                 }
-
-                await PrepareServiceVaultSecretsAsync(doc, service, snapshot.ContainerName, hostId,
-                    imageEntrypoint, imageCmd, actor, actorDetail, issuePullCredentials: true, ct).ConfigureAwait(false);
 
                 var config = BuildCreateConfig(name, service, environment,
                     doc.ComputeHash() + "-rollback", actor, actorDetail);
@@ -3106,14 +3389,17 @@ public sealed class StackAutoUpdateWorker : BackgroundService
     private readonly ComposeStackService _compose;
     private readonly IEventNotifier _notifier;
     private readonly ILogger<StackAutoUpdateWorker> _log;
+    private readonly VaultService? _vaultService;
+    private readonly ConcurrentDictionary<string, byte> _deferredWhileSealed = new(StringComparer.OrdinalIgnoreCase);
 
     public StackAutoUpdateWorker(SqliteWalStore store, ComposeStackService compose,
-        IEventNotifier notifier, ILogger<StackAutoUpdateWorker> log)
+        IEventNotifier notifier, ILogger<StackAutoUpdateWorker> log, VaultService? vaultService = null)
     {
         _store = store;
         _compose = compose;
         _notifier = notifier;
         _log = log;
+        _vaultService = vaultService;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -3147,12 +3433,24 @@ public sealed class StackAutoUpdateWorker : BackgroundService
     {
         var stacks = await _store.GetStacksAsync(ct).ConfigureAwait(false);
         var now = DateTimeOffset.Now;
+        var vaultUnsealed = _vaultService is null || !_vaultService.IsSealed;
         foreach (var meta in stacks.Where(s => s.AutoUpdateEnabled))
         {
-            if (!IsDue(meta, now)) continue;
+            var retryAfterUnseal = vaultUnsealed && _deferredWhileSealed.ContainsKey(meta.Name);
+            if (!retryAfterUnseal && !IsDue(meta, now)) continue;
 
-            _log.LogInformation("Auto-update check for stack {Stack}.", meta.Name);
+            _log.LogInformation(
+                retryAfterUnseal
+                    ? "Retrying previously deferred auto-update for stack {Stack} now that Vault is unsealed."
+                    : "Auto-update check for stack {Stack}.",
+                meta.Name);
             var result = await _compose.AutoUpdateAsync(meta.Name, ct).ConfigureAwait(false);
+            if (result.Deferred)
+            {
+                _deferredWhileSealed[meta.Name] = 1;
+                continue;
+            }
+            _deferredWhileSealed.TryRemove(meta.Name, out _);
             var refreshed = await _store.GetStackAsync(meta.Name, ct).ConfigureAwait(false) ?? meta;
 
             if (result.Recreated.Count > 0)

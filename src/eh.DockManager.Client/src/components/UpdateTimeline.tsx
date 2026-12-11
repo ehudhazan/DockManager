@@ -12,6 +12,7 @@ export interface RollbackCandidateOption {
 }
 
 function outcomeStatusLabel(entry: UpdateHistoryEntry): string {
+  if (entry.outcome === 'deferred') return 'Deferred (Vault sealed)';
   if (!entry.success || entry.outcome === 'failed') return 'Failed';
   switch (entry.outcome) {
     case 'updated':
@@ -30,6 +31,8 @@ function outcomeStatusLabel(entry: UpdateHistoryEntry): string {
 }
 
 function outcomeBadgeTone(entry: UpdateHistoryEntry): string {
+  if (entry.outcome === 'deferred')
+    return 'bg-amber-950/60 text-amber-300 border-amber-800/60';
   if (!entry.success || entry.outcome === 'failed')
     return 'bg-red-950/60 text-red-300 border-red-900/60';
   if (entry.outcome === 'updated' || entry.outcome === 'no_update')

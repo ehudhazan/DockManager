@@ -511,6 +511,91 @@ public sealed class VaultTmpfsMaterializer
         }
     }
 
+    /// <summary>
+    /// Verifies that Tier-1/Tier-3 secret files and env-bridge helpers for <paramref name="stackName"/>/<paramref name="serviceName"/>
+    /// are already materialized on disk (without touching the Vault KEK or reading secret plaintext) so an already-running
+    /// local service can be recreated during an image update or rollback even while the Vault is sealed.
+    /// </summary>
+    public MaterializeServiceResult? TryReuseExistingServiceMaterialization(
+        string stackName,
+        string serviceName,
+        IReadOnlyList<(string TargetFileName, string? CustomContainerPath)> expectedFiles,
+        IReadOnlyList<EnvBridgeMapping>? envBridge = null)
+    {
+        var safeStack = ValidateSegment(stackName, nameof(stackName));
+        var safeService = ValidateSegment(serviceName, nameof(serviceName));
+
+        lock (_gate)
+        {
+            var (root, writable) = ResolveWritableRoot();
+            if (!writable) return null;
+            if (IsRunningInContainer && !TryTranslateToHostPathInternal(root, out _))
+                return null;
+
+            var serviceDir = Path.Combine(root, safeStack, safeService);
+            var hostServiceDir = TryTranslateToHostPathInternal(serviceDir, out var mappedHostDir)
+                ? mappedHostDir
+                : serviceDir;
+
+            if (!Directory.Exists(serviceDir)) return null;
+            if (!Directory.Exists(Path.Combine(serviceDir, "..data"))) return null;
+
+            var bindSpecs = new List<string>();
+            foreach (var (targetFileName, customContainerPath) in expectedFiles)
+            {
+                var safeName = ValidateFileName(targetFileName);
+                if (!File.Exists(Path.Combine(serviceDir, safeName)))
+                    return null;
+
+                if (!string.IsNullOrWhiteSpace(customContainerPath))
+                {
+                    var containerPath = ValidateCustomContainerPath(customContainerPath);
+                    var customName = SanitizeCustomName(containerPath);
+                    if (!File.Exists(Path.Combine(serviceDir, "_custom", customName)))
+                        return null;
+                    bindSpecs.Add($"{Path.Combine(hostServiceDir, "_custom", customName)}:{containerPath}:ro");
+                }
+            }
+
+            if (envBridge is { Count: > 0 })
+            {
+                var bridgeScriptPath = Path.Combine(serviceDir, ".vault-exec.sh");
+                var bridgeMapPath = Path.Combine(serviceDir, ".bridge-map.env");
+                if (!File.Exists(bridgeScriptPath) || !File.Exists(bridgeMapPath))
+                    return null;
+
+                var existingMap = new Dictionary<string, string>(StringComparer.Ordinal);
+                try
+                {
+                    foreach (var line in File.ReadLines(bridgeMapPath))
+                    {
+                        var eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        existingMap[line[..eq].Trim()] = line[(eq + 1)..].Trim();
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+
+                foreach (var m in envBridge)
+                {
+                    var expectedFile = ValidateFileName(m.SecretFileName);
+                    if (!existingMap.TryGetValue(m.EnvVarName, out var actualFile)
+                        || !string.Equals(actualFile, expectedFile, StringComparison.Ordinal))
+                    {
+                        return null;
+                    }
+                }
+            }
+
+            var finalBinds = new List<string> { $"{hostServiceDir}:/run/secrets:ro" };
+            finalBinds.AddRange(bindSpecs.Distinct(StringComparer.Ordinal));
+            return new MaterializeServiceResult(serviceDir, hostServiceDir, finalBinds);
+        }
+    }
+
     public void WipeService(string stackName, string serviceName)
     {
         var safeStack = ValidateSegment(stackName, nameof(stackName));

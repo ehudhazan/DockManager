@@ -4,7 +4,7 @@ title: Portal visibility & ordering
 description: How a published app is hidden from, revealed on, deleted from, or added in bulk to the portal catalogue, and how the manual SortOrder drives the order of the tiles within each category.
 tags: [portal, landing, visibility, ordering, delete, candidates, bulk, api]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-06T17:55:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-11T17:10:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -101,9 +101,12 @@ admin-only `DELETE /api/portal/apps/{subdomain}` and the MCP tool `delete_portal
 * **Internal ephemeral containers are excluded and vanished auto-discovered apps are pruned.**
   `SelfUpdateService.BuildUpdaterConfig` labels detached self-update containers
   (`eh-dockmanager-updater-*`) with `eh.portal.enable=false` and
-  `eh.dockmanager.internal=self-updater`. `PortalSelf.IsInternalEphemeralContainer` also filters out
-  `eh-dockmanager-updater-*`, `*__old_*` pre-cutover backup renames, and any `eh.dockmanager.internal`
-  container in both `PortalDiscoveryService.ShouldExpose` and `PortalCandidateService.ForDockerHostAsync`.
+  `eh.dockmanager.internal=self-updater`, and `DockerHostMountHelper` labels short-lived mount-stat
+  helper containers (`eh-dockmanager-mstat-*`) with `eh.portal.enable=false` and
+  `eh.dockmanager.internal=host-mount-helper`. `PortalSelf.IsInternalEphemeralContainer` also filters
+  out `eh-dockmanager-updater-*`, `eh-dockmanager-mstat-*`, `*__old_*` pre-cutover backup renames,
+  and any `eh.dockmanager.internal` container in both `PortalDiscoveryService.ShouldExpose` and
+  `PortalCandidateService.ForDockerHostAsync`.
   After each reconcile cycle, `PortalDiscoveryService.ReconcileAsync` prunes stale
   `AutoDiscovered && !Manual` portal rows whose container vanished on a successfully reconciled host
   (or matches an internal ephemeral updater name), so lingering updater tiles clean themselves up

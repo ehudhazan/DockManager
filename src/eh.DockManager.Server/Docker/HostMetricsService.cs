@@ -1385,21 +1385,26 @@ public sealed class AgentHostMetricsSource : IHostMetricsSource
 /// </summary>
 public sealed class DockerHostMountHelper
 {
+    public const string HelperNamePrefix = "eh-dockmanager-mstat-";
     private readonly DockerClientFactory _docker;
     private readonly ILogger _log;
     private readonly TimeSpan _cacheTtl = TimeSpan.FromSeconds(30);
     private readonly TimeSpan _errorBackoff = TimeSpan.FromSeconds(60);
+    private readonly TimeSpan _probeTimeout;
     private readonly object _gate = new();
     private Dictionary<string, HostMountStatProbe>? _cached;
     private string? _lastError;
     private DateTimeOffset _expiresAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastSweepUtc = DateTimeOffset.MinValue;
+    private int _needsSweep;
     private int _refreshRunning;
     private string? _selfImageId;
 
-    public DockerHostMountHelper(DockerClientFactory docker, ILogger log)
+    public DockerHostMountHelper(DockerClientFactory docker, ILogger log, TimeSpan? probeTimeout = null)
     {
         _docker = docker;
         _log = log;
+        _probeTimeout = probeTimeout ?? TimeSpan.FromSeconds(15);
     }
 
     public static bool IsEnabled()
@@ -1442,7 +1447,7 @@ public sealed class DockerHostMountHelper
     {
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            using var cts = new CancellationTokenSource(_probeTimeout);
             var ct = cts.Token;
             var client = await _docker.GetDefaultAsync(ct).ConfigureAwait(false);
             var imageId = await ResolveSelfImageAsync(client, ct).ConfigureAwait(false);
@@ -1450,6 +1455,14 @@ public sealed class DockerHostMountHelper
             {
                 SetError("host-namespace helper unavailable: DockManager container image not detected");
                 return;
+            }
+
+            if (Interlocked.Exchange(ref _needsSweep, 0) == 1
+                || (DateTimeOffset.UtcNow - _lastSweepUtc) >= TimeSpan.FromMinutes(5))
+            {
+                _lastSweepUtc = DateTimeOffset.UtcNow;
+                await SweepOrphansAsync(client, excludeName: null, minAge: TimeSpan.FromSeconds(60), _log, ct)
+                    .ConfigureAwait(false);
             }
 
             var cmd = new JsonArray("--host-stat");
@@ -1461,6 +1474,11 @@ public sealed class DockerHostMountHelper
                 ["Image"] = imageId,
                 ["Cmd"] = cmd,
                 ["User"] = "0",
+                ["Labels"] = new JsonObject
+                {
+                    ["eh.portal.enable"] = "false",
+                    ["eh.dockmanager.internal"] = "host-mount-helper"
+                },
                 ["HostConfig"] = new JsonObject
                 {
                     ["PidMode"] = "host",
@@ -1470,7 +1488,7 @@ public sealed class DockerHostMountHelper
                 }
             };
 
-            var helperName = "eh-dockmanager-mstat-" + Guid.NewGuid().ToString("n")[..8];
+            var helperName = HelperNamePrefix + Guid.NewGuid().ToString("n")[..8];
             string? containerId = null;
             try
             {
@@ -1497,11 +1515,12 @@ public sealed class DockerHostMountHelper
             }
             finally
             {
-                if (!string.IsNullOrWhiteSpace(containerId))
-                {
-                    try { await client.RemoveContainerAsync(containerId, force: true, volumes: false, CancellationToken.None).ConfigureAwait(false); }
-                    catch { /* best effort cleanup */ }
-                }
+                // Always clean up by containerId OR helperName: if CreateContainerAsync timed out
+                // after the daemon created the container, containerId is still null while the
+                // container exists under helperName in "created" state.
+                var cleanupTarget = !string.IsNullOrWhiteSpace(containerId) ? containerId : helperName;
+                if (!await RemoveHelperBestEffortAsync(client, cleanupTarget, _log).ConfigureAwait(false))
+                    Interlocked.Exchange(ref _needsSweep, 1);
             }
         }
         catch (Exception ex)
@@ -1513,6 +1532,109 @@ public sealed class DockerHostMountHelper
         {
             Interlocked.Exchange(ref _refreshRunning, 0);
         }
+    }
+
+    private static async Task<bool> RemoveHelperBestEffortAsync(DockerSocketClient client, string target, ILogger log)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                using var rmCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await client.RemoveContainerAsync(target, force: true, volumes: false, rmCts.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (attempt == 0)
+                {
+                    try { await Task.Delay(500).ConfigureAwait(false); } catch { }
+                    continue;
+                }
+                log.LogWarning(ex, "Failed to remove host mount helper container {Target}; scheduled for orphan sweep.", target);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Removes orphaned <c>eh-dockmanager-mstat-*</c> helper containers left behind by timeouts,
+    /// transient Docker errors, or DockManager restarts.
+    /// </summary>
+    public static async Task<int> SweepOrphansAsync(
+        DockerSocketClient client,
+        string? excludeName = null,
+        TimeSpan? minAge = null,
+        ILogger? log = null,
+        CancellationToken ct = default)
+    {
+        var ageThreshold = minAge ?? TimeSpan.FromSeconds(60);
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var removed = 0;
+        try
+        {
+            using var doc = await client.ListContainersAsync(all: true, ct).ConfigureAwait(false);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                return 0;
+
+            foreach (var c in doc.RootElement.EnumerateArray())
+            {
+                string? matchedName = null;
+                if (c.TryGetProperty("Names", out var namesEl) && namesEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var n in namesEl.EnumerateArray())
+                    {
+                        var clean = (n.GetString() ?? string.Empty).Trim().TrimStart('/');
+                        if (clean.StartsWith(HelperNamePrefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedName = clean;
+                            break;
+                        }
+                    }
+                }
+                if (matchedName is null) continue;
+                if (!string.IsNullOrWhiteSpace(excludeName)
+                    && string.Equals(matchedName, excludeName.Trim().TrimStart('/'), StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var state = c.TryGetProperty("State", out var stEl) ? (stEl.GetString() ?? string.Empty) : string.Empty;
+                var createdUnix = c.TryGetProperty("Created", out var crEl) && crEl.TryGetInt64(out var ts) ? ts : 0;
+                var ageSec = createdUnix > 0 ? nowUnix - createdUnix : long.MaxValue;
+
+                var isRunning = string.Equals(state, "running", StringComparison.OrdinalIgnoreCase);
+                if (isRunning && ageSec < ageThreshold.TotalSeconds)
+                    continue;
+                if (!isRunning && ageThreshold > TimeSpan.Zero && ageSec < ageThreshold.TotalSeconds && string.Equals(state, "created", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var id = c.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null;
+                var target = !string.IsNullOrWhiteSpace(id) ? id! : matchedName;
+                try
+                {
+                    using var rmCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    await client.RemoveContainerAsync(target, force: true, volumes: false, rmCts.Token).ConfigureAwait(false);
+                    removed++;
+                }
+                catch (DockerApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+                catch (Exception ex)
+                {
+                    log?.LogDebug(ex, "Failed to sweep orphaned mount helper container {Name}.", matchedName);
+                }
+            }
+
+            if (removed > 0)
+                log?.LogInformation("Swept {Count} orphaned eh-dockmanager-mstat-* helper container(s).", removed);
+        }
+        catch (Exception ex)
+        {
+            log?.LogDebug(ex, "Orphaned mount helper sweep failed.");
+        }
+        return removed;
     }
 
     public static Dictionary<string, HostMountStatProbe> ParseHelperOutput(string rawJson)
@@ -1963,6 +2085,16 @@ public sealed class HostMetricsCollector : BackgroundService
     {
         await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
         var lastPrune = DateTimeOffset.UtcNow;
+
+        // Best-effort startup sweep for any eh-dockmanager-mstat-* helper containers orphaned
+        // by a prior crash, restart, or timeout (runs even when EHDM_HOST_MOUNT_HELPER=false).
+        try
+        {
+            var localClient = await _docker.GetDefaultAsync(stoppingToken).ConfigureAwait(false);
+            await DockerHostMountHelper.SweepOrphansAsync(localClient, excludeName: null, minAge: TimeSpan.FromSeconds(30), _log, stoppingToken)
+                .ConfigureAwait(false);
+        }
+        catch { /* non-fatal */ }
 
         while (!stoppingToken.IsCancellationRequested)
         {

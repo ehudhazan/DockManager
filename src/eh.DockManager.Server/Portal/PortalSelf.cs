@@ -52,6 +52,7 @@ public static class PortalSelf
 
         var clean = containerName.Trim().TrimStart('/');
         return clean.StartsWith("eh-dockmanager-updater-", StringComparison.OrdinalIgnoreCase)
+               || clean.StartsWith("eh-dockmanager-mstat-", StringComparison.OrdinalIgnoreCase)
                || clean.Contains("__old_", StringComparison.OrdinalIgnoreCase);
     }
 }

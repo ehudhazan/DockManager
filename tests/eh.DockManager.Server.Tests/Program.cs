@@ -3465,6 +3465,179 @@ try
         }
     });
 
+    // 57. DockerHostMountHelper timeout cleanup by name, internal labels, and orphan sweep
+    await TestAsync("DockerHostMountHelper cleans up timed-out create by name, labels container, and sweeps orphans", async () =>
+    {
+        Assert(PortalSelf.IsInternalEphemeralContainer("eh-dockmanager-mstat-6c33695f"),
+            "eh-dockmanager-mstat-* must be classified as internal ephemeral");
+
+        var testDir57 = Path.Combine(tempRoot, "mstat-cleanup-test");
+        Directory.CreateDirectory(testDir57);
+        var store57 = new SqliteWalStore(Path.Combine(testDir57, "dockmanager.db"));
+        await store57.InitializeAsync();
+
+        var deletedTargets = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        string? createdHelperName = null;
+        string? createdPayload = null;
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource();
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try { tcp = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var ns = tcp.GetStream())
+                    {
+                        using var reader = new StreamReader(ns, Encoding.ASCII, leaveOpen: true);
+                        var reqLine = await reader.ReadLineAsync().ConfigureAwait(false);
+                        if (string.IsNullOrEmpty(reqLine)) return;
+                        var parts = reqLine.Split(' ');
+                        var method = parts.Length > 0 ? parts[0] : "GET";
+                        var rawTarget = parts.Length > 1 ? parts[1] : "/";
+                        var contentLen = 0;
+                        string? hdr;
+                        while (!string.IsNullOrEmpty(hdr = await reader.ReadLineAsync().ConfigureAwait(false)))
+                        {
+                            if (hdr.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                                && int.TryParse(hdr["Content-Length:".Length..].Trim(), out var cl))
+                                contentLen = cl;
+                        }
+                        var body = string.Empty;
+                        if (contentLen > 0)
+                        {
+                            var buf = new char[contentLen];
+                            var read = 0;
+                            while (read < contentLen)
+                            {
+                                var n = await reader.ReadAsync(buf, read, contentLen - read).ConfigureAwait(false);
+                                if (n <= 0) break;
+                                read += n;
+                            }
+                            body = new string(buf, 0, read);
+                        }
+
+                        var pathOnly = rawTarget.Split('?')[0];
+                        int statusCode = 200;
+                        string respJson = "{}";
+
+                        if (method == "GET" && pathOnly.EndsWith("/containers/json", StringComparison.Ordinal))
+                        {
+                            respJson = $$"""
+                            [
+                              {"Id":"mstat-old-created","Names":["/eh-dockmanager-mstat-11111111"],"State":"created","Created":{{nowUnix - 300}}},
+                              {"Id":"mstat-old-exited","Names":["/eh-dockmanager-mstat-22222222"],"State":"exited","Created":{{nowUnix - 120}}},
+                              {"Id":"mstat-fresh-created","Names":["/eh-dockmanager-mstat-33333333"],"State":"created","Created":{{nowUnix - 5}}},
+                              {"Id":"mstat-excluded","Names":["/eh-dockmanager-mstat-44444444"],"State":"created","Created":{{nowUnix - 300}}},
+                              {"Id":"normal-app","Names":["/eh-dockmanager"],"State":"running","Created":{{nowUnix - 3600}}}
+                            ]
+                            """;
+                        }
+                        else if (method == "GET" && pathOnly.Contains("/containers/", StringComparison.Ordinal) && pathOnly.EndsWith("/json", StringComparison.Ordinal))
+                        {
+                            respJson = """{"Id":"self-cid","Image":"sha256:selfimage123"}""";
+                        }
+                        else if (method == "POST" && pathOnly.EndsWith("/containers/create", StringComparison.Ordinal))
+                        {
+                            var qIdx = rawTarget.IndexOf("name=", StringComparison.Ordinal);
+                            createdHelperName = qIdx >= 0 ? Uri.UnescapeDataString(rawTarget[(qIdx + 5)..].Split('&')[0]) : null;
+                            createdPayload = body;
+                            // Delay longer than probeTimeout so CreateContainerAsync times out after daemon receives request
+                            try { await Task.Delay(1200, serverCts.Token).ConfigureAwait(false); } catch { }
+                            statusCode = 201;
+                            respJson = """{"Id":"mstat-timedout-id"}""";
+                        }
+                        else if (method == "DELETE" && pathOnly.Contains("/containers/", StringComparison.Ordinal))
+                        {
+                            var idx = pathOnly.IndexOf("/containers/", StringComparison.Ordinal) + "/containers/".Length;
+                            deletedTargets.Enqueue(Uri.UnescapeDataString(pathOnly[idx..]));
+                            statusCode = 204;
+                            respJson = "";
+                        }
+
+                        var respBytes = Encoding.UTF8.GetBytes(respJson);
+                        var statusText = statusCode switch { 201 => "Created", 204 => "No Content", _ => "OK" };
+                        var header = $"HTTP/1.1 {statusCode} {statusText}\r\nContent-Type: application/json\r\nContent-Length: {respBytes.Length}\r\nConnection: close\r\n\r\n";
+                        var headerBytes = Encoding.ASCII.GetBytes(header);
+                        try
+                        {
+                            await ns.WriteAsync(headerBytes).ConfigureAwait(false);
+                            if (respBytes.Length > 0)
+                                await ns.WriteAsync(respBytes).ConfigureAwait(false);
+                        }
+                        catch { /* client already timed out */ }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            foreach (var h in await store57.GetDockerHostsAsync())
+                await store57.DeleteDockerHostAsync(h.Id);
+
+            await store57.UpsertDockerHostAsync(new DockerHost
+            {
+                Name = "fake-mstat-host",
+                Kind = DockerHostKind.HttpsMutualTls,
+                Endpoint = $"http://127.0.0.1:{port}",
+                Enabled = true
+            });
+
+            var factory57 = new DockerClientFactory(store57, vault, certs, loggerFactory,
+                loggerFactory.CreateLogger<DockerClientFactory>());
+            var helper57 = new DockerHostMountHelper(factory57, loggerFactory.CreateLogger("mstat-test"),
+                probeTimeout: TimeSpan.FromMilliseconds(350));
+
+            helper57.Probe(new[] { "/boot" });
+
+            // Wait briefly for the background finally cleanup to finish DELETE by helperName
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (DateTimeOffset.UtcNow < deadline && (createdHelperName is null || !deletedTargets.Contains(createdHelperName)))
+                await Task.Delay(50).ConfigureAwait(false);
+
+            Assert(!string.IsNullOrWhiteSpace(createdHelperName) && createdHelperName.StartsWith("eh-dockmanager-mstat-", StringComparison.Ordinal),
+                $"Expected eh-dockmanager-mstat-* creation, got '{createdHelperName}'");
+            Assert(createdPayload is not null
+                && createdPayload.Contains("\"eh.portal.enable\":\"false\"", StringComparison.Ordinal)
+                && createdPayload.Contains("\"eh.dockmanager.internal\":\"host-mount-helper\"", StringComparison.Ordinal),
+                $"Helper container payload must include internal labels; got: {createdPayload}");
+            Assert(deletedTargets.Contains(createdHelperName!),
+                $"Timed-out CreateContainerAsync must still DELETE by helperName '{createdHelperName}'; deleted: [{string.Join(", ", deletedTargets)}]");
+
+            // Verify orphan sweep removes stale created/exited mstat containers while sparing fresh, excluded, and normal containers
+            while (deletedTargets.TryDequeue(out _)) { }
+            var client57 = await factory57.GetDefaultAsync();
+            var swept = await DockerHostMountHelper.SweepOrphansAsync(
+                client57,
+                excludeName: "eh-dockmanager-mstat-44444444",
+                minAge: TimeSpan.FromSeconds(60),
+                log: loggerFactory.CreateLogger("mstat-sweep"));
+
+            Assert(swept == 2, $"Expected 2 swept orphan containers, got {swept}");
+            Assert(deletedTargets.Contains("mstat-old-created") && deletedTargets.Contains("mstat-old-exited"),
+                $"Sweep must delete stale created/exited mstat containers; deleted: [{string.Join(", ", deletedTargets)}]");
+            Assert(!deletedTargets.Contains("mstat-fresh-created"), "Sweep must not delete fresh created mstat container");
+            Assert(!deletedTargets.Contains("mstat-excluded"), "Sweep must respect excludeName");
+            Assert(!deletedTargets.Contains("normal-app"), "Sweep must never touch non-mstat containers");
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask.ConfigureAwait(false); } catch { }
+        }
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

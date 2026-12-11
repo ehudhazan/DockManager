@@ -1420,7 +1420,7 @@ function CommandPalette({
   hosts: DockerHostInfo[];
   activeHost?: number;
   setActiveHost: (id?: number) => void;
-  inspect: (id: string, name?: string) => void;
+  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
   openTerminal: OpenTerminal;
   openStack: (name: string) => void;
   onClose: () => void;
@@ -3179,7 +3179,7 @@ function DashboardView({
   setView: (v: ViewKey) => void;
   isAdmin: boolean;
   session: SessionUser;
-  inspect: (id: string, name?: string) => void;
+  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
   openTerminal: OpenTerminal;
   onAskAi?: (prompt?: string) => void;
 }) {
@@ -5226,7 +5226,7 @@ function StacksView({
 }: {
   activeHost?: number;
   notify: Notify;
-  inspect: (id: string, name?: string) => void;
+  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
   openTerminal: OpenTerminal;
   requestedStack?: string | null;
   onConsumedRequestedStack?: () => void;
@@ -6898,7 +6898,7 @@ function ContainersView({
   activeHost?: number;
   notify: Notify;
   openTerminal: OpenTerminal;
-  inspect: (id: string, name?: string) => void;
+  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
   setView: (v: ViewKey) => void;
 }) {
   const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
@@ -7003,6 +7003,7 @@ function ContainersView({
     return (
       <div className={classNames('flex flex-wrap items-center gap-1', compact ? '' : 'shrink-0 justify-end')}>
         <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => inspect(container.Id, containerName(container))}><Icon name="panels" className="h-3.5 w-3.5" /> Inspect</button>
+        <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => inspect(container.Id, containerName(container), 'logs')} title="View container logs"><Icon name="scrollText" className="h-3.5 w-3.5" /> Logs</button>
         <button className="btn-ghost min-h-0 px-2 py-1 text-xs" onClick={() => openTerminal(containerName(container), api.execUrl(container.Id, '/bin/sh', activeHost))}><Icon name="terminal" className="h-3.5 w-3.5" /> Exec</button>
         <button className="btn-ghost min-h-0 px-2 py-1 text-xs" disabled={rowBusy} onClick={() => act(container.Id, 'restart')}>
           <Icon name={rowBusy && busyOp?.action === 'restart' ? 'loader' : 'rotateCw'} className={classNames('h-3.5 w-3.5', rowBusy && busyOp?.action === 'restart' && 'animate-spin')} /> Restart

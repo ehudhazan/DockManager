@@ -13,7 +13,7 @@ import type {
   LlmProviderInfo,
   ViewKey
 } from '../types';
-import { classNames, type Notify } from '../ui';
+import { classNames, useDialogA11y, type Notify } from '../ui';
 
 interface ChatTurn {
   id: string;
@@ -230,6 +230,18 @@ const CONTEXT_PROMPTS: Record<string, string[]> = {
   updates: [
     'Check whether a DockManager update is available and list rollback snapshots.',
     'Review recent self-update history and image retention.'
+  ],
+  resources: [
+    'Find unused images, dangling volumes, or idle custom networks safe to prune.',
+    'Explain how image tags, volumes, and bridge networks are linked across stacks.'
+  ],
+  access: [
+    'Audit enabled SSO providers, RBAC roles, active sessions, and MCP API keys.',
+    'Recommend least-privilege scopes for our MCP keys and non-admin teams.'
+  ],
+  account: [
+    'Check my current MFA posture (Passkeys and TOTP 2FA) and active sessions.',
+    'Explain why Passkeys require a trusted TLS certificate.'
   ],
   security: [
     'Audit enabled authentication, RBAC roles, and session posture.',
@@ -507,29 +519,40 @@ export function AiAssistantDrawer({
   };
 
   const quickPrompts = useMemo(
-    () => CONTEXT_PROMPTS[context.view] ?? CONTEXT_PROMPTS.security,
+    () => CONTEXT_PROMPTS[context.view] ?? CONTEXT_PROMPTS.access,
     [context.view]
   );
+
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(panelRef, onClose, open);
 
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-[1px]">
-      <div className="flex h-full w-full max-w-[460px] flex-col border-l border-ink-700 bg-ink-950 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[1px]" onClick={onClose}>
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="DockManager AI Assistant"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full max-w-[460px] flex-col border-l border-ink-700 bg-ink-950 shadow-2xl outline-none"
+      >
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-ink-700 bg-ink-900/90 px-4 py-3">
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-accent-soft/40 bg-accent-muted/40 text-accent">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-accent-soft/40 bg-accent-muted/40 text-accent">
               <Icon name="bot" className="h-4 w-4" />
             </span>
-            <div className="min-w-0">
-              <div className="truncate text-sm font-semibold">DockManager AI Assistant</div>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-semibold">AI Assistant</div>
               <div className="truncate text-[11px] text-slate-400">
                 Contextual · Read tools auto-run · Writes require approval
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={() => setShowHistory((v) => !v)}

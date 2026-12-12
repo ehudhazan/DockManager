@@ -42,7 +42,7 @@ RUN dotnet publish -c Release -r linux-x64 --no-restore -p:BuildNumber="$BUILD_N
 # ── Stage 3: Distroless, non-root, read-only runtime (no shell, no package manager) ───────────────
 FROM ${RUNTIME_IMAGE} AS final
 ARG APP_VERSION=
-LABEL org.opencontainers.image.version="${APP_VERSION}"
+LABEL org.opencontainers.image.version="${APP_VERSION}" org.opencontainers.image.licenses="MIT"
 ENV APP_UID=64198 \
     APP_GID=64198 \
     DOTNET_EnableDiagnostics=0 \

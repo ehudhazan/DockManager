@@ -7,6 +7,7 @@
     <LangVersion>preview</LangVersion>
     <AssemblyName>eh-dockmanager</AssemblyName>
     <RootNamespace>eh.DockManager.Server</RootNamespace>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
 
     <!-- Fast-Load Trimmed + ReadyToRun + Dynamic PGO -->
     <SelfContained>true</SelfContained>

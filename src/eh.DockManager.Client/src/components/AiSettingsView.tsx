@@ -50,18 +50,32 @@ const DEFAULT_GUARDRAILS: AiGuardrailsConfig = {
   blockCloudMetadataSsrf: true
 };
 
+export type AiSettingsTab = 'guardrails' | 'usage' | 'providers' | 'mcp';
+
 export function AiSettingsView({
   notify,
   onNavigate,
   onOpenAi,
-  onOpenAudit
+  onOpenAudit,
+  activeTab,
+  onTabChange
 }: {
   notify: Notify;
-  onNavigate: (view: ViewKey) => void;
+  onNavigate: (view: ViewKey, extra?: { tab?: string }) => void;
   onOpenAi: (prompt?: string) => void;
   onOpenAudit: (opts?: { target?: string; category?: string; tab?: 'audit' | 'updates' }) => void;
+  activeTab?: string;
+  onTabChange?: (tab: AiSettingsTab) => void;
 }) {
-  const [tab, setTab] = useState<'guardrails' | 'usage' | 'providers' | 'mcp'>('guardrails');
+  const [localTab, setLocalTab] = useState<AiSettingsTab>('guardrails');
+  const validTabs: readonly AiSettingsTab[] = ['guardrails', 'usage', 'providers', 'mcp'];
+  const tab: AiSettingsTab = activeTab && (validTabs as readonly string[]).includes(activeTab)
+    ? (activeTab as AiSettingsTab)
+    : localTab;
+  const setTab = (next: AiSettingsTab) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const [guardrails, setGuardrails] = useState<AiGuardrailsConfig>(DEFAULT_GUARDRAILS);
   const [savedSnapshot, setSavedSnapshot] = useState<string>(JSON.stringify(DEFAULT_GUARDRAILS));
   const [providers, setProviders] = useState<LlmProviderInfo[]>([]);
@@ -605,7 +619,7 @@ export function AiSettingsView({
 
               <div className="flex flex-wrap items-center gap-2">
                 <input
-                  className="input min-w-[14rem] flex-1 font-mono text-xs"
+                  className="input min-w-[10rem] flex-1 font-mono text-xs"
                   placeholder="Block another MCP tool name manually (e.g. pull_image)…"
                   value={customBlockedTool}
                   onChange={(e) => setCustomBlockedTool(e.target.value)}
@@ -709,7 +723,7 @@ export function AiSettingsView({
               </button>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              <button type="button" className="btn-primary text-xs" onClick={() => onNavigate('security')}>
+              <button type="button" className="btn-primary text-xs" onClick={() => onNavigate('access', { tab: 'mcp' })}>
                 <Icon name="key" className="h-3.5 w-3.5" /> Manage MCP API Keys
               </button>
               <button

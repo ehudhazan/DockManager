@@ -3,20 +3,13 @@ import { useCallback, useEffect, useState } from 'react';
 
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type EffectiveTheme = 'dark' | 'light';
-export type DensityMode = 'compact' | 'comfortable';
 
 export const THEME_STORAGE_KEY = 'ehdm.theme';
-export const DENSITY_STORAGE_KEY = 'ehdm.density';
 
 export function normalizeThemeMode(raw?: string | null): ThemeMode {
   const v = (raw ?? '').trim().toLowerCase();
   if (v === 'light' || v === 'system' || v === 'dark') return v;
   return 'dark';
-}
-
-export function normalizeDensityMode(raw?: string | null): DensityMode {
-  const v = (raw ?? '').trim().toLowerCase();
-  return v === 'comfortable' ? 'comfortable' : 'compact';
 }
 
 export function resolveEffectiveTheme(mode: ThemeMode, systemPrefersLight: boolean): EffectiveTheme {
@@ -36,15 +29,9 @@ export function applyThemeToDom(mode: ThemeMode): EffectiveTheme {
     root.classList.remove('dark', 'light');
     root.classList.add(effective);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', effective === 'light' ? '#f8fafc' : '#06080d');
+    if (meta) meta.setAttribute('content', effective === 'light' ? '#f8fafc' : '#090b10');
   }
   return effective;
-}
-
-export function applyDensityToDom(density: DensityMode): void {
-  if (typeof document !== 'undefined') {
-    document.documentElement.setAttribute('data-density', density);
-  }
 }
 
 function readStoredString(key: string): string | null {
@@ -100,33 +87,4 @@ export function useTheme(serverDefault?: string | null) {
   }, [mode, setMode]);
 
   return { mode, effective, setMode, cycleMode };
-}
-
-export function useDensity(serverDefault?: string | null) {
-  const [density, setDensityState] = useState<DensityMode>(() => {
-    const stored = readStoredString(DENSITY_STORAGE_KEY);
-    return stored ? normalizeDensityMode(stored) : normalizeDensityMode(serverDefault);
-  });
-
-  useEffect(() => {
-    if (!serverDefault) return;
-    if (readStoredString(DENSITY_STORAGE_KEY)) return;
-    setDensityState(normalizeDensityMode(serverDefault));
-  }, [serverDefault]);
-
-  useEffect(() => {
-    applyDensityToDom(density);
-  }, [density]);
-
-  const setDensity = useCallback((next: DensityMode) => {
-    const normalized = normalizeDensityMode(next);
-    writeStoredString(DENSITY_STORAGE_KEY, normalized);
-    setDensityState(normalized);
-  }, []);
-
-  const toggleDensity = useCallback(() => {
-    setDensity(density === 'compact' ? 'comfortable' : 'compact');
-  }, [density, setDensity]);
-
-  return { density, setDensity, toggleDensity };
 }

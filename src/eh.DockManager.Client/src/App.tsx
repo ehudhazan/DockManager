@@ -6,7 +6,17 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { api, setStepUpHandler } from './api';
 import { Icon, type IconName } from './icons';
-import { useDensity, useTheme, type DensityMode, type ThemeMode } from './theme';
+import { useTheme, type ThemeMode } from './theme';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { ToastStack, type ToastItem } from './components/ToastStack';
+import {
+  buildShareUrl,
+  parseHashRoute,
+  resolveViewTarget,
+  serializeHashRoute,
+  type InspectorTab,
+  type RouteState
+} from './routing';
 import { UpdateTimeline } from './components/UpdateTimeline';
 import { RecommendationsBar } from './components/RecommendationsBar';
 import { AiSettingsView } from './components/AiSettingsView';
@@ -52,6 +62,7 @@ import {
   formatRelative,
   intervalLabel,
   roleBlurb,
+  useDialogA11y,
   usePersistentState
 } from './ui';
 import type { Notify, OpenTerminal } from './ui';
@@ -106,7 +117,8 @@ import type {
   UpdateHistoryEntry,
   UserInfo,
   ViewKey,
-  WebhookInfo
+  WebhookInfo,
+  CanonicalViewKey
 } from './types';
 
 const AiAssistantDrawer = lazy(() =>
@@ -116,84 +128,71 @@ const AiAssistantDrawer = lazy(() =>
 interface AuditFilterRequest {
   target?: string;
   category?: string;
-  tab?: 'audit' | 'updates';
+  tab?: 'audit' | 'updates' | 'self-update';
 }
 
 // ────────────────────────────────────────────────────────────────────────────
 // Navigation model
 // ────────────────────────────────────────────────────────────────────────────
-type NavGroup = 'Overview' | 'Manage' | 'Configure';
-const NAV_GROUPS: NavGroup[] = ['Overview', 'Manage', 'Configure'];
+type NavGroup = 'Workspace' | 'Workloads' | 'Observability' | 'Platform';
+const NAV_GROUPS: NavGroup[] = ['Workspace', 'Workloads', 'Observability', 'Platform'];
 
 interface NavItem {
-  key: ViewKey;
+  key: CanonicalViewKey;
   label: string;
   icon: IconName;
-  group: NavGroup;
+  group: NavGroup | 'Account';
   adminOnly: boolean;
   blurb: string;
 }
 
 const NAV: NavItem[] = [
-  { key: 'portal', label: 'Portal', icon: 'layoutGrid', group: 'Overview', adminOnly: false,
-    blurb: 'The published app launcher and the reverse-proxy front door on port 443.' },
-  { key: 'dashboard', label: 'Dashboard', icon: 'gauge', group: 'Overview', adminOnly: false,
-    blurb: 'A live health and activity summary. Every tile links to the area it describes.' },
-  { key: 'monitor', label: 'Monitor', icon: 'activity', group: 'Overview', adminOnly: true,
-    blurb: 'True host-level CPU, memory, disk, network, sensors, processes and up to 1-month history per Docker host.' },
-  { key: 'audit', label: 'Activity logs', icon: 'scrollText', group: 'Overview', adminOnly: true,
-    blurb: 'Searchable live audit log of user work, MCP tool calls, auto-updater and CLI actions.' },
-  { key: 'stacks', label: 'Stacks', icon: 'layers', group: 'Manage', adminOnly: true,
-    blurb: 'Compose stacks stored on disk: edit YAML, deploy, convert and auto-update.' },
-  { key: 'vault', label: 'Vault', icon: 'vault', group: 'Manage', adminOnly: true,
-    blurb: 'Built-in envelope-encrypted Vault for container secrets, keys, certs, bindings and .ehvault backups.' },
-  { key: 'containers', label: 'Containers', icon: 'box', group: 'Manage', adminOnly: true,
+  { key: 'portal', label: 'App Portal', icon: 'layoutGrid', group: 'Workspace', adminOnly: false,
+    blurb: 'Published application launcher and port 443 reverse proxy.' },
+  { key: 'dashboard', label: 'Dashboard', icon: 'gauge', group: 'Workspace', adminOnly: false,
+    blurb: 'Live host summary, containers, traffic and vulnerability posture.' },
+  { key: 'stacks', label: 'Stacks', icon: 'layers', group: 'Workloads', adminOnly: true,
+    blurb: 'Compose stacks on disk: YAML editor, .env, deploy and auto-update.' },
+  { key: 'containers', label: 'Containers', icon: 'box', group: 'Workloads', adminOnly: true,
     blurb: 'Run, inspect, exec into, browse files and scan containers.' },
-  { key: 'kubernetes', label: 'Kubernetes', icon: 'hexagon', group: 'Manage', adminOnly: true,
-    blurb: 'Multi-cluster pods, deployments, scaling and manifest deploys.' },
-  { key: 'images', label: 'Images', icon: 'disc', group: 'Manage', adminOnly: true,
-    blurb: 'Local images, builds, pulls with progress and private registry credentials.' },
-  { key: 'volumes', label: 'Volumes', icon: 'hardDrive', group: 'Manage', adminOnly: true,
-    blurb: 'Persistent Docker volumes, usage inspection and dangling volume pruning.' },
-  { key: 'networks', label: 'Networks', icon: 'network', group: 'Manage', adminOnly: true,
-    blurb: 'Docker bridge, overlay and macvlan networks with container attach/detach.' },
-  { key: 'hosts', label: 'Hosts', icon: 'server', group: 'Configure', adminOnly: true,
-    blurb: 'Docker hosts, mTLS agents, Wake-on-LAN and outbound webhooks.' },
-  { key: 'users', label: 'Users', icon: 'users', group: 'Configure', adminOnly: true,
-    blurb: 'Accounts, enterprise RBAC roles, teams and per-user access.' },
-  { key: 'security', label: 'Security', icon: 'shield', group: 'Configure', adminOnly: true,
-    blurb: 'Passkeys, TOTP, SSO providers, active sessions and MCP API keys.' },
-  { key: 'ai', label: 'AI & Guardrails', icon: 'sparkles', group: 'Configure', adminOnly: true,
-    blurb: 'LLM providers, rate/step limits, secret redaction and tool guardrails.' },
-  { key: 'updates', label: 'Updates', icon: 'download', group: 'Configure', adminOnly: true,
-    blurb: 'Check for new DockManager versions, apply self-updates and configure the update schedule.' },
-  { key: 'settings', label: 'Settings', icon: 'settings', group: 'Configure', adminOnly: true,
-    blurb: 'Hostname, TLS certificate, storage paths, UI defaults and system information.' }
+  { key: 'kubernetes', label: 'Kubernetes', icon: 'hexagon', group: 'Workloads', adminOnly: true,
+    blurb: 'Multi-cluster pods, deployments, services, HTTPRoutes and YAML.' },
+  { key: 'resources', label: 'Resources', icon: 'hardDrive', group: 'Workloads', adminOnly: true,
+    blurb: 'Images, private registries, persistent volumes and Docker networks.' },
+  { key: 'vault', label: 'Secret Vault', icon: 'vault', group: 'Workloads', adminOnly: true,
+    blurb: 'Envelope-encrypted container secrets, bindings, leases and backups.' },
+  { key: 'monitor', label: 'Monitor', icon: 'activity', group: 'Observability', adminOnly: true,
+    blurb: 'Host-level CPU, memory, disk, network, sensors, processes and history.' },
+  { key: 'audit', label: 'Activity & Updates', icon: 'scrollText', group: 'Observability', adminOnly: true,
+    blurb: 'Audit log, update/rollback timeline and DockManager self-updates.' },
+  { key: 'hosts', label: 'Hosts', icon: 'server', group: 'Platform', adminOnly: true,
+    blurb: 'Local and remote mTLS Docker hosts and Wake-on-LAN.' },
+  { key: 'access', label: 'Access & SSO', icon: 'shieldCheck', group: 'Platform', adminOnly: true,
+    blurb: 'Users, RBAC roles, teams, sessions, OIDC/SAML SSO and MCP API keys.' },
+  { key: 'ai', label: 'AI & Guardrails', icon: 'sparkles', group: 'Platform', adminOnly: true,
+    blurb: 'BYOK LLM providers, token budgets, secret redaction and tool guardrails.' },
+  { key: 'settings', label: 'Settings', icon: 'settings', group: 'Platform', adminOnly: true,
+    blurb: 'Domain, TLS, Let’s Encrypt, webhooks, backup/restore and system info.' }
 ];
 
-const PRIMARY_MOBILE: ViewKey[] = ['portal', 'dashboard', 'containers', 'stacks'];
-const navByKey = (key: ViewKey) => NAV.find((item) => item.key === key);
+const ACCOUNT_NAV_META: NavItem = {
+  key: 'account',
+  label: 'My Account',
+  icon: 'user',
+  group: 'Account',
+  adminOnly: false,
+  blurb: 'Personal password, hardware passkeys, TOTP 2FA and active browser sessions.'
+};
+
+const PRIMARY_MOBILE: CanonicalViewKey[] = ['portal', 'dashboard', 'containers', 'stacks'];
+const navByKey = (key: CanonicalViewKey): NavItem | undefined =>
+  NAV.find((item) => item.key === key) ?? (key === 'account' ? ACCOUNT_NAV_META : undefined);
 
 interface TerminalTab {
   id: string;
   title: string;
   url: string;
   nonce?: number;
-}
-
-interface InspectorTarget {
-  id: string;
-  name?: string;
-  tab?: 'overview' | 'stats' | 'logs' | 'files';
-}
-
-interface ToastState {
-  /** Monotonic id so a new toast remounts (and re-runs its entrance animation). */
-  id: number;
-  text: string;
-  tone: 'info' | 'success' | 'error';
-  /** Override the default on-screen time in ms; `0` keeps the toast until it is dismissed. */
-  durationMs?: number;
 }
 
 /** Chrome/Edge fire this when the PWA can be installed; not in the TS DOM lib. */
@@ -206,23 +205,70 @@ interface BeforeInstallPromptEvent extends Event {
 // Root application
 // ────────────────────────────────────────────────────────────────────────────
 export default function App() {
-  const [view, setView] = useState<ViewKey>(() => {
-    const hash = location.hash.replace('#', '') as ViewKey;
-    return NAV.some((n) => n.key === hash) ? hash : 'portal';
-  });
+  const [route, setRoute] = useState<RouteState>(() => parseHashRoute(location.hash));
+  const [inspectorName, setInspectorName] = useState<string | undefined>(undefined);
   const [session, setSession] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [commandOpen, setCommandOpen] = useState(false);
   const [hosts, setHosts] = useState<DockerHostInfo[]>([]);
-  const [activeHost, setActiveHost] = useState<number | undefined>(undefined);
   const [terminals, setTerminals] = useState<TerminalTab[]>([]);
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const [inspector, setInspector] = useState<InspectorTarget | null>(null);
-  const [requestedStack, setRequestedStack] = useState<string | null>(null);
-  const [toast, setToast] = useState<ToastState | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastId = useRef(0);
   const [stepUpPrompt, setStepUpPrompt] = useState<{ action?: string; error?: string } | null>(null);
   const stepUpResolverRef = useRef<((code: string | null) => void) | null>(null);
+
+  const view = route.view;
+  const activeHost = route.host;
+  const inspector = route.inspect
+    ? { id: route.inspect, name: inspectorName, tab: route.inspectTab }
+    : null;
+
+  const commitRoute = useCallback((next: RouteState, replace = false) => {
+    setRoute(next);
+    const nextHash = serializeHashRoute(next);
+    if (location.hash !== nextHash) {
+      if (replace) window.history.replaceState(null, '', nextHash);
+      else window.history.pushState(null, '', nextHash);
+    }
+  }, []);
+
+  const navigate = useCallback(
+    (target: ViewKey | string, extra?: Partial<Omit<RouteState, 'view'>>, opts?: { replace?: boolean }) => {
+      const currentHost = route.host;
+      const mergedExtra: Partial<Omit<RouteState, 'view'>> = {
+        ...(currentHost !== undefined ? { host: currentHost } : {}),
+        ...extra
+      };
+      const next = resolveViewTarget(target, mergedExtra);
+      if (!next.inspect) setInspectorName(undefined);
+      commitRoute(next, Boolean(opts?.replace));
+    },
+    [route.host, commitRoute]
+  );
+
+  const patchRoute = useCallback(
+    (patch: Partial<RouteState>, opts?: { replace?: boolean }) => {
+      setRoute((prev) => {
+        const candidate: RouteState = { ...prev, ...patch };
+        const cleaned = resolveViewTarget(candidate.view, candidate);
+        const nextHash = serializeHashRoute(cleaned);
+        if (location.hash !== nextHash) {
+          if (opts?.replace !== false) window.history.replaceState(null, '', nextHash);
+          else window.history.pushState(null, '', nextHash);
+        }
+        return cleaned;
+      });
+    },
+    []
+  );
+
+  const setActiveHost = useCallback(
+    (hostId?: number) => {
+      patchRoute({ host: hostId }, { replace: true });
+    },
+    [patchRoute]
+  );
 
   useEffect(() => {
     setStepUpHandler((context) => new Promise<string | null>((resolve) => {
@@ -245,13 +291,11 @@ export default function App() {
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [eventsOpen, setEventsOpen] = useState(false);
-  const [serverDefaults, setServerDefaults] = useState<{ theme?: ThemeMode; density?: DensityMode }>({});
-  const { mode: themeMode, setMode: setThemeMode, cycleMode: cycleThemeMode } = useTheme(serverDefaults.theme);
-  const { density, toggleDensity } = useDensity(serverDefaults.density);
+  const [serverDefaults, setServerDefaults] = useState<{ theme?: ThemeMode }>({});
+  const { mode: themeMode, setMode: setThemeMode } = useTheme(serverDefaults.theme);
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistentState<boolean>('ehdm.sidebar.collapsed', false);
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState<string | null>(null);
-  const [auditFilterRequest, setAuditFilterRequest] = useState<AuditFilterRequest | null>(null);
 
   // ── Server connection + version watch ───────────────────────────────────────
   // Polls the anonymous health endpoint: a failed poll raises the "disconnected" banner,
@@ -305,10 +349,19 @@ export default function App() {
   }, [view]);
 
   const notify = useCallback<Notify>((message, tone = 'info', durationMs) => {
-    toastId.current += 1;
-    setToast({ id: toastId.current, text: message, tone, durationMs });
+    const now = Date.now();
+    setToasts((prev) => {
+      const recentDuplicate = prev.some(
+        (t) => t.text === message && t.tone === tone && now - t.createdAt < 1500
+      );
+      if (recentDuplicate) return prev;
+      toastId.current += 1;
+      return [...prev, { id: toastId.current, text: message, tone, durationMs, createdAt: now }].slice(-4);
+    });
   }, []);
-  const closeToast = useCallback(() => setToast(null), []);
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   useEffect(() => {
     const onPrompt = (event: Event) => {
@@ -368,23 +421,35 @@ export default function App() {
   }, [refreshSession]);
 
   useEffect(() => {
-    if (location.hash.replace('#', '') !== view) location.hash = view;
-  }, [view]);
+    const canonical = serializeHashRoute(route);
+    if (!location.hash || location.hash === '#') {
+      window.history.replaceState(null, '', canonical);
+    }
+  }, [route]);
 
   useEffect(() => {
-    const onHash = () => {
-      const hash = location.hash.replace('#', '') as ViewKey;
-      if (NAV.some((n) => n.key === hash)) setView(hash);
+    const onSyncRoute = () => {
+      setRoute(parseHashRoute(location.hash));
     };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    window.addEventListener('hashchange', onSyncRoute);
+    window.addEventListener('popstate', onSyncRoute);
+    return () => {
+      window.removeEventListener('hashchange', onSyncRoute);
+      window.removeEventListener('popstate', onSyncRoute);
+    };
   }, []);
 
   useEffect(() => {
-    if (session?.authenticated && !isAdmin && !(view === 'vault' && canAccessVault) && navByKey(view)?.adminOnly) {
-      setView('portal');
+    if (
+      session?.authenticated &&
+      !isAdmin &&
+      !(view === 'vault' && canAccessVault) &&
+      view !== 'account' &&
+      navByKey(view)?.adminOnly
+    ) {
+      navigate('portal', undefined, { replace: true });
     }
-  }, [session?.authenticated, isAdmin, canAccessVault, view]);
+  }, [session?.authenticated, isAdmin, canAccessVault, view, navigate]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -396,11 +461,6 @@ export default function App() {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'j') {
         event.preventDefault();
         setAiOpen((open) => !open);
-        return;
-      }
-      if (event.key === 'Escape') {
-        setCommandOpen(false);
-        setAiOpen(false);
         return;
       }
       if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -423,7 +483,7 @@ export default function App() {
     if (!isAdmin) return;
     api.hosts().then(setHosts).catch(() => setHosts([]));
     api.systemSettings()
-      .then((s) => setServerDefaults({ theme: s.defaultTheme, density: s.defaultDensity }))
+      .then((s) => setServerDefaults({ theme: s.defaultTheme }))
       .catch(() => undefined);
   }, [isAdmin]);
 
@@ -437,33 +497,50 @@ export default function App() {
     setTerminals((tabs) => tabs.map((tab) => (tab.id === id ? { ...tab, nonce: (tab.nonce ?? 0) + 1 } : tab)));
   }, []);
 
-  const openInspector = useCallback((id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => {
-    setInspector({ id, name, tab });
-  }, []);
+  const openInspector = useCallback(
+    (id: string, name?: string, tab?: InspectorTab) => {
+      setInspectorName(name);
+      patchRoute({ inspect: id, inspectTab: tab ?? 'overview' }, { replace: false });
+    },
+    [patchRoute]
+  );
 
-  const openStackByName = useCallback((name: string) => {
-    setRequestedStack(name);
-    setView('stacks');
-  }, []);
+  const closeInspector = useCallback(() => {
+    setInspectorName(undefined);
+    patchRoute({ inspect: undefined, inspectTab: undefined }, { replace: true });
+  }, [patchRoute]);
+
+  const openStackByName = useCallback(
+    (name: string) => {
+      navigate('stacks', { stack: name });
+    },
+    [navigate]
+  );
 
   const openAskAi = useCallback((prompt?: string) => {
     setAiPrompt(prompt ?? null);
     setAiOpen(true);
   }, []);
 
-  const openAuditWithFilter = useCallback((opts?: AuditFilterRequest) => {
-    setAuditFilterRequest(opts ?? null);
-    setView('audit');
-  }, []);
+  const openAuditWithFilter = useCallback(
+    (opts?: AuditFilterRequest) => {
+      navigate('audit', {
+        tab: opts?.tab ?? 'audit',
+        category: opts?.category,
+        target: opts?.target
+      });
+    },
+    [navigate]
+  );
 
   const aiContext = useMemo<AiPageContext>(
     () => ({
       view,
       hostId: activeHost ?? null,
-      selectedStack: requestedStack ?? undefined,
-      selectedContainer: inspector?.id ?? undefined
+      selectedStack: route.stack ?? undefined,
+      selectedContainer: route.inspect ?? undefined
     }),
-    [view, activeHost, requestedStack, inspector?.id]
+    [view, activeHost, route.stack, route.inspect]
   );
 
   const logout = useCallback(async () => {
@@ -475,15 +552,24 @@ export default function App() {
   if (!session?.authenticated) return <LoginView onAuthenticated={refreshSession} notify={notify} />;
 
   return (
-    <div className="flex min-h-[100dvh] bg-ink-950 text-slate-100">
+    <div className="flex min-h-[100dvh] bg-ink-950 text-fg-primary">
+      <a
+        href="#dm-main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[80] focus:rounded-lg focus:bg-accent focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-slate-950 focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
+
       <Sidebar
         view={view}
-        setView={setView}
+        setView={(v) => navigate(v)}
         nav={visibleNav}
         session={session}
+        isAdmin={isAdmin}
         appVersion={serverVersion}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
+        onOpenSelfUpdate={() => navigate('audit', { tab: 'self-update' })}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -502,11 +588,9 @@ export default function App() {
           onOpenTerminals={() => setTerminalOpen(true)}
           onOpenEvents={() => setEventsOpen(true)}
           themeMode={themeMode}
-          onCycleTheme={cycleThemeMode}
-          density={density}
-          onToggleDensity={toggleDensity}
+          onSetTheme={setThemeMode}
           onOpenAi={() => setAiOpen((o) => !o)}
-          onNavigate={setView}
+          onNavigate={(v, extra) => navigate(v, extra)}
           onLogout={logout}
         />
 
@@ -517,112 +601,159 @@ export default function App() {
             (tables and tab strips carry their own scroll containers), so clip horizontally
             here as a backstop — a stray wide or off-screen element must never turn the
             scroll area into a horizontally swipeable one on a phone. */}
-        <main className="dm-main min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-24 sm:pb-28 md:pb-8">
-          {view === 'portal' && <PortalLandingView notify={notify} openTerminal={openTerminal} isAdmin={isAdmin} />}
-          {view === 'dashboard' && (
-            <DashboardView
-              activeHost={activeHost}
-              setActiveHost={setActiveHost}
-              notify={notify}
-              setView={setView}
-              isAdmin={isAdmin}
-              session={session}
-              inspect={openInspector}
-              openTerminal={openTerminal}
-              onAskAi={openAskAi}
-            />
-          )}
-          {view === 'monitor' && isAdmin && (
-            <MonitorView
-              hosts={hosts}
-              activeHost={activeHost}
-              setActiveHost={setActiveHost}
-              notify={notify}
-              inspect={openInspector}
-              onNavigate={setView}
-              onAskAi={openAskAi}
-            />
-          )}
-          {view === 'audit' && isAdmin && (
-            <AuditLogsView
-              notify={notify}
-              initialFilter={auditFilterRequest}
-              onConsumedFilter={() => setAuditFilterRequest(null)}
-              onAskAi={openAskAi}
-            />
-          )}
-          {view === 'stacks' && (
-            <StacksView
-              activeHost={activeHost}
-              notify={notify}
-              inspect={openInspector}
-              openTerminal={openTerminal}
-              requestedStack={requestedStack}
-              onConsumedRequestedStack={() => setRequestedStack(null)}
-              onNavigate={setView}
-              onAskAi={openAskAi}
-              onOpenAudit={openAuditWithFilter}
-            />
-          )}
-          {view === 'vault' && canAccessVault && (
-            <VaultView
-              session={session}
-              notify={notify}
-              onNavigateToStack={openStackByName}
-              onOpenAudit={() => openAuditWithFilter({ category: 'Vault & Secrets' })}
-            />
-          )}
-          {view === 'containers' && (
-            <ContainersView
-              activeHost={activeHost}
-              notify={notify}
-              openTerminal={openTerminal}
-              inspect={openInspector}
-              setView={setView}
-            />
-          )}
-          {view === 'kubernetes' && <KubernetesView notify={notify} openTerminal={openTerminal} />}
-          {view === 'images' && <ImagesAndRegistriesView activeHost={activeHost} notify={notify} setView={setView} />}
-          {view === 'volumes' && isAdmin && (
-            <VolumesView activeHost={activeHost} notify={notify} setView={setView} onAskAi={openAskAi} />
-          )}
-          {view === 'networks' && isAdmin && (
-            <NetworksView activeHost={activeHost} notify={notify} setView={setView} onAskAi={openAskAi} />
-          )}
-          {view === 'hosts' && (
-            <HostsView notify={notify} refreshHosts={() => api.hosts().then(setHosts).catch(() => undefined)} />
-          )}
-          {view === 'users' && <UsersView notify={notify} session={session} />}
-          {view === 'security' && <SecurityAndSsoView notify={notify} onNavigate={setView} />}
-          {view === 'ai' && isAdmin && (
-            <AiSettingsView
-              notify={notify}
-              onNavigate={setView}
-              onOpenAi={openAskAi}
-              onOpenAudit={openAuditWithFilter}
-            />
-          )}
-          {view === 'updates' && <UpdatesView notify={notify} onNavigate={setView} onAskAi={openAskAi} onOpenAudit={openAuditWithFilter} />}
-          {view === 'settings' && (
-            <SettingsView
-              notify={notify}
-              onServerDefaultsUpdated={(theme, dens) => setServerDefaults({ theme, density: dens })}
-            />
-          )}
+        <main id="dm-main-content" tabIndex={-1} className="dm-main min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-24 outline-none sm:pb-28 md:pb-8">
+          <ErrorBoundary
+            scope="view"
+            resetKey={`${view}:${route.tab ?? ''}:${activeHost ?? 'local'}`}
+            onBackHome={() => navigate('dashboard')}
+          >
+            {view === 'portal' && <PortalLandingView notify={notify} openTerminal={openTerminal} isAdmin={isAdmin} />}
+            {view === 'dashboard' && (
+              <DashboardView
+                activeHost={activeHost}
+                setActiveHost={setActiveHost}
+                notify={notify}
+                setView={(v, extra) => navigate(v, extra)}
+                isAdmin={isAdmin}
+                session={session}
+                inspect={openInspector}
+                openTerminal={openTerminal}
+                onAskAi={openAskAi}
+              />
+            )}
+            {view === 'monitor' && isAdmin && (
+              <MonitorView
+                hosts={hosts}
+                activeHost={activeHost}
+                setActiveHost={setActiveHost}
+                notify={notify}
+                inspect={openInspector}
+                onNavigate={(v, extra) => navigate(v, extra)}
+                onAskAi={openAskAi}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+              />
+            )}
+            {view === 'audit' && isAdmin && (
+              <AuditLogsView
+                notify={notify}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+                routeCategory={route.category}
+                routeTarget={route.target}
+                onFilterRouteChange={(category, target) => patchRoute({ category, target }, { replace: true })}
+                onAskAi={openAskAi}
+              />
+            )}
+            {view === 'stacks' && isAdmin && (
+              <StacksView
+                activeHost={activeHost}
+                notify={notify}
+                inspect={openInspector}
+                openTerminal={openTerminal}
+                requestedStack={route.stack ?? null}
+                onStackSelected={(name) => patchRoute({ stack: name ?? undefined }, { replace: true })}
+                onNavigate={(v, extra) => navigate(v, extra)}
+                onAskAi={openAskAi}
+                onOpenAudit={openAuditWithFilter}
+              />
+            )}
+            {view === 'vault' && canAccessVault && (
+              <VaultView
+                session={session}
+                notify={notify}
+                onNavigateToStack={openStackByName}
+                onOpenAudit={() => openAuditWithFilter({ category: 'Vault & Secrets' })}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+                requestedSecretId={route.secret}
+                requestedDrawerTab={route.secretTab}
+                onSecretChange={(secretId, secretTab) =>
+                  patchRoute(
+                    { secret: secretId ?? undefined, secretTab: secretId ? secretTab : undefined },
+                    { replace: secretId === null }
+                  )
+                }
+              />
+            )}
+            {view === 'containers' && isAdmin && (
+              <ContainersView
+                activeHost={activeHost}
+                notify={notify}
+                openTerminal={openTerminal}
+                inspect={openInspector}
+                setView={(v, extra) => navigate(v, extra)}
+              />
+            )}
+            {view === 'kubernetes' && isAdmin && <KubernetesView notify={notify} openTerminal={openTerminal} />}
+            {view === 'resources' && isAdmin && (
+              <ResourcesView
+                activeHost={activeHost}
+                notify={notify}
+                setView={(v, extra) => navigate(v, extra)}
+                onAskAi={openAskAi}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+              />
+            )}
+            {view === 'hosts' && isAdmin && (
+              <HostsView
+                notify={notify}
+                refreshHosts={() => api.hosts().then(setHosts).catch(() => undefined)}
+                onNavigate={(v, extra) => navigate(v, extra)}
+              />
+            )}
+            {view === 'access' && isAdmin && (
+              <AccessAndSsoView
+                notify={notify}
+                session={session}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+                onNavigate={(v, extra) => navigate(v, extra)}
+              />
+            )}
+            {view === 'ai' && isAdmin && (
+              <AiSettingsView
+                notify={notify}
+                onNavigate={(v, extra) => navigate(v, extra)}
+                onOpenAi={openAskAi}
+                onOpenAudit={openAuditWithFilter}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+              />
+            )}
+            {view === 'settings' && isAdmin && (
+              <SettingsView
+                notify={notify}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+                onServerDefaultsUpdated={(theme) => setServerDefaults({ theme })}
+              />
+            )}
+            {view === 'account' && (
+              <MyAccountView
+                session={session}
+                notify={notify}
+                onNavigate={(v, extra) => navigate(v, extra)}
+              />
+            )}
+          </ErrorBoundary>
         </main>
       </div>
 
       <BottomNav
         view={view}
-        setView={setView}
+        setView={(v) => navigate(v)}
         nav={visibleNav}
         session={session}
+        hosts={hosts}
+        activeHost={activeHost}
+        setActiveHost={setActiveHost}
+        isAdmin={isAdmin}
         onInstall={installApp}
         appVersion={serverVersion}
         themeMode={themeMode}
         onSetTheme={setThemeMode}
-        density={density}
-        onToggleDensity={toggleDensity}
         onOpenAi={() => setAiOpen(true)}
       />
 
@@ -636,9 +767,11 @@ export default function App() {
           inspect={openInspector}
           openTerminal={openTerminal}
           openStack={openStackByName}
+          themeMode={themeMode}
+          onSetTheme={setThemeMode}
           onClose={() => setCommandOpen(false)}
-          onNavigate={(key) => {
-            setView(key);
+          onNavigate={(target, extra) => {
+            navigate(target, extra);
             setCommandOpen(false);
           }}
           actions={[
@@ -662,20 +795,21 @@ export default function App() {
           name={inspector.name}
           initialTab={inspector.tab}
           hostId={activeHost}
-          onClose={() => setInspector(null)}
+          onTabChange={(nextTab) => patchRoute({ inspectTab: nextTab }, { replace: true })}
+          onClose={closeInspector}
           notify={notify}
           openTerminal={openTerminal}
           onOpenStack={(stackName) => {
-            setInspector(null);
+            setInspectorName(undefined);
             openStackByName(stackName);
           }}
-          onNavigate={(targetView) => {
-            setInspector(null);
-            setView(targetView);
+          onNavigate={(targetView, extra) => {
+            setInspectorName(undefined);
+            navigate(targetView, extra);
           }}
           onAskAi={(prompt) => openAskAi(prompt)}
           onOpenAudit={(opts) => {
-            setInspector(null);
+            setInspectorName(undefined);
             openAuditWithFilter(opts);
           }}
         />
@@ -689,7 +823,7 @@ export default function App() {
             context={aiContext}
             initialPrompt={aiPrompt}
             onConsumedInitialPrompt={() => setAiPrompt(null)}
-            onNavigate={setView}
+            onNavigate={(v) => navigate(v)}
             notify={notify}
           />
         </Suspense>
@@ -719,12 +853,12 @@ export default function App() {
           notify={notify}
           onOpenAudit={() => {
             setEventsOpen(false);
-            setView('audit');
+            navigate('audit', { tab: 'audit' });
           }}
         />
       )}
 
-      {toast && <Toast key={toast.id} toast={toast} onClose={closeToast} />}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
@@ -794,7 +928,7 @@ function StepUpTotpModal({
 /** Non-blocking banner shown while the server is unreachable. */
 function ConnectionBanner({ version }: { version: string | null }) {
   return (
-    <div className="flex items-center gap-2 border-b border-amber-800/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-200 sm:px-5">
+    <div role="alert" aria-live="assertive" className="flex items-center gap-2 border-b border-amber-800/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-200 sm:px-5">
       <Icon name="alertTriangle" className="h-4 w-4 shrink-0" />
       <span className="min-w-0 flex-1">
         <strong>Server disconnected.</strong> Retrying automatically — changes are paused until the connection returns.
@@ -810,7 +944,7 @@ function ConnectionBanner({ version }: { version: string | null }) {
 /** Non-blocking banner shown when a redeploy changed the served app version. */
 function UpdateBanner({ version }: { version: string }) {
   return (
-    <div className="flex items-center gap-2 border-b border-emerald-800/60 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200 sm:px-5">
+    <div role="status" aria-live="polite" className="flex items-center gap-2 border-b border-emerald-800/60 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200 sm:px-5">
       <Icon name="refreshCw" className="h-4 w-4 shrink-0" />
       <span className="min-w-0 flex-1">
         <strong>App upgraded to v{version}.</strong> Reloading automatically to load the new version…
@@ -836,7 +970,7 @@ async function refreshServiceWorker(): Promise<void> {
 
 function Splash({ message }: { message: string }) {
   return (
-    <div className="flex min-h-[100dvh] items-center justify-center bg-ink-950 text-slate-400">
+    <div className="flex min-h-[100dvh] items-center justify-center bg-ink-950 text-fg-muted">
       <div className="flex flex-col items-center gap-3">
         <span className="inline-flex h-12 w-12 items-center justify-center rounded-2xl border border-ink-700 bg-ink-900 text-accent">
           <Icon name="box" className="h-6 w-6" />
@@ -847,93 +981,42 @@ function Splash({ message }: { message: string }) {
   );
 }
 
-/**
- * Transient notification. On a phone it spans the width (minus margins); on a wider screen it
- * shrinks to its content and centres. It animates in, then out on dismiss or after `durationMs`
- * (default 3.6 s, 5.2 s for errors; `0` is sticky — it stays until dismissed) — the lifetime is
- * kept in step with the exit animation so the element is unmounted only once it has finished leaving.
- */
-function Toast({ toast, onClose }: { toast: ToastState; onClose: () => void }) {
-  const [leaving, setLeaving] = useState(false);
-  const duration = toast.durationMs ?? (toast.tone === 'error' ? 5200 : 3600);
-
-  useEffect(() => {
-    if (duration <= 0) return undefined; // sticky: never auto-dismiss
-    const timer = window.setTimeout(() => setLeaving(true), duration);
-    return () => window.clearTimeout(timer);
-  }, [duration]);
-
-  useEffect(() => {
-    if (!leaving) return undefined;
-    const timer = window.setTimeout(onClose, 220);
-    return () => window.clearTimeout(timer);
-  }, [leaving, onClose]);
-
-  const tones: Record<ToastState['tone'], string> = {
-    info: 'border-ink-700',
-    success: 'border-emerald-800/70',
-    error: 'border-red-900/70'
-  };
-  const icons: Record<ToastState['tone'], IconName> = { info: 'info', success: 'circleCheck', error: 'circleAlert' };
-  const tint = toast.tone === 'error' ? 'text-red-300' : toast.tone === 'success' ? 'text-emerald-300' : 'text-accent';
-
-  return (
-    <div
-      role="status"
-      className={classNames(
-        // Phone: full width between 0.75rem margins. md+: shrink to content, centred.
-        'fixed bottom-24 left-3 right-3 z-[70] flex items-start gap-2 rounded-xl border bg-ink-850 px-3.5 py-2.5 text-sm shadow-2xl',
-        'md:bottom-6 md:left-1/2 md:right-auto md:max-w-md md:-translate-x-1/2',
-        leaving ? 'animate-toastOut motion-reduce:animate-none' : 'animate-toastIn motion-reduce:animate-none',
-        tones[toast.tone]
-      )}
-    >
-      <Icon name={icons[toast.tone]} className={classNames('mt-0.5 h-4 w-4 shrink-0', tint)} />
-      <span className="min-w-0 flex-1 break-words text-slate-200">{toast.text}</span>
-      <button
-        type="button"
-        className="mt-0.5 shrink-0 text-slate-400 hover:text-slate-200"
-        onClick={() => setLeaving(true)}
-        aria-label="Dismiss"
-      >
-        <Icon name="x" className="h-4 w-4" />
-      </button>
-    </div>
-  );
-}
-
 function Sidebar({
   view,
   setView,
   nav,
   session,
+  isAdmin,
   appVersion,
   collapsed,
-  onToggleCollapse
+  onToggleCollapse,
+  onOpenSelfUpdate
 }: {
-  view: ViewKey;
-  setView: (v: ViewKey) => void;
+  view: CanonicalViewKey;
+  setView: (v: CanonicalViewKey) => void;
   nav: NavItem[];
   session: SessionUser;
+  isAdmin: boolean;
   appVersion?: string | null;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  onOpenSelfUpdate: () => void;
 }) {
   return (
     <aside
       className={classNames(
-        'dm-sidebar sticky top-0 hidden h-[100dvh] shrink-0 flex-col border-r border-ink-800 bg-ink-900/60 p-3 backdrop-blur transition-[width] duration-150 md:flex',
+        'dm-sidebar sticky top-0 hidden h-[100dvh] shrink-0 flex-col border-r border-ink-800 bg-ink-900/90 p-3 transition-[width] duration-150 md:flex',
         collapsed ? 'w-16 items-center px-2' : 'w-60'
       )}
     >
       <div className={classNames('mb-4 flex items-center gap-2', collapsed ? 'flex-col' : 'px-1')}>
-        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-accent-soft/35 bg-gradient-to-br from-accent/25 via-ink-850 to-ink-900 text-accent shadow-sm">
+        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-ink-700/80 bg-ink-850 text-accent shadow-sm">
           <Icon name="box" className="h-5 w-5" />
         </span>
         {!collapsed && (
           <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-semibold tracking-tight">eh.DockManager</div>
-            <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">Enterprise Control</div>
+            <div className="truncate text-sm font-semibold tracking-tight text-fg-primary">eh.DockManager</div>
+            <div className="text-[10px] font-medium uppercase tracking-wider text-fg-muted">Control Plane</div>
           </div>
         )}
         <button
@@ -941,20 +1024,20 @@ function Sidebar({
           onClick={onToggleCollapse}
           title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-ink-800 hover:text-slate-200"
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-fg-muted hover:bg-ink-800 hover:text-fg-primary"
         >
           <Icon name={collapsed ? 'panelLeftOpen' : 'panelLeftClose'} className="h-4 w-4" />
         </button>
       </div>
 
-      <nav className="flex w-full flex-1 flex-col gap-4 overflow-y-auto">
-        {NAV_GROUPS.map((group) => {
+      <nav aria-label="Primary navigation" className="flex w-full flex-1 flex-col gap-3.5 overflow-y-auto">
+        {NAV_GROUPS.map((group, groupIdx) => {
           const items = nav.filter((item) => item.group === group);
           if (items.length === 0) return null;
           return (
-            <div key={group} className="flex flex-col gap-1">
+            <div key={group} className={classNames('flex flex-col gap-0.5', collapsed && groupIdx > 0 && 'border-t border-ink-800/80 pt-2')}>
               {!collapsed && (
-                <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">{group}</div>
+                <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">{group}</div>
               )}
               {items.map((item) => (
                 <button
@@ -964,9 +1047,9 @@ function Sidebar({
                   aria-current={view === item.key ? 'page' : undefined}
                   title={collapsed ? item.label : undefined}
                   className={classNames(
-                    'flex items-center rounded-lg py-2 text-sm transition-all duration-150',
+                    'flex items-center rounded-lg py-2 text-sm transition-colors duration-150',
                     collapsed ? 'justify-center px-2' : 'gap-3 px-3',
-                    view === item.key ? 'dm-nav-active font-medium text-white' : 'text-slate-400 hover:bg-ink-800/80 hover:text-slate-200'
+                    view === item.key ? 'dm-nav-active font-medium text-fg-primary' : 'text-fg-muted hover:bg-ink-800/70 hover:text-fg-primary'
                   )}
                 >
                   <Icon name={item.icon} className="h-4 w-4 shrink-0" />
@@ -978,29 +1061,50 @@ function Sidebar({
         })}
       </nav>
 
-      <div className={classNames('mt-3 w-full overflow-hidden rounded-xl border border-ink-800 bg-ink-900/60', collapsed && 'border-0 bg-transparent')}>
-        <div className={classNames('flex items-center gap-2', collapsed ? 'justify-center p-1' : 'p-2.5')}>
-          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300" title={session.username}>
+      <div className={classNames('mt-3 w-full overflow-hidden rounded-xl border border-ink-800 bg-ink-950/60', collapsed && 'border-0 bg-transparent')}>
+        <button
+          type="button"
+          onClick={() => setView('account')}
+          title="My Account & Security"
+          className={classNames(
+            'flex w-full items-center gap-2 text-left transition-colors hover:bg-ink-800/60',
+            collapsed ? 'justify-center rounded-lg p-1.5' : 'p-2.5',
+            view === 'account' && 'bg-ink-800/60'
+          )}
+        >
+          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-fg-secondary">
             <Icon name="user" className="h-4 w-4" />
           </span>
           {!collapsed && (
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-2">
-                <span className="min-w-0 truncate text-xs font-medium text-slate-200">{session.username}</span>
+                <span className="min-w-0 truncate text-xs font-medium text-fg-primary">{session.username}</span>
                 <span className="shrink-0">
                   <RoleBadge role={session.role} withLabel={false} />
                 </span>
               </div>
+              <div className="truncate text-[10px] text-fg-muted">Account &amp; MFA</div>
             </div>
           )}
-        </div>
+        </button>
         {!collapsed && appVersion && (
-          <div
-            className="border-t border-ink-800 px-2.5 py-1.5 text-center font-mono text-[10px] text-slate-400"
-            title={`Application version (build): ${appVersion}`}
-          >
-            v{appVersion}
-          </div>
+          isAdmin ? (
+            <button
+              type="button"
+              onClick={onOpenSelfUpdate}
+              className="w-full border-t border-ink-800 px-2.5 py-1.5 text-center font-mono text-[10px] text-fg-muted transition-colors hover:bg-ink-800/50 hover:text-accent"
+              title={`Application version (build): ${appVersion} — click to view updates`}
+            >
+              v{appVersion}
+            </button>
+          ) : (
+            <div
+              className="border-t border-ink-800 px-2.5 py-1.5 text-center font-mono text-[10px] text-fg-muted"
+              title={`Application version (build): ${appVersion}`}
+            >
+              v{appVersion}
+            </div>
+          )
         )}
       </div>
     </aside>
@@ -1022,14 +1126,12 @@ function TopBar({
   onOpenTerminals,
   onOpenEvents,
   themeMode,
-  onCycleTheme,
-  density,
-  onToggleDensity,
+  onSetTheme,
   onOpenAi,
   onNavigate,
   onLogout
 }: {
-  view: ViewKey;
+  view: CanonicalViewKey;
   session: SessionUser;
   hosts: DockerHostInfo[];
   activeHost?: number;
@@ -1043,86 +1145,114 @@ function TopBar({
   onOpenTerminals: () => void;
   onOpenEvents: () => void;
   themeMode: ThemeMode;
-  onCycleTheme: () => void;
-  density: DensityMode;
-  onToggleDensity: () => void;
+  onSetTheme: (mode: ThemeMode) => void;
   onOpenAi: () => void;
-  onNavigate: (v: ViewKey) => void;
+  onNavigate: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
   onLogout: () => void;
 }) {
   const current = navByKey(view);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const menuBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!menuOpen) return undefined;
     const onDown = (event: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenuOpen(false);
     };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMenuOpen(false);
+        menuBtnRef.current?.focus();
+      }
+    };
     document.addEventListener('pointerdown', onDown);
-    return () => document.removeEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [menuOpen]);
 
   return (
-    <header className="sticky top-0 z-30 flex items-center gap-2 border-b border-ink-800 bg-ink-900/80 px-3 py-2 backdrop-blur sm:px-5">
+    <header className="sticky top-0 z-30 flex items-center gap-2 border-b border-ink-800 bg-ink-900/90 px-3 py-2 backdrop-blur sm:px-5">
       <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-ink-700 bg-ink-850 text-accent md:hidden">
         <Icon name="box" className="h-4 w-4" />
       </span>
       <div className="min-w-0 flex-1 md:hidden">
-        <div className="truncate text-sm font-semibold">{current?.label ?? 'eh.DockManager'}</div>
+        <div className="truncate text-sm font-semibold text-fg-primary">{current?.label ?? 'eh.DockManager'}</div>
       </div>
 
-      {isAdmin && (
-        <div className="hidden items-center gap-2 md:flex">
-          {current && (
-            <div className="hidden items-center gap-1.5 rounded-lg border border-ink-800 bg-ink-950/50 px-2.5 py-1 text-xs xl:flex">
-              <span className="text-slate-500">{current.group}</span>
-              <span className="text-slate-600">/</span>
-              <span className="font-medium text-slate-200">{current.label}</span>
-            </div>
-          )}
-          <label className="label mb-0" htmlFor="host-switch">Host</label>
-          <select
-            id="host-switch"
-            aria-label="Docker host"
-            className="input w-48 py-1"
-            value={activeHost ?? ''}
-            onChange={(event) => setActiveHost(event.target.value ? Number(event.target.value) : undefined)}
-          >
-            <option value="">Local (default)</option>
-            {hosts.map((host) => (
-              <option key={host.id} value={host.id}>{host.name} · {host.kind}</option>
-            ))}
-          </select>
-        </div>
-      )}
+      <div className="hidden min-w-0 flex-1 items-center gap-2 md:flex">
+        {current && (
+          <div className="flex min-w-0 items-center gap-1.5 text-xs">
+            <span className="hidden shrink-0 text-fg-subtle xl:inline">{current.group}</span>
+            <span className="hidden shrink-0 text-fg-subtle xl:inline">/</span>
+            <span className="truncate font-medium text-fg-primary">{current.label}</span>
+          </div>
+        )}
+        {isAdmin && (
+          <div className="ml-1 flex min-w-0 max-w-[9.5rem] items-center gap-1.5 rounded-lg border border-ink-700/80 bg-ink-950/60 px-2 py-0.5 lg:max-w-[12.5rem]">
+            <Icon name="server" className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+            <select
+              id="host-switch"
+              aria-label="Docker host"
+              className="w-full min-w-0 truncate bg-transparent py-1 pr-1 text-xs font-medium text-fg-primary outline-none"
+              value={activeHost ?? ''}
+              onChange={(event) => setActiveHost(event.target.value ? Number(event.target.value) : undefined)}
+            >
+              <option value="" className="bg-ink-900 text-fg-primary">Local (default)</option>
+              {hosts.map((host) => (
+                <option key={host.id} value={host.id} className="bg-ink-900 text-fg-primary">
+                  {host.name} · {host.kind}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
 
-      <div className="ml-auto flex items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
         {terminalsCount > 0 && !terminalOpen && (
           <button
             type="button"
-            className="btn-ghost border-accent-soft/40 bg-accent-muted/30 px-2 py-1 text-xs text-accent"
+            className="btn-ghost border-accent-soft/40 bg-accent-muted/30 px-2 py-1 text-xs text-accent lg:px-2.5"
             onClick={onOpenTerminals}
             title={`Show ${terminalsCount} running terminal session${terminalsCount === 1 ? '' : 's'}`}
             aria-label={`Show ${terminalsCount} open terminals`}
           >
             <Icon name="terminal" className="h-4 w-4" />
-            <span className="hidden sm:inline">Terminals</span>
+            <span className="hidden lg:inline">Terminals</span>
             <span className="badge border border-accent-soft/40 bg-ink-900 px-1.5 py-0 text-[10px] text-accent">{terminalsCount}</span>
           </button>
         )}
-        {canInstall && (
-          <button
-            type="button"
-            className="btn-ghost hidden px-2 py-1 text-xs sm:inline-flex"
-            onClick={onInstall}
-            title="Install eh.DockManager as an app — the device must trust this site's certificate"
-            aria-label="Install the app"
-          >
-            <Icon name="download" className="h-4 w-4" />
-            <span className="hidden md:inline">Install</span>
-          </button>
-        )}
+
+        <button
+          type="button"
+          className="btn-ghost min-w-0 justify-between px-2 py-1 text-xs lg:w-44 lg:px-2.5 xl:w-60"
+          onClick={onCommand}
+          title="Command palette — jump to any view, container, stack or action (Ctrl/⌘+K)"
+          aria-label="Search or jump to command"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Icon name="search" className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+            <span className="hidden truncate text-fg-muted lg:inline">Search or jump…</span>
+          </span>
+          <kbd className="hidden rounded border border-ink-700 bg-ink-950/70 px-1 py-0.5 text-[10px] text-fg-muted lg:inline">⌘K</kbd>
+        </button>
+
+        <button
+          type="button"
+          className="btn-ghost border-accent-soft/35 bg-accent-muted/20 px-2 py-1 text-xs text-accent lg:px-2.5"
+          onClick={onOpenAi}
+          title="Contextual AI Assistant (Ctrl/⌘+J)"
+          aria-label="Open AI Assistant"
+        >
+          <Icon name="bot" className="h-4 w-4" />
+          <span className="hidden lg:inline">Ask AI</span>
+        </button>
+
         {isAdmin && (
           <button
             type="button"
@@ -1132,96 +1262,110 @@ function TopBar({
             aria-label="Recent events"
           >
             <Icon name="bell" className="h-4 w-4" />
-            <span className="hidden sm:inline">Events</span>
           </button>
         )}
-        <button
-          type="button"
-          className="btn-ghost hidden px-2 py-1 text-xs sm:inline-flex"
-          onClick={onToggleDensity}
-          title={`Layout density: ${density === 'compact' ? 'Compact (click for Airy)' : 'Airy (click for Compact)'}`}
-          aria-label="Toggle layout density"
-        >
-          <Icon name={density === 'compact' ? 'rows' : 'layoutGrid'} className="h-4 w-4" />
-          <span className="hidden lg:inline">{density === 'compact' ? 'Compact' : 'Airy'}</span>
-        </button>
-        <button
-          type="button"
-          className="btn-ghost hidden px-2 py-1 text-xs sm:inline-flex"
-          onClick={onCycleTheme}
-          title={`Theme: ${themeMode} (click to switch Dark / Light / System)`}
-          aria-label={`Switch theme (currently ${themeMode})`}
-        >
-          <Icon name={themeMode === 'light' ? 'sun' : themeMode === 'system' ? 'monitor' : 'moon'} className="h-4 w-4" />
-          <span className="hidden lg:inline capitalize">{themeMode}</span>
-        </button>
-        <button
-          type="button"
-          className="btn-ghost border-accent-soft/45 bg-gradient-to-r from-accent-muted/40 to-sky-900/30 px-2.5 py-1 text-xs text-accent"
-          onClick={onOpenAi}
-          title="Contextual AI Assistant (Ctrl/⌘+J)"
-          aria-label="Open AI Assistant"
-        >
-          <Icon name="bot" className="h-4 w-4" />
-          <span className="hidden sm:inline">Ask AI</span>
-        </button>
-        <button
-          type="button"
-          className="btn-ghost px-2.5 py-1 text-xs"
-          onClick={onCommand}
-          title="Command palette — jump to any view or run an action (Ctrl/⌘+K)"
-          aria-label="Commands"
-        >
-          <Icon name="search" className="h-3.5 w-3.5" />
-          <span className="hidden md:inline text-slate-300">Commands</span>
-          <kbd className="hidden rounded border border-ink-700 bg-ink-950/70 px-1 py-0.5 text-[10px] text-slate-400 xl:inline">⌘K</kbd>
-        </button>
 
         <div className="relative" ref={menuRef}>
           <button
+            ref={menuBtnRef}
             type="button"
-            className="flex items-center gap-2 rounded-lg border border-ink-700 bg-ink-800/60 px-2 py-1.5 text-xs hover:bg-ink-700"
+            className="flex items-center gap-2 rounded-lg border border-ink-700/80 bg-ink-800/60 px-2 py-1.5 text-xs hover:bg-ink-800"
             onClick={() => setMenuOpen((value) => !value)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
           >
-            <span className="hidden max-w-[8rem] truncate text-slate-200 sm:inline">{session.username}</span>
+            <span className="hidden max-w-[7rem] truncate text-fg-primary xl:inline">{session.username}</span>
             <RoleBadge role={session.role} withLabel={false} />
-            <Icon name="chevronDown" className="h-3.5 w-3.5 text-slate-400" />
+            <Icon name="chevronDown" className="h-3.5 w-3.5 text-fg-muted" />
           </button>
           {menuOpen && (
-            <div role="menu" className="absolute right-0 z-50 mt-2 w-64 overflow-hidden rounded-xl border border-ink-700 bg-ink-850 shadow-2xl">
+            <div role="menu" className="absolute right-0 z-50 mt-2 w-64 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-xl border border-ink-700 bg-ink-850 shadow-2xl">
               <div className="border-b border-ink-800 p-3">
-                <div className="text-sm font-semibold text-slate-100">{session.username}</div>
-                {session.email && <div className="truncate text-xs text-slate-400">{session.email}</div>}
+                <div className="truncate text-sm font-semibold text-fg-primary" title={session.username}>{session.username}</div>
+                {session.email && <div className="truncate text-xs text-fg-muted">{session.email}</div>}
                 <div className="mt-1.5 flex items-center gap-2"><RoleBadge role={session.role} /></div>
-                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">{roleBlurb(session.role)}</p>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-fg-muted">{roleBlurb(session.role)}</p>
               </div>
-              {isAdmin && (
-                <div className="p-1">
-                  <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={() => { onNavigate('users'); setMenuOpen(false); }}>
-                    <Icon name="users" className="h-4 w-4" /> Users &amp; roles
-                  </button>
-                  <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={() => { onNavigate('ai'); setMenuOpen(false); }}>
-                    <Icon name="sparkles" className="h-4 w-4 text-accent" /> AI &amp; Guardrails
-                  </button>
-                  <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={() => { onNavigate('settings'); setMenuOpen(false); }}>
-                    <Icon name="settings" className="h-4 w-4" /> Settings
+              <div className="p-1">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-fg-secondary hover:bg-ink-800 hover:text-fg-primary"
+                  onClick={() => { onNavigate('account'); setMenuOpen(false); }}
+                >
+                  <Icon name="user" className="h-4 w-4" /> My Account &amp; Security
+                </button>
+                {isAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-fg-secondary hover:bg-ink-800 hover:text-fg-primary"
+                      onClick={() => { onNavigate('access'); setMenuOpen(false); }}
+                    >
+                      <Icon name="shieldCheck" className="h-4 w-4" /> Access &amp; SSO
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-fg-secondary hover:bg-ink-800 hover:text-fg-primary"
+                      onClick={() => { onNavigate('ai'); setMenuOpen(false); }}
+                    >
+                      <Icon name="sparkles" className="h-4 w-4 text-accent" /> AI &amp; Guardrails
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-fg-secondary hover:bg-ink-800 hover:text-fg-primary"
+                      onClick={() => { onNavigate('settings'); setMenuOpen(false); }}
+                    >
+                      <Icon name="settings" className="h-4 w-4" /> Settings
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="border-t border-ink-800 p-2">
+                <div className="mb-1.5 px-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">Theme</div>
+                <div className="grid grid-cols-3 gap-1 rounded-lg border border-ink-800 bg-ink-900 p-0.5">
+                  {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={themeMode === t}
+                      onClick={() => onSetTheme(t)}
+                      className={classNames(
+                        'flex items-center justify-center gap-1 rounded-md py-1 text-[11px] capitalize transition-colors',
+                        themeMode === t
+                          ? 'bg-ink-800 font-semibold text-accent shadow-sm'
+                          : 'text-fg-muted hover:text-fg-primary'
+                      )}
+                    >
+                      <Icon name={t === 'light' ? 'sun' : t === 'system' ? 'monitor' : 'moon'} className="h-3 w-3" />
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {canInstall && (
+                <div className="border-t border-ink-800 p-1">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-fg-secondary hover:bg-ink-800 hover:text-fg-primary"
+                    onClick={() => { setMenuOpen(false); onInstall(); }}
+                  >
+                    <Icon name="download" className="h-4 w-4" /> Install app (PWA)
                   </button>
                 </div>
               )}
-              <div className="border-t border-ink-800 p-1 sm:hidden">
-                <button type="button" role="menuitem" className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={onCycleTheme}>
-                  <span className="flex items-center gap-2"><Icon name={themeMode === 'light' ? 'sun' : themeMode === 'system' ? 'monitor' : 'moon'} className="h-4 w-4" /> Theme</span>
-                  <span className="text-xs capitalize text-slate-400">{themeMode}</span>
-                </button>
-                <button type="button" role="menuitem" className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm text-slate-300 hover:bg-ink-800" onClick={onToggleDensity}>
-                  <span className="flex items-center gap-2"><Icon name={density === 'compact' ? 'rows' : 'layoutGrid'} className="h-4 w-4" /> Density</span>
-                  <span className="text-xs text-slate-400">{density === 'compact' ? 'Compact' : 'Airy'}</span>
-                </button>
-              </div>
               <div className="border-t border-ink-800 p-1">
-                <button type="button" role="menuitem" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-red-200 hover:bg-red-950/40" onClick={() => { setMenuOpen(false); onLogout(); }}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-red-300 hover:bg-red-950/40"
+                  onClick={() => { setMenuOpen(false); onLogout(); }}
+                >
                   <Icon name="logOut" className="h-4 w-4" /> Sign out
                 </button>
               </div>
@@ -1238,46 +1382,52 @@ function BottomNav({
   setView,
   nav,
   session,
+  hosts,
+  activeHost,
+  setActiveHost,
+  isAdmin,
   onInstall,
   appVersion,
   themeMode,
   onSetTheme,
-  density,
-  onToggleDensity,
   onOpenAi
 }: {
-  view: ViewKey;
-  setView: (v: ViewKey) => void;
+  view: CanonicalViewKey;
+  setView: (v: CanonicalViewKey) => void;
   nav: NavItem[];
   session: SessionUser;
+  hosts: DockerHostInfo[];
+  activeHost?: number;
+  setActiveHost: (id?: number) => void;
+  isAdmin: boolean;
   onInstall: () => void;
   appVersion?: string | null;
   themeMode: ThemeMode;
   onSetTheme: (m: ThemeMode) => void;
-  density: DensityMode;
-  onToggleDensity: () => void;
   onOpenAi: () => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const primary = PRIMARY_MOBILE.map((key) => nav.find((item) => item.key === key)).filter(Boolean) as NavItem[];
   return (
     <>
-      <nav className="fixed inset-x-0 bottom-0 z-40 flex border-t border-ink-800 bg-ink-900/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
+      <nav aria-label="Mobile navigation" className="fixed inset-x-0 bottom-0 z-40 flex border-t border-ink-800 bg-ink-900/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
         {primary.map((item) => (
           <button
             key={item.key}
             type="button"
             onClick={() => setView(item.key)}
-            className={classNames('flex min-h-[56px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px]', view === item.key ? 'text-accent' : 'text-slate-400')}
+            aria-current={view === item.key ? 'page' : undefined}
+            className={classNames('flex min-h-[56px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[10px]', view === item.key ? 'text-accent' : 'text-fg-muted')}
           >
             <Icon name={item.icon} className="h-5 w-5" />
-            {item.label}
+            <span className="max-w-full truncate">{item.key === 'portal' ? 'Portal' : item.label}</span>
           </button>
         ))}
         <button
           type="button"
           onClick={() => setMoreOpen(true)}
-          className={classNames('flex min-h-[56px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px]', primary.some((p) => p.key === view) ? 'text-slate-400' : 'text-accent')}
+          aria-expanded={moreOpen}
+          className={classNames('flex min-h-[56px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[10px]', primary.some((p) => p.key === view) ? 'text-fg-muted' : 'text-accent')}
         >
           <Icon name="moreHorizontal" className="h-5 w-5" />
           More
@@ -1288,14 +1438,16 @@ function BottomNav({
           nav={nav}
           view={view}
           session={session}
+          hosts={hosts}
+          activeHost={activeHost}
+          setActiveHost={setActiveHost}
+          isAdmin={isAdmin}
           onClose={() => setMoreOpen(false)}
           onNavigate={(key) => { setView(key); setMoreOpen(false); }}
           onInstall={onInstall}
           appVersion={appVersion}
           themeMode={themeMode}
           onSetTheme={onSetTheme}
-          density={density}
-          onToggleDensity={onToggleDensity}
           onOpenAi={() => { setMoreOpen(false); onOpenAi(); }}
         />
       )}
@@ -1307,66 +1459,117 @@ function MoreSheet({
   nav,
   view,
   session,
+  hosts,
+  activeHost,
+  setActiveHost,
+  isAdmin,
   onClose,
   onNavigate,
   onInstall,
   appVersion,
   themeMode,
   onSetTheme,
-  density,
-  onToggleDensity,
   onOpenAi
 }: {
   nav: NavItem[];
-  view: ViewKey;
+  view: CanonicalViewKey;
   session: SessionUser;
+  hosts: DockerHostInfo[];
+  activeHost?: number;
+  setActiveHost: (id?: number) => void;
+  isAdmin: boolean;
   onClose: () => void;
-  onNavigate: (key: ViewKey) => void;
+  onNavigate: (key: CanonicalViewKey) => void;
   onInstall: () => void;
   appVersion?: string | null;
   themeMode: ThemeMode;
   onSetTheme: (m: ThemeMode) => void;
-  density: DensityMode;
-  onToggleDensity: () => void;
   onOpenAi: () => void;
 }) {
   const standalone = typeof window !== 'undefined' && window.matchMedia('(display-mode: standalone)').matches;
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(sheetRef, onClose);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-end bg-black/60 md:hidden" onClick={onClose}>
-      <div className="max-h-[85dvh] w-full overflow-y-auto rounded-t-2xl border-t border-ink-700 bg-ink-900 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]" onClick={(event) => event.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-end bg-black/60 backdrop-blur-[1px] md:hidden" onClick={onClose}>
+      <div
+        ref={sheetRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="All views"
+        tabIndex={-1}
+        className="max-h-[85dvh] w-full overflow-y-auto rounded-t-2xl border-t border-ink-700 bg-ink-900 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] outline-none"
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="mb-3 flex items-center gap-2">
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-semibold">All views</div>
-            <div className="truncate text-[11px] text-slate-400">Signed in as {session.username} · {session.role}</div>
+            <div className="text-sm font-semibold text-fg-primary">All views</div>
+            <div className="truncate text-[11px] text-fg-muted">Signed in as {session.username} · {session.role}</div>
           </div>
           <button type="button" className="btn-ghost px-2 py-1" onClick={onClose} aria-label="Close menu">
             <Icon name="x" className="h-4 w-4" />
           </button>
         </div>
-        <div className="grid grid-cols-3 gap-2">
-          {nav.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => onNavigate(item.key)}
-              className={classNames(
-                'flex flex-col items-center gap-1.5 rounded-xl border p-3 text-[11px]',
-                view === item.key ? 'border-accent-soft/50 bg-accent-muted/40 text-white' : 'border-ink-800 bg-ink-850/60 text-slate-300'
-              )}
+
+        {isAdmin && hosts.length > 0 && (
+          <div className="mb-3 rounded-xl border border-ink-800 bg-ink-850/60 p-2.5">
+            <label htmlFor="mobile-host-switch" className="mb-1 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+              <Icon name="server" className="h-3 w-3" /> Active Docker host
+            </label>
+            <select
+              id="mobile-host-switch"
+              className="input w-full text-xs"
+              value={activeHost ?? ''}
+              onChange={(event) => setActiveHost(event.target.value ? Number(event.target.value) : undefined)}
             >
-              <Icon name={item.icon} className="h-5 w-5" />
-              {item.label}
-            </button>
-          ))}
+              <option value="">Local (default)</option>
+              {hosts.map((host) => (
+                <option key={host.id} value={host.id}>
+                  {host.name} · {host.kind}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="space-y-3">
+          {NAV_GROUPS.map((group) => {
+            const items = nav.filter((item) => item.group === group);
+            if (items.length === 0) return null;
+            return (
+              <div key={group}>
+                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">{group}</div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {items.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => onNavigate(item.key)}
+                      className={classNames(
+                        'flex flex-col items-center gap-1.5 rounded-xl border p-2.5 text-center text-[11px]',
+                        view === item.key ? 'border-accent-soft/50 bg-accent-muted/40 text-fg-primary' : 'border-ink-800 bg-ink-850/60 text-fg-secondary'
+                      )}
+                    >
+                      <Icon name={item.icon} className="h-5 w-5" />
+                      <span className="line-clamp-2 max-w-full leading-tight">{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         <div className="mt-3 grid grid-cols-2 gap-2 border-t border-ink-800 pt-3">
           <button type="button" onClick={onOpenAi} className="btn-primary text-xs">
-            <Icon name="bot" className="h-4 w-4" /> Ask AI Assistant
+            <Icon name="bot" className="h-4 w-4" /> Ask AI
           </button>
-          <button type="button" onClick={onToggleDensity} className="btn-ghost text-xs">
-            <Icon name={density === 'compact' ? 'rows' : 'layoutGrid'} className="h-4 w-4" />
-            Density: {density === 'compact' ? 'Compact' : 'Airy'}
+          <button
+            type="button"
+            onClick={() => onNavigate('account')}
+            className={classNames('btn-ghost text-xs', view === 'account' && 'border-accent-soft/60 text-accent')}
+          >
+            <Icon name="user" className="h-4 w-4" /> My Account
           </button>
         </div>
         <div className="mt-2 grid grid-cols-3 gap-1.5">
@@ -1377,7 +1580,7 @@ function MoreSheet({
               onClick={() => onSetTheme(t)}
               className={classNames(
                 'flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs capitalize',
-                themeMode === t ? 'border-accent-soft bg-accent-muted/40 font-semibold text-accent' : 'border-ink-800 bg-ink-850/60 text-slate-400'
+                themeMode === t ? 'border-accent-soft bg-accent-muted/40 font-semibold text-accent' : 'border-ink-800 bg-ink-850/60 text-fg-muted'
               )}
             >
               <Icon name={t === 'light' ? 'sun' : t === 'system' ? 'monitor' : 'moon'} className="h-3.5 w-3.5" />
@@ -1391,8 +1594,8 @@ function MoreSheet({
             <Icon name="download" className="h-4 w-4" /> Install app (PWA)
           </button>
         )}
-        <div className="mt-3 flex items-center justify-between border-t border-ink-800 pt-3 text-[11px] text-slate-400">
-          <span className="font-semibold text-slate-300">eh.DockManager</span>
+        <div className="mt-3 flex items-center justify-between border-t border-ink-800 pt-3 text-[11px] text-fg-muted">
+          <span className="font-semibold text-fg-secondary">eh.DockManager</span>
           {appVersion && (
             <span className="font-mono" title={`Application version (build): ${appVersion}`}>v{appVersion}</span>
           )}
@@ -1411,6 +1614,8 @@ function CommandPalette({
   inspect,
   openTerminal,
   openStack,
+  themeMode,
+  onSetTheme,
   onClose,
   onNavigate,
   actions
@@ -1420,11 +1625,13 @@ function CommandPalette({
   hosts: DockerHostInfo[];
   activeHost?: number;
   setActiveHost: (id?: number) => void;
-  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
+  inspect: (id: string, name?: string, tab?: InspectorTab) => void;
   openTerminal: OpenTerminal;
   openStack: (name: string) => void;
+  themeMode: ThemeMode;
+  onSetTheme: (m: ThemeMode) => void;
   onClose: () => void;
-  onNavigate: (key: ViewKey) => void;
+  onNavigate: (target: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
   actions: { label: string; icon: IconName; run: () => void | Promise<void> }[];
 }) {
   const [query, setQuery] = useState('');
@@ -1433,6 +1640,8 @@ function CommandPalette({
   const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
   const [stacks, setStacks] = useState<StackSummary[]>([]);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(panelRef, onClose);
 
   useEffect(() => {
     let cancelled = false;
@@ -1447,7 +1656,34 @@ function CommandPalette({
   const items = useMemo(() => {
     const out: { key: string; label: string; icon: IconName; hint: string; group: string; run: () => void | Promise<void> }[] = [
       ...nav.map((n) => ({ key: `nav-${n.key}`, label: `Go to ${n.label}`, icon: n.icon, hint: n.blurb, group: 'Views', run: () => onNavigate(n.key) })),
-      ...actions.map((a) => ({ key: `act-${a.label}`, label: a.label, icon: a.icon, hint: '', group: 'Actions', run: a.run }))
+      {
+        key: 'nav-account',
+        label: 'Go to My Account & Security',
+        icon: 'user',
+        hint: ACCOUNT_NAV_META.blurb,
+        group: 'Views',
+        run: () => onNavigate('account')
+      },
+      ...(isAdmin
+        ? [
+            { key: 'tab-images', label: 'Resources → Images & Registries', icon: 'disc' as IconName, hint: 'Pull, build, push and prune local images', group: 'Views', run: () => onNavigate('resources', { tab: 'images' }) },
+            { key: 'tab-volumes', label: 'Resources → Volumes', icon: 'hardDrive' as IconName, hint: 'Persistent Docker volumes & dangling prune', group: 'Views', run: () => onNavigate('resources', { tab: 'volumes' }) },
+            { key: 'tab-networks', label: 'Resources → Networks', icon: 'network' as IconName, hint: 'Bridge, overlay and macvlan Docker networks', group: 'Views', run: () => onNavigate('resources', { tab: 'networks' }) },
+            { key: 'tab-self-update', label: 'Activity & Updates → App Updates', icon: 'download' as IconName, hint: 'Check for DockManager updates, schedule & rollback', group: 'Views', run: () => onNavigate('audit', { tab: 'self-update' }) },
+            { key: 'tab-sso', label: 'Access & SSO → SSO Providers (OIDC & SAML)', icon: 'shield' as IconName, hint: 'Google/Microsoft OIDC and SAML 2.0 SP/IdP', group: 'Views', run: () => onNavigate('access', { tab: 'sso' }) },
+            { key: 'tab-mcp', label: 'Access & SSO → MCP API Keys', icon: 'key' as IconName, hint: 'Scoped bearer tokens for external MCP clients', group: 'Views', run: () => onNavigate('access', { tab: 'mcp' }) },
+            { key: 'tab-webhooks', label: 'Settings → Webhooks', icon: 'webhook' as IconName, hint: 'Discord, Slack, Telegram, Ntfy, Gotify & HMAC alerts', group: 'Views', run: () => onNavigate('settings', { tab: 'webhooks' }) }
+          ]
+        : []),
+      ...actions.map((a) => ({ key: `act-${a.label}`, label: a.label, icon: a.icon, hint: '', group: 'Actions', run: a.run })),
+      ...(['dark', 'light', 'system'] as ThemeMode[]).map((mode) => ({
+        key: `theme-${mode}`,
+        label: `Switch theme → ${mode[0].toUpperCase()}${mode.slice(1)}`,
+        icon: (mode === 'light' ? 'sun' : mode === 'system' ? 'monitor' : 'moon') as IconName,
+        hint: themeMode === mode ? 'Currently active' : 'Apply appearance preference',
+        group: 'Preferences',
+        run: () => onSetTheme(mode)
+      }))
     ];
     if (isAdmin && hosts.length > 0) {
       out.push({
@@ -1513,7 +1749,7 @@ function CommandPalette({
       }
     }
     return out;
-  }, [nav, actions, onNavigate, isAdmin, hosts, activeHost, setActiveHost, portalApps, stacks, containers, inspect, openTerminal, openStack]);
+  }, [nav, actions, onNavigate, isAdmin, hosts, activeHost, setActiveHost, portalApps, stacks, containers, inspect, openTerminal, openStack, themeMode, onSetTheme]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1537,14 +1773,22 @@ function CommandPalette({
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/60 p-4 pt-16 sm:pt-24" onClick={onClose}>
-      <div className="card w-full max-w-lg overflow-hidden" onClick={(event) => event.stopPropagation()}>
+    <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/60 p-4 pt-16 backdrop-blur-[2px] sm:pt-24" onClick={onClose}>
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
+        tabIndex={-1}
+        className="card w-full max-w-lg overflow-hidden outline-none"
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="flex items-center gap-2 border-b border-ink-700 px-4 py-3">
-          <Icon name="search" className="h-4 w-4 text-slate-400" />
+          <Icon name="search" className="h-4 w-4 text-fg-muted" />
           <input
             autoFocus
-            className="w-full bg-transparent text-sm outline-none"
-            placeholder="Type a command, container, stack or app…"
+            className="w-full bg-transparent text-sm text-fg-primary outline-none"
+            placeholder="Type a command or search…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
@@ -1557,20 +1801,17 @@ function CommandPalette({
               } else if (event.key === 'Enter') {
                 event.preventDefault();
                 execute(filtered[activeIndex]);
-              } else if (event.key === 'Escape') {
-                event.preventDefault();
-                onClose();
               }
             }}
           />
-          <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">Esc</kbd>
+          <kbd className="rounded border border-ink-600 px-1 text-[10px] text-fg-muted">Esc</kbd>
         </div>
-        <p className="border-b border-ink-700 px-4 py-1.5 text-[11px] text-slate-400">
-          Use <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">↑</kbd>{' '}
-          <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">↓</kbd> and{' '}
-          <kbd className="rounded border border-ink-600 px-1 text-[10px] text-slate-400">Enter</kbd> to jump to views,
+        <p className="border-b border-ink-700 px-4 py-1.5 text-[11px] text-fg-muted">
+          Use <kbd className="rounded border border-ink-600 px-1 text-[10px]">↑</kbd>{' '}
+          <kbd className="rounded border border-ink-600 px-1 text-[10px]">↓</kbd> and{' '}
+          <kbd className="rounded border border-ink-600 px-1 text-[10px]">Enter</kbd> to jump to views,
           containers, stacks, portal apps or hosts. Press{' '}
-          <kbd className="mx-0.5 rounded border border-ink-600 px-1 text-[10px] text-slate-400">Ctrl/⌘ K</kbd>{' '}
+          <kbd className="mx-0.5 rounded border border-ink-600 px-1 text-[10px]">Ctrl/⌘ K</kbd>{' '}
           anywhere to toggle.
         </p>
         <div ref={listRef} className="max-h-80 overflow-y-auto p-1" role="listbox">
@@ -1583,20 +1824,20 @@ function CommandPalette({
               type="button"
               className={classNames(
                 'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left',
-                idx === activeIndex ? 'bg-accent-muted/40 text-white' : 'hover:bg-ink-800'
+                idx === activeIndex ? 'bg-accent-muted/40 text-fg-primary' : 'hover:bg-ink-800'
               )}
               onMouseEnter={() => setActiveIndex(idx)}
               onClick={() => execute(item)}
             >
-              <Icon name={item.icon} className="h-4 w-4 shrink-0 text-slate-400" />
+              <Icon name={item.icon} className="h-4 w-4 shrink-0 text-fg-muted" />
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm text-slate-200">{item.label}</span>
-                {item.hint && <span className="block truncate text-[11px] text-slate-400">{item.hint}</span>}
+                <span className="block truncate text-sm text-fg-primary">{item.label}</span>
+                {item.hint && <span className="block truncate text-[11px] text-fg-muted">{item.hint}</span>}
               </span>
-              <span className="shrink-0 text-[10px] text-slate-400">{item.group}</span>
+              <span className="shrink-0 text-[10px] text-fg-subtle">{item.group}</span>
             </button>
           ))}
-          {filtered.length === 0 && <div className="px-4 py-6 text-center text-sm text-slate-400">No matches</div>}
+          {filtered.length === 0 && <div className="px-4 py-6 text-center text-sm text-fg-muted">No matches</div>}
         </div>
       </div>
     </div>
@@ -2243,7 +2484,7 @@ function ContainerLiveMiniCharts({ id, hostId, refreshSeconds = 5 }: { id: strin
             strokeWidth={1.6}
           />
         ) : (
-          <div style={{ height: 22 }} className="text-[10px] text-slate-400">awaiting samples…</div>
+          <div style={{ height: 22 }} className="flex items-center truncate text-[10px] text-slate-400" title="Awaiting samples…">awaiting samples…</div>
         )}
       </div>
     </div>
@@ -2545,7 +2786,7 @@ function PortalCard({
           {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} refreshSeconds={refreshSeconds} />}
         </div>
 
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-1 xl:ml-0 xl:w-full xl:flex-nowrap xl:justify-start">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1 xl:ml-0 xl:w-full xl:flex-wrap xl:justify-start">
           {openHref ? (
             <a
               href={openHref}
@@ -3176,10 +3417,10 @@ function DashboardView({
   activeHost?: number;
   setActiveHost: (id?: number) => void;
   notify: Notify;
-  setView: (v: ViewKey) => void;
+  setView: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
   isAdmin: boolean;
   session: SessionUser;
-  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
+  inspect: (id: string, name?: string, tab?: InspectorTab) => void;
   openTerminal: OpenTerminal;
   onAskAi?: (prompt?: string) => void;
 }) {
@@ -3350,7 +3591,7 @@ function DashboardView({
   return (
     <div className="space-y-5">
       <PageHeader
-        eyebrow="Overview"
+        eyebrow="Workspace"
         title="Dashboard"
         icon="gauge"
         subtitle={`Health and activity on ${data?.hostName ?? 'the selected host'}.`}
@@ -3368,21 +3609,21 @@ function DashboardView({
       <RecommendationsBar view="dashboard" hostId={activeHost} onNavigate={setView} onAskAi={onAskAi} />
 
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ink-800/90 bg-ink-900/50 px-3 py-2 text-xs">
-        <span className="font-semibold uppercase tracking-wider text-slate-400">Quick jump</span>
+        <span className="font-semibold uppercase tracking-wider text-fg-muted">Quick jump</span>
         <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('monitor')}>
           <Icon name="activity" className="h-3.5 w-3.5 text-accent" /> Live Monitor
         </button>
         <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('audit')}>
-          <Icon name="scrollText" className="h-3.5 w-3.5 text-emerald-300" /> Activity &amp; Update Logs
+          <Icon name="scrollText" className="h-3.5 w-3.5 text-emerald-300" /> Activity &amp; Updates
         </button>
         <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('stacks')}>
           <Icon name="layers" className="h-3.5 w-3.5" /> Stacks
         </button>
-        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('volumes')}>
-          <Icon name="hardDrive" className="h-3.5 w-3.5" /> Volumes
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('resources')}>
+          <Icon name="hardDrive" className="h-3.5 w-3.5" /> Resources
         </button>
-        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('networks')}>
-          <Icon name="network" className="h-3.5 w-3.5" /> Networks
+        <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('vault')}>
+          <Icon name="vault" className="h-3.5 w-3.5" /> Secret Vault
         </button>
         <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={() => setView('ai')}>
           <Icon name="sparkles" className="h-3.5 w-3.5 text-accent" /> AI &amp; Guardrails
@@ -3413,7 +3654,7 @@ function DashboardView({
           value={overall ? formatBytes(overall.diskTotalBytes) : '—'}
           icon="hardDrive"
           hint={overall ? `images ${formatBytes(overall.diskImagesBytes)} · layers ${formatBytes(overall.diskContainersBytes)}` : 'loading…'}
-          onClick={() => setView('images')}
+          onClick={() => setView('resources', { tab: 'images' })}
           info="Images, container layers, volumes and build cache reported by Docker (system df). Click to prune."
         />
         <StatTile
@@ -3450,7 +3691,7 @@ function DashboardView({
           value={String(overall?.images ?? 0)}
           icon="disc"
           hint={overall ? `${formatBytes(overall.diskImagesBytes)} on disk` : 'loading…'}
-          onClick={() => setView('images')}
+          onClick={() => setView('resources', { tab: 'images' })}
           info="Local images on the selected host and the disk space they occupy."
         />
         <StatTile
@@ -3501,7 +3742,8 @@ function DashboardView({
           </select>
         }
       >
-        <div className="card hidden overflow-x-auto p-0 md:block">
+        <div className="card hidden overflow-hidden p-0 xl:block">
+          <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
               <tr className="border-b border-ink-800">
@@ -3577,9 +3819,10 @@ function DashboardView({
               )}
             </tbody>
           </table>
+          </div>
         </div>
 
-        <div className="space-y-2 md:hidden">
+        <div className="space-y-2 xl:hidden">
           {sortedContainers.map((container) => (
             <div key={container.id} className="rounded-lg border border-ink-800 bg-ink-900/50 p-3">
               <div className="flex items-center gap-2">
@@ -3901,15 +4144,19 @@ function MonitorView({
   notify,
   inspect,
   onNavigate,
-  onAskAi
+  onAskAi,
+  activeTab,
+  onTabChange
 }: {
   hosts: DockerHostInfo[];
   activeHost?: number;
   setActiveHost: (id?: number) => void;
   notify: Notify;
-  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
-  onNavigate: (v: ViewKey) => void;
+  inspect: (id: string, name?: string, tab?: InspectorTab) => void;
+  onNavigate: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
   onAskAi: (prompt?: string) => void;
+  activeTab?: string;
+  onTabChange?: (tab: string) => void;
 }) {
   const hostId = activeHost ?? 0;
   const [sample, setSample] = useState<HostMetricsSample | null>(null);
@@ -3920,7 +4167,16 @@ function MonitorView({
   const [storedRange, setStoredRange] = usePersistentState<string>('ehdm.monitor.range', '15m');
   const range = normalizeMonitorRange(storedRange);
   const setRange = (next: HostHistoryRange) => setStoredRange(next);
-  const [tab, setTab] = useState<'cpu' | 'memory' | 'disk' | 'network' | 'sensors' | 'processes' | 'containers'>('cpu');
+  type MonitorTabKey = 'cpu' | 'memory' | 'disk' | 'network' | 'sensors' | 'processes' | 'containers';
+  const [localTab, setLocalTab] = useState<MonitorTabKey>('cpu');
+  const validMonitorTabs: readonly MonitorTabKey[] = ['cpu', 'memory', 'disk', 'network', 'sensors', 'processes', 'containers'];
+  const tab: MonitorTabKey = activeTab && (validMonitorTabs as readonly string[]).includes(activeTab)
+    ? (activeTab as MonitorTabKey)
+    : localTab;
+  const setTab = (next: MonitorTabKey) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const [paused, setPaused] = useState(false);
   const [sseFallback, setSseFallback] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.monitor', 2);
@@ -4051,6 +4307,7 @@ function MonitorView({
   return (
     <div className="space-y-4">
       <PageHeader
+        eyebrow="Observability"
         title="Host Monitor"
         icon="activity"
         subtitle={
@@ -4821,18 +5078,34 @@ function MonitorView({
   );
 }
 
+type AuditTabKey = 'audit' | 'updates' | 'self-update';
+
 function AuditLogsView({
   notify,
-  initialFilter,
-  onConsumedFilter,
+  activeTab,
+  onTabChange,
+  routeCategory,
+  routeTarget,
+  onFilterRouteChange,
   onAskAi
 }: {
   notify: Notify;
-  initialFilter?: AuditFilterRequest | null;
-  onConsumedFilter?: () => void;
+  activeTab?: string;
+  onTabChange?: (tab: AuditTabKey) => void;
+  routeCategory?: string;
+  routeTarget?: string;
+  onFilterRouteChange?: (category?: string, target?: string) => void;
   onAskAi?: (prompt: string) => void;
 }) {
-  const [subTab, setSubTab] = useState<'audit' | 'updates'>('audit');
+  const [localSubTab, setLocalSubTab] = useState<AuditTabKey>('audit');
+  const validSubTabs: readonly AuditTabKey[] = ['audit', 'updates', 'self-update'];
+  const subTab: AuditTabKey = activeTab && (validSubTabs as readonly string[]).includes(activeTab)
+    ? (activeTab as AuditTabKey)
+    : localSubTab;
+  const setSubTab = (next: AuditTabKey) => {
+    setLocalSubTab(next);
+    onTabChange?.(next);
+  };
   const [events, setEvents] = useState<AuditLogEntry[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [facets, setFacets] = useState<{ total: number; failures: number; byActor: Record<string, number> }>({
@@ -4843,8 +5116,8 @@ function AuditLogsView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [pageSize] = useState(100);
   const [actorFilter, setActorFilter] = useState<'all' | 'webui' | 'mcp' | 'container' | 'updater' | 'cli' | 'system'>('all');
-  const [categoryFilter, setCategoryFilter] = useState<string>('');
-  const [targetFilter, setTargetFilter] = useState<string>('');
+  const [categoryFilter, setCategoryFilter] = useState<string>(routeCategory ?? '');
+  const [targetFilter, setTargetFilter] = useState<string>(routeTarget ?? '');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ok' | 'fail'>('all');
   const [dateWindow, setDateWindow] = useState<'all' | '24h' | '7d' | '30d'>('all');
   const [queryInput, setQueryInput] = useState('');
@@ -4858,12 +5131,9 @@ function AuditLogsView({
   const [updateTargetKind, setUpdateTargetKind] = useState<'' | 'stack' | 'self' | 'container'>('');
 
   useEffect(() => {
-    if (!initialFilter) return;
-    if (initialFilter.tab) setSubTab(initialFilter.tab);
-    if (initialFilter.category !== undefined) setCategoryFilter(initialFilter.category);
-    if (initialFilter.target !== undefined) setTargetFilter(initialFilter.target);
-    onConsumedFilter?.();
-  }, [initialFilter, onConsumedFilter]);
+    setCategoryFilter(routeCategory ?? '');
+    setTargetFilter(routeTarget ?? '');
+  }, [routeCategory, routeTarget]);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQuery(queryInput.trim()), 250);
@@ -4934,14 +5204,14 @@ function AuditLogsView({
 
   useEffect(() => {
     if (subTab === 'audit') void load();
-    else void loadUpdates();
+    else if (subTab === 'updates') void loadUpdates();
   }, [subTab, load, loadUpdates]);
 
   useEffect(() => {
-    if (refresh <= 0) return undefined;
+    if (refresh <= 0 || subTab === 'self-update') return undefined;
     const timer = window.setInterval(() => {
       if (subTab === 'audit') void load();
-      else void loadUpdates();
+      else if (subTab === 'updates') void loadUpdates();
     }, refresh * 1000);
     return () => window.clearInterval(timer);
   }, [subTab, load, loadUpdates, refresh]);
@@ -4967,20 +5237,27 @@ function AuditLogsView({
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Activity & Audit Logs"
-        icon="activity"
-        subtitle="Server-side searchable, plain-English audit log across Web UI, MCP agents, auto-updater, CLI, and system operations."
+        eyebrow="Observability"
+        title="Activity & Updates"
+        icon="scrollText"
+        subtitle="Audit logs across Web UI, MCP agents, auto-updater, CLI, update history, and DockManager self-updates."
         info="Every server mutation records its actor, exact timestamp, category, target, and self-explained summary in SQLite WAL."
         actions={
-          <>
-            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) void load(); }} />
-            <a href={api.auditExportUrl('csv', queryParams)} download="dockmanager-audit.csv" className="btn-ghost text-xs">
-              <Icon name="fileSpreadsheet" className="h-4 w-4" /> CSV
-            </a>
-            <a href={api.auditExportUrl('jsonl', queryParams)} download="dockmanager-audit.jsonl" className="btn-ghost text-xs">
-              <Icon name="download" className="h-4 w-4" /> JSONL
-            </a>
-          </>
+          subTab !== 'self-update' ? (
+            <>
+              <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) void (subTab === 'audit' ? load() : loadUpdates()); }} />
+              {subTab === 'audit' && (
+                <>
+                  <a href={api.auditExportUrl('csv', queryParams)} download="dockmanager-audit.csv" className="btn-ghost text-xs">
+                    <Icon name="fileSpreadsheet" className="h-4 w-4" /> CSV
+                  </a>
+                  <a href={api.auditExportUrl('jsonl', queryParams)} download="dockmanager-audit.jsonl" className="btn-ghost text-xs">
+                    <Icon name="download" className="h-4 w-4" /> JSONL
+                  </a>
+                </>
+              )}
+            </>
+          ) : undefined
         }
       />
 
@@ -4988,8 +5265,9 @@ function AuditLogsView({
         value={subTab}
         onChange={setSubTab}
         tabs={[
-          { key: 'audit', label: 'All Operations Audit', icon: 'activity', badge: facets.total },
-          { key: 'updates', label: 'Updates & Rollbacks', icon: 'history' }
+          { key: 'audit', label: 'Audit Log', icon: 'scrollText', badge: facets.total },
+          { key: 'updates', label: 'Update History', icon: 'history' },
+          { key: 'self-update', label: 'App Updates', icon: 'download' }
         ]}
       />
 
@@ -5036,11 +5314,15 @@ function AuditLogsView({
                 ))}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+              <div className="flex w-full flex-wrap items-center gap-2 sm:ml-auto sm:w-auto">
                 <select
-                  className="input w-44 py-1 text-xs"
+                  className="input w-full py-1 text-xs sm:w-44"
                   value={categoryFilter}
-                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setCategoryFilter(next);
+                    onFilterRouteChange?.(next || undefined, targetFilter || undefined);
+                  }}
                   aria-label="Filter by category"
                 >
                   <option value="">All categories</option>
@@ -5049,7 +5331,7 @@ function AuditLogsView({
                   ))}
                 </select>
                 <select
-                  className="input w-28 py-1 text-xs"
+                  className="input min-w-[7rem] flex-1 py-1 text-xs sm:w-28 sm:flex-none"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value as 'all' | 'ok' | 'fail')}
                   aria-label="Filter by result"
@@ -5059,7 +5341,7 @@ function AuditLogsView({
                   <option value="fail">Failed</option>
                 </select>
                 <select
-                  className="input w-28 py-1 text-xs"
+                  className="input min-w-[7rem] flex-1 py-1 text-xs sm:w-28 sm:flex-none"
                   value={dateWindow}
                   onChange={(e) => setDateWindow(e.target.value as 'all' | '24h' | '7d' | '30d')}
                   aria-label="Filter by date range"
@@ -5069,7 +5351,7 @@ function AuditLogsView({
                   <option value="7d">Last 7 days</option>
                   <option value="30d">Last 30 days</option>
                 </select>
-                <div className="relative min-w-[12rem] flex-1 sm:w-60 sm:flex-none">
+                <div className="relative w-full min-w-0 sm:w-60">
                   <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                   <input
                     data-search-input
@@ -5084,9 +5366,9 @@ function AuditLogsView({
             </div>
 
             {targetFilter && (
-              <div className="flex items-center gap-2 text-xs text-slate-300">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
                 <span>Filtered by target:</span>
-                <span className="inline-flex items-center gap-1 rounded-full border border-accent-soft/50 bg-accent-muted/30 px-2.5 py-0.5 font-mono text-[11px] text-accent">
+                <span className="inline-flex max-w-full items-center gap-1 break-all rounded-full border border-accent-soft/50 bg-accent-muted/30 px-2.5 py-0.5 font-mono text-[11px] text-accent">
                   {targetFilter}
                   <button type="button" onClick={() => setTargetFilter('')} aria-label="Clear target filter">
                     <Icon name="x" className="h-3 w-3" />
@@ -5136,7 +5418,7 @@ function AuditLogsView({
                           target: {ev.displayTarget || ev.target}
                         </span>
                       )}
-                      <div className="ml-auto flex items-center gap-2">
+                      <div className="ml-auto flex flex-wrap items-center gap-2">
                         {onAskAi && (
                           <button
                             type="button"
@@ -5180,16 +5462,16 @@ function AuditLogsView({
             </div>
           </div>
         </>
-      ) : (
+      ) : subTab === 'updates' ? (
         <Section
           title="Complete Update & Rollback Timeline"
           description="Every update check, applied image pull, 25-second health guard rollback, and superseded image deletion across stacks and DockManager itself."
           actions={
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <select
                 value={updateTargetKind}
                 onChange={(e) => setUpdateTargetKind(e.target.value as '' | 'stack' | 'self' | 'container')}
-                className="input w-36 py-1 text-xs"
+                className="input w-full py-1 text-xs sm:w-36"
                 aria-label="Filter update target type"
               >
                 <option value="">All targets</option>
@@ -5201,13 +5483,24 @@ function AuditLogsView({
                 value={updateFilterInput}
                 onChange={(e) => setUpdateFilterInput(e.target.value)}
                 placeholder="Search stack, image ID, tag…"
-                className="input w-56 py-1 text-xs"
+                className="input w-full py-1 text-xs sm:w-56"
               />
             </div>
           }
         >
           <UpdateTimeline showTarget entries={updateEntries} />
         </Section>
+      ) : (
+        <div className="space-y-4">
+          <RecommendationsBar
+            view="updates"
+            onNavigate={(v) => {
+              if (v === 'updates') setSubTab('self-update');
+            }}
+            onAskAi={onAskAi}
+          />
+          <SelfUpdateSection notify={notify} />
+        </div>
       )}
     </div>
   );
@@ -5219,18 +5512,18 @@ function StacksView({
   inspect,
   openTerminal,
   requestedStack,
-  onConsumedRequestedStack,
+  onStackSelected,
   onNavigate,
   onAskAi,
   onOpenAudit
 }: {
   activeHost?: number;
   notify: Notify;
-  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
+  inspect: (id: string, name?: string, tab?: InspectorTab) => void;
   openTerminal: OpenTerminal;
   requestedStack?: string | null;
-  onConsumedRequestedStack?: () => void;
-  onNavigate: (v: ViewKey) => void;
+  onStackSelected?: (name: string | null) => void;
+  onNavigate: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
   onAskAi: (prompt?: string) => void;
   onOpenAudit: (opts?: AuditFilterRequest) => void;
 }) {
@@ -5337,10 +5630,11 @@ function StacksView({
   }, [load, refresh]);
 
   const openNow = useCallback(
-    async (name: string, options?: { expandEditor?: boolean }) => {
+    async (name: string, options?: { expandEditor?: boolean; syncUrl?: boolean }) => {
       try {
         const result = await api.stack(name);
         setSelected(name);
+        if (options?.syncUrl !== false) onStackSelected?.(name);
         setYaml(result.yaml);
         setOriginal(result.yaml);
         setEnvText(result.env ?? '');
@@ -5358,7 +5652,7 @@ function StacksView({
         notify((error as Error).message, 'error');
       }
     },
-    [activeHost, loadSecrets, loadUpdateHistory, loadYamlHistory, notify, validateYaml]
+    [activeHost, loadSecrets, loadUpdateHistory, loadYamlHistory, notify, onStackSelected, validateYaml]
   );
 
   const requestOpen = useCallback(
@@ -5381,11 +5675,10 @@ function StacksView({
   }, [activeHost, selected, loadUpdateHistory]);
 
   useEffect(() => {
-    if (requestedStack) {
-      void openNow(requestedStack);
-      onConsumedRequestedStack?.();
+    if (requestedStack && requestedStack !== selected) {
+      void openNow(requestedStack, { syncUrl: false });
     }
-  }, [requestedStack, openNow, onConsumedRequestedStack]);
+  }, [requestedStack, selected, openNow]);
 
   const runStackOp = async (label: string, fn: () => Promise<unknown>, successMsg: string) => {
     setBusyAction(label);
@@ -5410,6 +5703,7 @@ function StacksView({
   return (
     <div className="space-y-4">
       <PageHeader
+        eyebrow="Workloads"
         title="Compose stacks"
         icon="layers"
         subtitle="Compose files and .env stored on disk so manual docker compose stays compatible."
@@ -6898,8 +7192,8 @@ function ContainersView({
   activeHost?: number;
   notify: Notify;
   openTerminal: OpenTerminal;
-  inspect: (id: string, name?: string, tab?: 'overview' | 'stats' | 'logs' | 'files') => void;
-  setView: (v: ViewKey) => void;
+  inspect: (id: string, name?: string, tab?: InspectorTab) => void;
+  setView: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
 }) {
   const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
   const [query, setQuery] = useState('');
@@ -7031,6 +7325,7 @@ function ContainersView({
   return (
     <div className="space-y-4">
       <PageHeader
+        eyebrow="Workloads"
         title="Containers"
         icon="box"
         subtitle="Everything running on the selected host."
@@ -7039,15 +7334,15 @@ function ContainersView({
           <>
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
-            <button className="btn-primary" onClick={() => setView('images')} title="Pick an image to run a new container">
-              <Icon name="plus" className="h-4 w-4" /> <span className="hidden sm:inline">Run image</span>
+            <button className="btn-primary" onClick={() => setView('resources', { tab: 'images' })} title="Pick an image to run a new container" aria-label="Run image">
+              <Icon name="plus" className="h-4 w-4" /> Run image
             </button>
           </>
         }
       />
 
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[14rem] flex-1">
+        <div className="relative min-w-[10rem] flex-1">
           <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <input data-search-input className="input pl-9" placeholder="Filter by name or image…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
@@ -7101,7 +7396,7 @@ function ContainersView({
         </div>
       )}
 
-      <div className="card hidden overflow-hidden p-0 md:block">
+      <div className="card hidden overflow-hidden p-0 lg:block">
         <div className="flex items-center gap-3 border-b border-ink-800 px-3.5 py-2 text-xs uppercase tracking-wide text-slate-400">
           <input
             type="checkbox"
@@ -7120,7 +7415,7 @@ function ContainersView({
             const ports = containerPorts(container);
             return (
               <div key={container.Id} className="px-3.5 py-2.5 transition-colors hover:bg-ink-800/40">
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
                     <input
                       type="checkbox"
@@ -7188,7 +7483,7 @@ function ContainersView({
         </div>
       </div>
 
-      <div className="space-y-3 md:hidden">
+      <div className="space-y-3 lg:hidden">
         {filtered.map((container) => (
           <SwipeableContainerCard
             key={container.Id}
@@ -7290,7 +7585,7 @@ function SwipeableContainerCard({
     <div className="relative overflow-hidden rounded-xl border border-ink-700/80 bg-ink-950">
       {/* Left tray (revealed on swipe right): Start/Stop + Restart */}
       <div
-        className="absolute inset-y-0 left-0 flex items-stretch"
+        className={classNames('absolute inset-y-0 left-0 items-stretch', offset > 0 ? 'flex' : 'hidden')}
         style={{ width: LEFT_MAX }}
         aria-hidden={offset <= 0}
       >
@@ -7321,7 +7616,7 @@ function SwipeableContainerCard({
 
       {/* Right tray (revealed on swipe left): Exec + Remove */}
       <div
-        className="absolute inset-y-0 right-0 flex items-stretch"
+        className={classNames('absolute inset-y-0 right-0 items-stretch', offset < 0 ? 'flex' : 'hidden')}
         style={{ width: RIGHT_MAX }}
         aria-hidden={offset >= 0}
       >
@@ -7359,7 +7654,7 @@ function SwipeableContainerCard({
       {/* Foreground card */}
       <div
         className={classNames(
-          'relative space-y-3 rounded-xl bg-ink-900/95 p-3 touch-pan-y',
+          'relative space-y-3 rounded-xl bg-ink-850 p-3 touch-pan-y',
           dragging ? '' : 'transition-transform duration-200 ease-out motion-reduce:transition-none'
         )}
         style={{ transform: `translate3d(${offset}px, 0, 0)` }}
@@ -7658,6 +7953,7 @@ function ContainerInspector({
   name,
   initialTab,
   hostId,
+  onTabChange,
   onClose,
   notify,
   openTerminal,
@@ -7668,17 +7964,20 @@ function ContainerInspector({
 }: {
   id: string;
   name?: string;
-  initialTab?: 'overview' | 'stats' | 'logs' | 'files';
+  initialTab?: InspectorTab;
   hostId?: number;
+  onTabChange?: (tab: InspectorTab) => void;
   onClose: () => void;
   notify: Notify;
   openTerminal: OpenTerminal;
   onOpenStack?: (stackName: string) => void;
-  onNavigate?: (v: ViewKey) => void;
+  onNavigate?: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
   onAskAi?: (prompt?: string) => void;
   onOpenAudit?: (opts?: AuditFilterRequest) => void;
 }) {
-  const [tab, setTab] = useState<'overview' | 'stats' | 'logs' | 'files'>(initialTab ?? 'overview');
+  const [tab, setTab] = useState<InspectorTab>(initialTab ?? 'overview');
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(panelRef, onClose);
   const [inspectData, setInspectData] = useState<Record<string, unknown> | null>(null);
   const [revealedEnv, setRevealedEnv] = useState<Set<string>>(new Set());
   const [shell, setShell] = useState('/bin/sh');
@@ -7732,14 +8031,6 @@ function ContainerInspector({
     setPath('/');
     api.container(id, hostId).then(setInspectData).catch(() => undefined);
   }, [id, hostId]);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !fileModal && !exportModal) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, fileModal, exportModal]);
 
   useEffect(() => {
     if (tab !== 'logs') return undefined;
@@ -7854,23 +8145,48 @@ function ContainerInspector({
   const breadcrumbs = path.split('/').filter(Boolean);
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-black/50" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex justify-end bg-black/55 backdrop-blur-[1px]" onClick={onClose}>
       <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Container inspector: ${displayName}`}
+        tabIndex={-1}
         className={classNames(
-          'flex h-full w-full flex-col border-l border-ink-700 bg-ink-900 transition-[max-width] duration-150',
+          'flex h-full w-full flex-col border-l border-ink-700 bg-ink-900 outline-none transition-[max-width] duration-150',
           tab === 'logs' ? 'max-w-6xl' : 'max-w-3xl'
         )}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex flex-wrap items-center gap-2 border-b border-ink-800 px-4 py-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="truncate text-sm font-semibold">{displayName}</h2>
-              {containerState && <StatusPill status={containerState} />}
+        <div className="flex flex-col gap-2.5 border-b border-ink-800 px-4 py-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="min-w-0 break-words text-sm font-semibold">{displayName}</h2>
+                {containerState && <StatusPill status={containerState} />}
+              </div>
+              <div className="font-mono text-[11px] text-slate-400">{id.slice(0, 12)}</div>
             </div>
-            <div className="font-mono text-[11px] text-slate-400">{id.slice(0, 12)}</div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                className="btn-ghost px-2 py-1 text-xs"
+                onClick={() => {
+                  const url = buildShareUrl({ view: 'containers', host: hostId, inspect: id, inspectTab: tab });
+                  void navigator.clipboard?.writeText(url);
+                  notify('Direct link copied', 'success');
+                }}
+                title="Copy direct link to this container view"
+                aria-label="Copy direct link"
+              >
+                <Icon name="link" className="h-3.5 w-3.5" />
+              </button>
+              <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={onClose} aria-label="Close inspector">
+                <Icon name="x" className="h-4 w-4" />
+              </button>
+            </div>
           </div>
-          <div className="ml-auto flex flex-wrap items-center gap-1">
+          <div className="flex w-full flex-wrap items-center gap-1.5">
             <button
               type="button"
               className="btn-ghost px-2 py-1 text-xs"
@@ -7883,8 +8199,9 @@ function ContainerInspector({
                 }
               }}
               title="Export container configuration as Compose YAML"
+              aria-label="Export Compose"
             >
-              <Icon name="layers" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Export Compose</span>
+              <Icon name="layers" className="h-3.5 w-3.5" /> Export Compose
             </button>
             <button
               type="button"
@@ -7896,8 +8213,9 @@ function ContainerInspector({
                 busy: false
               })}
               title="Recreate container with updated image, env, or restart policy"
+              aria-label="Recreate container"
             >
-              <Icon name="refreshCw" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Recreate</span>
+              <Icon name="refreshCw" className="h-3.5 w-3.5" /> Recreate
             </button>
             <select className="input w-28 py-1 text-xs" value={shell} onChange={(e) => setShell(e.target.value)} aria-label="Shell to run">
               <option value="/bin/sh">/bin/sh</option>
@@ -7905,7 +8223,7 @@ function ContainerInspector({
               <option value="/bin/ash">/bin/ash</option>
               <option value="/bin/busybox sh">busybox sh</option>
             </select>
-            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(displayName, api.execUrl(id, shell, hostId))}>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => openTerminal(displayName, api.execUrl(id, shell, hostId))} aria-label="Open shell">
               <Icon name="terminal" className="h-3.5 w-3.5" /> Exec
             </button>
             {onOpenAudit && (
@@ -7914,8 +8232,9 @@ function ContainerInspector({
                 className="btn-ghost px-2 py-1 text-xs"
                 onClick={() => onOpenAudit({ target: displayName, tab: 'audit' })}
                 title="View audit logs for this container"
+                aria-label="Audit logs"
               >
-                <Icon name="history" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Audit</span>
+                <Icon name="history" className="h-3.5 w-3.5" /> Audit
               </button>
             )}
             {onAskAi && (
@@ -7924,18 +8243,19 @@ function ContainerInspector({
                 className="btn-ghost px-2 py-1 text-xs text-accent"
                 onClick={() => onAskAi(`Inspect container '${displayName}' (${id.slice(0, 12)}), summarize its health/resources/logs, and recommend any fixes.`)}
                 title="Ask AI about this container"
+                aria-label="Ask AI"
               >
-                <Icon name="bot" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Ask AI</span>
+                <Icon name="bot" className="h-3.5 w-3.5" /> Ask AI
               </button>
             )}
-            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={onClose} aria-label="Close inspector">
-              <Icon name="x" className="h-4 w-4" />
-            </button>
           </div>
           <div className="w-full pt-1">
             <Tabs
               value={tab}
-              onChange={setTab}
+              onChange={(nextTab) => {
+                setTab(nextTab);
+                onTabChange?.(nextTab);
+              }}
               tabs={[
                 { key: 'overview', label: 'Overview', icon: 'info' },
                 { key: 'stats', label: 'Stats & CVE', icon: 'activity' },
@@ -9112,7 +9432,71 @@ function imageShortId(image: DockerImageSummary): string {
   return image.Id.replace(/^sha256:/, '').slice(0, 12);
 }
 
-function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?: number; notify: Notify; setView: (view: ViewKey) => void }) {
+type ResourcesTabKey = 'images' | 'volumes' | 'networks';
+
+function ResourcesView({
+  activeHost,
+  notify,
+  setView,
+  onAskAi,
+  activeTab,
+  onTabChange
+}: {
+  activeHost?: number;
+  notify: Notify;
+  setView: (view: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
+  onAskAi?: (prompt?: string) => void;
+  activeTab?: string;
+  onTabChange?: (tab: ResourcesTabKey) => void;
+}) {
+  const [localTab, setLocalTab] = useState<ResourcesTabKey>('images');
+  const validTabs: readonly ResourcesTabKey[] = ['images', 'volumes', 'networks'];
+  const tab: ResourcesTabKey = activeTab && (validTabs as readonly string[]).includes(activeTab)
+    ? (activeTab as ResourcesTabKey)
+    : localTab;
+  const setTab = (next: ResourcesTabKey) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        eyebrow="Workloads"
+        title="Docker Resources"
+        icon="hardDrive"
+        subtitle="Container images, private registries, persistent volumes and Docker networks on the active host."
+        info="Unified resource management for the selected Docker host: pull/build/prune images, manage registry credentials, inspect/prune persistent volumes, and create or attach bridge/overlay/macvlan networks."
+      />
+
+      <Tabs
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { key: 'images', label: 'Images & Registries', icon: 'disc' },
+          { key: 'volumes', label: 'Volumes', icon: 'hardDrive' },
+          { key: 'networks', label: 'Networks', icon: 'network' }
+        ]}
+      />
+
+      {tab === 'images' && <ImagesAndRegistriesView embedded activeHost={activeHost} notify={notify} setView={setView} />}
+      {tab === 'volumes' && <VolumesView embedded activeHost={activeHost} notify={notify} setView={setView} onAskAi={onAskAi} />}
+      {tab === 'networks' && <NetworksView embedded activeHost={activeHost} notify={notify} setView={setView} onAskAi={onAskAi} />}
+    </div>
+  );
+}
+
+function ImagesAndRegistriesView({
+  activeHost,
+  notify,
+  setView,
+  embedded = false
+}: {
+  activeHost?: number;
+  notify: Notify;
+  setView: (view: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
+  embedded?: boolean;
+}) {
   const [images, setImages] = useState<DockerImageSummary[]>([]);
   const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
   const [registries, setRegistries] = useState<RegistryInfo[]>([]);
@@ -9257,20 +9641,33 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        eyebrow="Manage"
-        title="Images & registries"
-        icon="disc"
-        subtitle="Local container images, builds, pulls and private registry credentials. Volumes & Networks live in their own Manage views."
-        info="An image is a read-only template; containers are created from it. 'Untagged' (dangling) images have no repository name — they are usually replaced builds and safe to prune. Pull by name:tag or add private registry credentials below."
-        actions={
-          <>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-fg-muted">
+            Pull, build, push and prune local container images or manage private registry credentials.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button className="btn-ghost" onClick={() => { setBuildLog([]); setBuildOpen(true); }}><Icon name="plus" className="h-4 w-4" /> Build</button>
             <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
-          </>
-        }
-      />
+          </div>
+        </div>
+      ) : (
+        <PageHeader
+          eyebrow="Workloads"
+          title="Images & registries"
+          icon="disc"
+          subtitle="Local container images, builds, pulls and private registry credentials."
+          info="An image is a read-only template; containers are created from it. 'Untagged' (dangling) images have no repository name — they are usually replaced builds and safe to prune. Pull by name:tag or add private registry credentials below."
+          actions={
+            <>
+              <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
+              <button className="btn-ghost" onClick={() => { setBuildLog([]); setBuildOpen(true); }}><Icon name="plus" className="h-4 w-4" /> Build</button>
+              <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
+            </>
+          }
+        />
+      )}
 
       <div className="grid sm:grid-cols-3">
         <StatTile label="Local Images" value={String(images.length)} icon="disc" compact />
@@ -9331,7 +9728,7 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
       </Section>
 
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[14rem] flex-1">
+        <div className="relative min-w-[10rem] flex-1">
           <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <input data-search-input className="input pl-9" placeholder="Filter by repository, tag, ID or label…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
@@ -9354,7 +9751,8 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
         </div>
       )}
 
-      <div className="card hidden overflow-x-auto p-0 md:block">
+      <div className="card hidden overflow-hidden p-0 xl:block">
+        <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
             <tr className="border-b border-ink-800">
@@ -9438,9 +9836,10 @@ function ImagesAndRegistriesView({ activeHost, notify, setView }: { activeHost?:
             {filtered.length === 0 && <tr><td colSpan={7} className="px-3 py-8 text-center text-slate-400">{images.length === 0 ? 'No images on this host.' : 'No images match the filter.'}</td></tr>}
           </tbody>
         </table>
+        </div>
       </div>
 
-      <div className="space-y-3 md:hidden">
+      <div className="space-y-3 xl:hidden">
         {filtered.map((image) => {
           const tag = imageTag(image);
           const hint = tag ? null : imageHintName(image, containers);
@@ -9741,10 +10140,16 @@ const HOST_KINDS = [
   { value: 'AgentMtls', label: 'DockManager agent', hint: 'A remote host running the single-binary agent in --agent mode (https://host:2376).' }
 ];
 
-function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () => void }) {
-  const [tab, setTab] = useState<'hosts' | 'webhooks'>('hosts');
+function HostsView({
+  notify,
+  refreshHosts,
+  onNavigate
+}: {
+  notify: Notify;
+  refreshHosts: () => void;
+  onNavigate?: (view: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
+}) {
   const [hosts, setHosts] = useState<DockerHostInfo[]>([]);
-  const [webhooks, setWebhooks] = useState<WebhookInfo[]>([]);
   const [editing, setEditing] = useState<DockerHostInfo | null>(null);
   const [pendingCerts, setPendingCerts] = useState<{ clientCertPem: string; clientKeyPem: string; caCertPem: string } | undefined>(undefined);
   const [enrollOpen, setEnrollOpen] = useState(false);
@@ -9755,7 +10160,6 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
 
   const load = useCallback(() => {
     api.hosts().then(setHosts).catch(() => undefined);
-    api.webhooks().then(setWebhooks).catch(() => undefined);
   }, []);
 
   useEffect(load, [load]);
@@ -9765,55 +10169,46 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Hosts & webhooks"
+        eyebrow="Platform"
+        title="Docker Hosts"
         icon="server"
-        subtitle="Where your containers run, and where notifications go."
-        info="A Docker host is any machine running the Docker engine that DockManager can control. Add the local socket, a remote host over mTLS, or enrol a remote agent. Webhooks push events to chat and automation tools."
+        subtitle="Manage local and remote Docker daemons, mTLS agent enrollment, and Wake-on-LAN."
+        info="A Docker host is any machine running the Docker engine that DockManager can control. Add the local socket, a remote host over mTLS, or enrol a single-binary agent."
         actions={
           <>
-            <button className="btn-ghost" onClick={() => setEnrollOpen(true)}>
-              <Icon name="shieldCheck" className="h-4 w-4" /> <span className="hidden sm:inline">Generate agent</span>
+            {onNavigate && (
+              <button type="button" className="btn-ghost" onClick={() => onNavigate('settings', { tab: 'webhooks' })} aria-label="Configure webhooks">
+                <Icon name="webhook" className="h-4 w-4" /> Webhooks
+              </button>
+            )}
+            <button className="btn-ghost" onClick={() => setEnrollOpen(true)} aria-label="Generate agent compose">
+              <Icon name="shieldCheck" className="h-4 w-4" /> <span className="sm:hidden">Agent</span><span className="hidden sm:inline">Generate agent</span>
             </button>
             <button className="btn-primary" onClick={() => { setEditing(emptyHost); setPendingCerts(undefined); }}><Icon name="plus" className="h-4 w-4" /> Add host</button>
           </>
         }
       />
 
-      <Callout tone="info" title="What you can do here">
-        <ul className="list-disc space-y-1 pl-4">
-          <li><strong>Add a Docker host</strong> — the local socket, a remote daemon over mTLS, or an enrolled agent.</li>
-          <li><strong>Test connectivity</strong> and see the last error if a host is unreachable.</li>
-          <li><strong>Wake a sleeping machine</strong> with a Wake-on-LAN magic packet (set its MAC first).</li>
-          <li><strong>Configure webhooks</strong> to send stack, CVE and user events to Discord, Slack, Telegram, Ntfy, Gotify or your own endpoint.</li>
-        </ul>
-      </Callout>
-
-      <Tabs value={tab} onChange={setTab} tabs={[
-        { key: 'hosts', label: `Docker hosts`, icon: 'server', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{hosts.length}</span> },
-        { key: 'webhooks', label: 'Webhooks', icon: 'webhook', badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{webhooks.length}</span> }
-      ]} />
-
-      {tab === 'hosts' && (
-        <div className="space-y-3">
-          <Section
-            title="Connect a remote Docker engine"
-            info="DockManager talks to remote daemons over mutually authenticated TLS (mTLS). Agent mode is the lowest-friction option: it exposes the remote socket over mTLS without reconfiguring dockerd."
-          >
-            <ol className="list-decimal space-y-1 pl-5 text-sm text-slate-400">
-              <li>On the remote machine, run Docker and make TCP <code>2376</code> reachable from this host.</li>
-              <li><strong>Easiest:</strong> click <em>Generate agent</em>, save the three files from the compose comments into <code>./agent-certs</code> (<code>server.crt</code>, <code>server.key</code>, <code>ca.crt</code>) and run the compose file. The agent serves a certificate signed by DockManager's internal CA, so both sides of the mTLS handshake validate with no host-level trust setup.</li>
-              <li>In the enrollment dialog click <em>Add as host</em> — the <code>https://</code> endpoint and client certificates are pre-filled.</li>
-              <li>Already have a TLS-enabled daemon? Add a <em>Remote over mTLS</em> host with an <code>https://host:2376</code> endpoint and paste the client certificate, key and the server's certificate (or its CA).</li>
-              <li>No usable certificates? Run the daemon with plain TCP (<code>-H tcp://0.0.0.0:2375</code>) and use an <code>http://host:2375</code> endpoint. This is unauthenticated — restrict it to a trusted network.</li>
-              <li>Click <em>Test</em>, then pick the host in the top-bar host switcher to manage it from this single location.</li>
-            </ol>
-          </Section>
-          {hosts.length > 0 && (
+      <div className="space-y-3">
+        <Section
+          title="Connect a remote Docker engine"
+          info="DockManager talks to remote daemons over mutually authenticated TLS (mTLS). Agent mode is the lowest-friction option: it exposes the remote socket over mTLS without reconfiguring dockerd."
+        >
+          <ol className="list-decimal space-y-1 pl-5 text-sm text-fg-muted">
+            <li>On the remote machine, run Docker and make TCP <code>2376</code> reachable from this host.</li>
+            <li><strong>Easiest:</strong> click <em>Generate agent</em>, save the three files from the compose comments into <code>./agent-certs</code> (<code>server.crt</code>, <code>server.key</code>, <code>ca.crt</code>) and run the compose file. The agent serves a certificate signed by DockManager's internal CA, so both sides of the mTLS handshake validate with no host-level trust setup.</li>
+            <li>In the enrollment dialog click <em>Add as host</em> — the <code>https://</code> endpoint and client certificates are pre-filled.</li>
+            <li>Already have a TLS-enabled daemon? Add a <em>Remote over mTLS</em> host with an <code>https://host:2376</code> endpoint and paste the client certificate, key and the server's certificate (or its CA).</li>
+            <li>No usable certificates? Run the daemon with plain TCP (<code>-H tcp://0.0.0.0:2375</code>) and use an <code>http://host:2375</code> endpoint. This is unauthenticated — restrict it to a trusted network.</li>
+            <li>Click <em>Test</em>, then pick the host in the top-bar host switcher to manage it from this single location.</li>
+          </ol>
+        </Section>
+        {hosts.length > 0 && (
             <div className="grid gap-2.5 lg:grid-cols-2">
               {hosts.map((host) => (
                 <div key={host.id} className="card flex h-full min-w-0 flex-col justify-between gap-2.5 p-3">
                   <div className="space-y-1.5">
-                    <div className="flex min-w-0 items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <Icon name={host.kind === 'UnixSocket' ? 'plug' : 'server'} className="h-4 w-4 shrink-0 text-slate-400" />
                         <span className="min-w-0 truncate text-sm font-semibold" title={host.name}>{host.name}</span>
@@ -9871,11 +10266,8 @@ function HostsView({ notify, refreshHosts }: { notify: Notify; refreshHosts: () 
               ))}
             </div>
           )}
-          {hosts.length === 0 && <EmptyState icon="server" title="No Docker hosts yet" hint="Add the local socket or a remote host to start managing containers." action={<button className="btn-primary" onClick={() => { setEditing(emptyHost); setPendingCerts(undefined); }}><Icon name="plus" className="h-4 w-4" /> Add host</button>} />}
-        </div>
-      )}
-
-      {tab === 'webhooks' && <WebhookManager webhooks={webhooks} reload={load} notify={notify} />}
+        {hosts.length === 0 && <EmptyState icon="server" title="No Docker hosts yet" hint="Add the local socket or a remote host to start managing containers." action={<button className="btn-primary" onClick={() => { setEditing(emptyHost); setPendingCerts(undefined); }}><Icon name="plus" className="h-4 w-4" /> Add host</button>} />}
+      </div>
 
       {editing && (
         <HostForm
@@ -10173,9 +10565,9 @@ function WebhookManager({ webhooks, reload, notify }: { webhooks: WebhookInfo[];
             <Icon name="webhook" className="h-4 w-4 text-slate-400" />
             <span className="font-medium">{hook.name}</span>
             <span className="badge border border-transparent bg-ink-800 text-slate-300">{hook.kind}</span>
-            <span className="truncate text-xs text-slate-400">{hook.events}</span>
-            {hook.lastStatus && <span className="text-xs text-slate-400">{hook.lastStatus}</span>}
-            <div className="ml-auto flex gap-1">
+            <span className="min-w-0 max-w-full break-all text-xs text-slate-400">{hook.events}</span>
+            {hook.lastStatus && <span className="min-w-0 break-words text-xs text-slate-400">{hook.lastStatus}</span>}
+            <div className="ml-auto flex flex-wrap gap-1">
               <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => notify((await api.testWebhook(hook.id)).lastStatus, 'info')}><Icon name="zap" className="h-3.5 w-3.5" /> Test</button>
               <ConfirmButton label="Delete" confirmLabel="Delete webhook" onConfirm={() => api.deleteWebhook(hook.id).then(reload)} />
             </div>
@@ -10212,13 +10604,50 @@ function WebhookManager({ webhooks, reload, notify }: { webhooks: WebhookInfo[];
 // ────────────────────────────────────────────────────────────────────────────
 const ROLES = ['Admin', 'Viewer'];
 
-function UsersView({ notify, session }: { notify: Notify; session: SessionUser }) {
+type AccessTabKey = 'users' | 'roles' | 'teams' | 'sessions' | 'sso' | 'mcp';
+
+function AccessAndSsoView({
+  notify,
+  session,
+  activeTab,
+  onTabChange,
+  onNavigate
+}: {
+  notify: Notify;
+  session: SessionUser;
+  activeTab?: string;
+  onTabChange?: (tab: AccessTabKey) => void;
+  onNavigate: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
+}) {
   const [users, setUsers] = useState<UserInfo[]>([]);
   const [pending, setPending] = useState<UserInfo[]>([]);
   const [roles, setRoles] = useState<CustomRoleInfo[]>([]);
   const [teams, setTeams] = useState<TeamInfo[]>([]);
+  const [keys, setKeys] = useState<McpKeyInfo[]>([]);
+  const [samlSp, setSamlSp] = useState<Record<string, unknown>>({});
+  const [samlIdp, setSamlIdp] = useState<{
+    enabled: boolean;
+    entityId: string;
+    ssoUrl: string;
+    assertionLifetimeMinutes: number;
+    allowedSps: { entityId: string; acsUrl: string }[];
+  }>({ enabled: false, entityId: '', ssoUrl: '', assertionLifetimeMinutes: 5, allowedSps: [] });
+  const [oidcTab, setOidcTab] = useState<'google' | 'microsoft'>('google');
+  const [oidcGoogle, setOidcGoogle] = useState<Record<string, unknown>>({});
+  const [oidcMicrosoft, setOidcMicrosoft] = useState<Record<string, unknown>>({});
+  const [keyModalOpen, setKeyModalOpen] = useState(false);
+  const [editingKey, setEditingKey] = useState<McpKeyInfo | null>(null);
+  const [rotatedKey, setRotatedKey] = useState<{ name: string; token: string } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<'users' | 'roles' | 'teams' | 'sessions'>('users');
+  const [localTab, setLocalTab] = useState<AccessTabKey>('users');
+  const validTabs: readonly AccessTabKey[] = ['users', 'roles', 'teams', 'sessions', 'sso', 'mcp'];
+  const tab: AccessTabKey = activeTab && (validTabs as readonly string[]).includes(activeTab)
+    ? (activeTab as AccessTabKey)
+    : localTab;
+  const setTab = (next: AccessTabKey) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | 'Admin' | 'Viewer' | 'Disabled'>('all');
   const [addOpen, setAddOpen] = useState(false);
@@ -10244,7 +10673,46 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
     } finally {
       setLoading(false);
     }
+    api.mcpKeys().then(setKeys).catch(() => undefined);
+    api.samlSp().then(setSamlSp).catch(() => undefined);
+    api.samlIdp().then((d) => {
+      const raw = d as Record<string, unknown>;
+      setSamlIdp({
+        enabled: Boolean(raw.enabled),
+        entityId: (raw.entityId as string) ?? '',
+        ssoUrl: (raw.ssoUrl as string) ?? '',
+        assertionLifetimeMinutes: Number(raw.assertionLifetimeMinutes ?? 5),
+        allowedSps: Array.isArray(raw.allowedSps)
+          ? (raw.allowedSps as { entityId?: string; acsUrl?: string }[]).map((sp) => ({
+              entityId: sp.entityId ?? '',
+              acsUrl: sp.acsUrl ?? ''
+            }))
+          : []
+      });
+    }).catch(() => undefined);
+    api.oidcProvider('google').then(setOidcGoogle).catch(() => undefined);
+    api.oidcProvider('microsoft').then(setOidcMicrosoft).catch(() => undefined);
   }, [notify]);
+
+  const updateKey = async (id: number, payload: { enabled?: boolean; scopes?: string }) => {
+    try {
+      await api.updateMcpKey(id, payload);
+      notify('MCP key updated', 'success');
+      void load();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    }
+  };
+
+  const rotateKey = async (key: McpKeyInfo) => {
+    try {
+      const result = await api.rotateMcpKey(key.id);
+      setRotatedKey({ name: result.name, token: result.token });
+      void load();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -10310,36 +10778,33 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
   return (
     <div className="space-y-4">
       <PageHeader
-        eyebrow="Configure"
-        title="Users, Roles & Access"
-        icon="users"
-        subtitle="Manage user accounts, enterprise RBAC custom roles, teams, and active revocable sessions."
-        info="Admins have full control (*:*). Viewers default to Portal read-only unless granted additional scopes via an assigned Custom RBAC Role or Team memberships."
+        eyebrow="Platform"
+        title="Access & SSO"
+        icon="shieldCheck"
+        subtitle="Manage users, enterprise RBAC roles, teams, active sessions, OIDC/SAML SSO providers and MCP API keys."
+        info="Admins have full control (*:*). Viewers default to Portal read-only unless granted additional scopes via Custom RBAC Roles or Teams. Personal Passkeys, TOTP 2FA and password live under My Account."
         actions={
           <>
             {tab === 'roles' ? (
-              <>
-                <button type="button" className="btn-primary text-xs" onClick={() => setCreateRoleSignal((n) => n + 1)}>
-                  <Icon name="plus" className="h-4 w-4" /> Create Role
-                </button>
-                <button type="button" className="btn-ghost text-xs" onClick={() => setAddOpen(true)}>
-                  <Icon name="plus" className="h-4 w-4" /> Add User
-                </button>
-              </>
+              <button type="button" className="btn-primary text-xs" onClick={() => setCreateRoleSignal((n) => n + 1)}>
+                <Icon name="plus" className="h-4 w-4" /> Create Role
+              </button>
             ) : tab === 'teams' ? (
-              <>
-                <button type="button" className="btn-primary text-xs" onClick={() => setCreateTeamSignal((n) => n + 1)}>
-                  <Icon name="plus" className="h-4 w-4" /> Create Team
-                </button>
-                <button type="button" className="btn-ghost text-xs" onClick={() => setAddOpen(true)}>
-                  <Icon name="plus" className="h-4 w-4" /> Add User
-                </button>
-              </>
+              <button type="button" className="btn-primary text-xs" onClick={() => setCreateTeamSignal((n) => n + 1)}>
+                <Icon name="plus" className="h-4 w-4" /> Create Team
+              </button>
+            ) : tab === 'mcp' ? (
+              <button type="button" className="btn-primary text-xs" onClick={() => setKeyModalOpen(true)}>
+                <Icon name="plus" className="h-4 w-4" /> Create MCP Key
+              </button>
             ) : (
               <button type="button" className="btn-primary text-xs" onClick={() => setAddOpen(true)}>
                 <Icon name="plus" className="h-4 w-4" /> Add User
               </button>
             )}
+            <button type="button" className="btn-ghost text-xs" onClick={() => onNavigate('account')}>
+              <Icon name="user" className="h-4 w-4" /> My Account
+            </button>
             <button type="button" className="btn-ghost text-xs" onClick={() => void load()}>
               <Icon name="refreshCw" className={classNames('h-4 w-4', loading && 'animate-spin')} /> Refresh
             </button>
@@ -10374,11 +10839,11 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
           compact
         />
         <StatTile
-          label="Teams"
-          value={String(teams.length)}
-          icon="layers"
-          hint={`${teams.filter((t) => Boolean(t.externalGroup)).length} SSO mapped`}
-          onClick={() => setTab('teams')}
+          label="Teams & MCP Keys"
+          value={`${teams.length} / ${keys.length}`}
+          icon="key"
+          hint={`${teams.filter((t) => Boolean(t.externalGroup)).length} SSO mapped · ${keys.filter((k) => k.enabled).length} active keys`}
+          onClick={() => setTab('mcp')}
           compact
         />
       </div>
@@ -10387,31 +10852,18 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
         value={tab}
         onChange={setTab}
         tabs={[
-          {
-            key: 'users',
-            label: 'Users',
-            icon: 'users',
-            badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{users.length}</span>
-          },
-          {
-            key: 'roles',
-            label: 'Roles (RBAC)',
-            icon: 'shieldCheck',
-            badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{roles.length}</span>
-          },
-          {
-            key: 'teams',
-            label: 'Teams',
-            icon: 'layers',
-            badge: <span className="badge border border-transparent bg-ink-800 text-slate-300">{teams.length}</span>
-          },
-          { key: 'sessions', label: 'Active Sessions', icon: 'keyRound' }
+          { key: 'users', label: 'Users', icon: 'users', badge: users.length },
+          { key: 'roles', label: 'Roles (RBAC)', icon: 'shieldCheck', badge: roles.length },
+          { key: 'teams', label: 'Teams', icon: 'layers', badge: teams.length },
+          { key: 'sessions', label: 'Sessions', icon: 'keyRound' },
+          { key: 'sso', label: 'SSO (OIDC & SAML)', icon: 'shield' },
+          { key: 'mcp', label: 'MCP API Keys', icon: 'key', badge: keys.length }
         ]}
       />
 
       {tab === 'users' && (
         <div className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-3 md:items-end">
             {(['Admin', 'Viewer', 'Pending'] as const).map((role) => (
               <div key={role} className="card dense-card flex items-start gap-3">
                 <span className="shrink-0"><RoleBadge role={role} withLabel={false} /></span>
@@ -10505,7 +10957,7 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
                   .filter((t): t is TeamInfo => Boolean(t));
 
                 return (
-                  <div key={user.id} className="flex flex-col gap-3 rounded-xl border border-ink-800 bg-ink-900/50 p-3 lg:flex-row lg:items-center lg:justify-between">
+                  <div key={user.id} className="flex flex-col gap-3 rounded-xl border border-ink-800 bg-ink-900/50 p-3 xl:flex-row xl:items-center xl:justify-between">
                     <div className="flex min-w-0 flex-1 items-start gap-3">
                       <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-850 text-slate-300"><Icon name="user" className="h-4 w-4" /></span>
                       <div className="min-w-0 flex-1">
@@ -10536,9 +10988,9 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:flex lg:shrink-0 lg:flex-wrap lg:items-center">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:flex xl:shrink-0 xl:flex-wrap xl:items-center">
                       <select
-                        className="input w-full py-1 text-xs lg:w-28"
+                        className="input w-full py-1 text-xs xl:w-28"
                         aria-label={`Role for ${user.username}`}
                         value={ROLES.includes(user.role) ? user.role : 'Viewer'}
                         disabled={isSelf}
@@ -10548,7 +11000,7 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
                       </select>
                       {roles.length > 0 && (
                         <select
-                          className="input w-full py-1 text-xs lg:w-40"
+                          className="input w-full py-1 text-xs xl:w-40"
                           aria-label={`Custom RBAC role for ${user.username}`}
                           value={user.customRoleId ?? ''}
                           disabled={user.role === 'Admin'}
@@ -10571,7 +11023,7 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
                           ))}
                         </select>
                       )}
-                      <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2 lg:col-span-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2 xl:col-span-1">
                         <button
                           type="button"
                           className="btn-ghost px-2 py-1 text-xs"
@@ -10651,6 +11103,269 @@ function UsersView({ notify, session }: { notify: Notify; session: SessionUser }
       )}
 
       {tab === 'sessions' && <AdminUserSessionsPanel users={users} notify={notify} />}
+
+      {tab === 'sso' && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Section title="Google / Microsoft OIDC" info="OAuth2 / OpenID Connect. Unknown emails are created as Pending and must be approved in Users.">
+            <div className="mb-3 flex gap-1">
+              <button type="button" className={oidcTab === 'google' ? 'btn-primary px-3 py-1 text-xs' : 'btn-ghost px-3 py-1 text-xs'} onClick={() => setOidcTab('google')}>Google</button>
+              <button type="button" className={oidcTab === 'microsoft' ? 'btn-primary px-3 py-1 text-xs' : 'btn-ghost px-3 py-1 text-xs'} onClick={() => setOidcTab('microsoft')}>Microsoft</button>
+            </div>
+            {oidcTab === 'google' ? (
+              <>
+                <Field label="Google Client ID"><input className="input" value={(oidcGoogle.clientId as string) ?? ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientId: e.target.value })} /></Field>
+                <Field label="Google Client Secret" className="mt-2"><input className="input" type="password" placeholder={oidcGoogle.hasSecret ? '(unchanged)' : ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientSecret: e.target.value })} /></Field>
+                <label className="mt-2 flex items-center gap-2 text-sm">
+                  <Toggle checked={Boolean(oidcGoogle.enabled)} onChange={(value) => setOidcGoogle({ ...oidcGoogle, enabled: value })} label="Google OIDC enabled" /> Enabled
+                </label>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button className="btn-primary" onClick={async () => {
+                    try { await api.saveOidcProvider('google', oidcGoogle); notify('Google OIDC saved (restart to apply)', 'success'); }
+                    catch (error) { notify((error as Error).message, 'error'); }
+                  }}>Save Google OIDC</button>
+                  <button className="btn-ghost" onClick={async () => {
+                    try {
+                      const res = await api.testOidcProvider('google');
+                      notify(res.ok ? `Google OIDC discovery reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
+                    } catch (error) { notify((error as Error).message, 'error'); }
+                  }}>Test connection</button>
+                </div>
+              </>
+            ) : (
+              <>
+                <Field label="Microsoft Client ID"><input className="input" value={(oidcMicrosoft.clientId as string) ?? ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, clientId: e.target.value })} /></Field>
+                <Field label="Microsoft Client Secret" className="mt-2"><input className="input" type="password" placeholder={oidcMicrosoft.hasSecret ? '(unchanged)' : ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, clientSecret: e.target.value })} /></Field>
+                <Field label="Tenant ID" className="mt-2" hint="Strongly recommended: pin your Entra ID tenant GUID/domain so accounts from external tenants cannot sign in.">
+                  <input className="input font-mono text-xs" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" value={(oidcMicrosoft.tenantId as string) ?? ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, tenantId: e.target.value })} />
+                </Field>
+                <label className="mt-2 flex items-center gap-2 text-sm">
+                  <Toggle checked={Boolean(oidcMicrosoft.enabled)} onChange={(value) => setOidcMicrosoft({ ...oidcMicrosoft, enabled: value })} label="Microsoft OIDC enabled" /> Enabled
+                </label>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button className="btn-primary" onClick={async () => {
+                    try { await api.saveOidcProvider('microsoft', oidcMicrosoft); notify('Microsoft OIDC saved (restart to apply)', 'success'); }
+                    catch (error) { notify((error as Error).message, 'error'); }
+                  }}>Save Microsoft OIDC</button>
+                  <button className="btn-ghost" onClick={async () => {
+                    try {
+                      const res = await api.testOidcProvider('microsoft');
+                      notify(res.ok ? `Microsoft OIDC discovery reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
+                    } catch (error) { notify((error as Error).message, 'error'); }
+                  }}>Test connection</button>
+                </div>
+              </>
+            )}
+          </Section>
+
+          <Section title="SAML 2.0 Service Provider" info="Connect Microsoft Entra ID, Google Workspace, Okta or JumpCloud. Download the SP metadata to configure your IdP.">
+            <Callout tone="info" title="How SAML sign-in works">
+              DockManager is the <strong>Service Provider</strong> (SP): users start at DockManager, are sent to your
+              identity provider, and come back with a signed assertion. Give the identity provider the{' '}
+              <strong>SP metadata</strong> below, then paste the provider's <strong>IdP metadata URL</strong> here.
+            </Callout>
+            <Field
+              label="SP Entity ID"
+              className="mt-3"
+              info="The unique identifier your identity provider uses for DockManager. Usually the SP metadata URL."
+            >
+              <input className="input font-mono text-xs" value={(samlSp.entityId as string) ?? ''} onChange={(e) => setSamlSp({ ...samlSp, entityId: e.target.value })} />
+            </Field>
+            <Field
+              label="IdP metadata URL"
+              className="mt-2"
+              info="A URL the identity provider publishes with its signing certificate and SSO endpoint. DockManager fetches it to validate assertions."
+            >
+              <input className="input font-mono text-xs" value={(samlSp.idpMetadataUrl as string) ?? ''} onChange={(e) => setSamlSp({ ...samlSp, idpMetadataUrl: e.target.value })} placeholder="https://idp.example.com/app/metadata" />
+            </Field>
+            <label className="mt-2 flex items-center gap-2 text-sm">
+              <Toggle checked={Boolean(samlSp.enabled)} onChange={(value) => setSamlSp({ ...samlSp, enabled: value })} label="SAML SP enabled" /> Enabled
+            </label>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <a className="btn-ghost" href={api.samlMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> SP metadata</a>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button className="btn-primary" onClick={async () => {
+                try { await api.saveSamlSp(samlSp); notify('SAML SP saved', 'success'); }
+                catch (error) { notify((error as Error).message, 'error'); }
+              }}>Save SAML SP</button>
+              <button className="btn-ghost" onClick={async () => {
+                try {
+                  const res = await api.testSamlSp();
+                  notify(res.ok ? `SAML IdP metadata reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
+                } catch (error) { notify((error as Error).message, 'error'); }
+              }}>Test connection</button>
+            </div>
+          </Section>
+
+          <Section
+            className="lg:col-span-2"
+            title="SAML 2.0 Identity Provider"
+            info="Let self-hosted apps trust DockManager as their SAML 2.0 Identity Provider. Only explicitly registered HTTPS Service Providers can receive signed assertions."
+            actions={<a className="btn-ghost px-2 py-1 text-xs" href={api.samlIdpMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> IdP metadata</a>}
+          >
+            <label className="mb-2 flex items-center gap-2 text-sm">
+              <Toggle checked={samlIdp.enabled} onChange={(value) => setSamlIdp({ ...samlIdp, enabled: value })} label="SAML IdP enabled" /> Enabled
+            </label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <Field label="IdP Entity ID">
+                <input className="input font-mono text-xs" value={samlIdp.entityId} onChange={(e) => setSamlIdp({ ...samlIdp, entityId: e.target.value })} />
+              </Field>
+              <Field label="Assertion lifetime (min)">
+                <input className="input" type="number" min={1} max={60} value={samlIdp.assertionLifetimeMinutes} onChange={(e) => setSamlIdp({ ...samlIdp, assertionLifetimeMinutes: Number(e.target.value) || 5 })} />
+              </Field>
+            </div>
+            <Field label="IdP SSO URL" className="mt-2">
+              <input className="input font-mono text-xs" value={samlIdp.ssoUrl} onChange={(e) => setSamlIdp({ ...samlIdp, ssoUrl: e.target.value })} />
+            </Field>
+            <div className="mt-3">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="label mb-0">Allowed Service Providers</span>
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => setSamlIdp({ ...samlIdp, allowedSps: [...samlIdp.allowedSps, { entityId: '', acsUrl: '' }] })}
+                >
+                  <Icon name="plus" className="h-3.5 w-3.5" /> Add SP
+                </button>
+              </div>
+              <div className="space-y-2">
+                {samlIdp.allowedSps.map((sp, idx) => (
+                  <div key={idx} className="grid gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+                    <Field label="SP Entity ID">
+                      <input
+                        className="input font-mono text-xs"
+                        placeholder="https://app.example.com/saml"
+                        value={sp.entityId}
+                        onChange={(e) => {
+                          const next = [...samlIdp.allowedSps];
+                          next[idx] = { ...next[idx], entityId: e.target.value };
+                          setSamlIdp({ ...samlIdp, allowedSps: next });
+                        }}
+                      />
+                    </Field>
+                    <Field label="ACS URL (https://)">
+                      <input
+                        className="input font-mono text-xs"
+                        placeholder="https://app.example.com/saml/acs"
+                        value={sp.acsUrl}
+                        onChange={(e) => {
+                          const next = [...samlIdp.allowedSps];
+                          next[idx] = { ...next[idx], acsUrl: e.target.value };
+                          setSamlIdp({ ...samlIdp, allowedSps: next });
+                        }}
+                      />
+                    </Field>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-2 text-xs text-rose-300"
+                      aria-label="Remove allowed SP"
+                      onClick={() => setSamlIdp({ ...samlIdp, allowedSps: samlIdp.allowedSps.filter((_, i) => i !== idx) })}
+                    >
+                      <Icon name="trash" className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                {samlIdp.allowedSps.length === 0 && (
+                  <div className="text-xs text-fg-muted">No Service Providers registered yet — /api/saml/idp/sso rejects all requests until at least one HTTPS SP is added.</div>
+                )}
+              </div>
+            </div>
+            <button
+              className="btn-primary mt-3"
+              onClick={async () => {
+                try {
+                  await api.saveSamlIdp(samlIdp);
+                  notify('SAML IdP saved', 'success');
+                } catch (error) {
+                  notify((error as Error).message, 'error');
+                }
+              }}
+            >
+              Save SAML IdP
+            </button>
+          </Section>
+        </div>
+      )}
+
+      {tab === 'mcp' && (
+        <div className="space-y-4">
+          <Section
+            title="MCP API keys"
+            info="Scoped bearer tokens (ehdm_…) for the built-in MCP server. Actions are audited and stamped as the MCP actor."
+            actions={<button className="btn-primary px-2 py-1 text-xs" onClick={() => setKeyModalOpen(true)}><Icon name="plus" className="h-3.5 w-3.5" /> Create key</button>}
+          >
+            <Callout tone="info" title="Connect an MCP client">
+              Point it at <code>https://{window.location.host}/mcp</code> with the header{' '}
+              <code>Authorization: Bearer ehdm_…</code>. DockManager speaks JSON-RPC 2.0 (Streamable HTTP);
+              <code>tools/list</code> returns only the tools the key's scopes allow, and users are read-only via MCP
+              (Admin accounts are protected). Each key's <strong>name</strong> is what appears in the audit log, so use a
+              meaningful one.
+            </Callout>
+            <div className="mt-3 space-y-2">
+              {keys.map((key) => (
+                <div key={key.id} className="rounded-lg border border-ink-800 bg-ink-900/50 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Icon name="key" className="h-4 w-4 shrink-0 text-fg-muted" />
+                    <span className="min-w-0 break-all text-sm font-medium">{key.name}</span>
+                    {!key.enabled && <span className="badge border tone-warn">disabled</span>}
+                    <code className="text-[11px] text-fg-muted">{key.prefix}…</code>
+                    <span className="ml-auto flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1.5 text-xs text-fg-muted">
+                        <Toggle checked={key.enabled} onChange={(value) => updateKey(key.id, { enabled: value })} label={`Enable ${key.name}`} />
+                        Enabled
+                      </label>
+                      <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setEditingKey(key)}>
+                        <Icon name="pencil" className="h-3.5 w-3.5" /> Edit
+                      </button>
+                      <ConfirmButton label="Rotate" confirmLabel="Rotate secret" icon="refreshCw" onConfirm={() => rotateKey(key)} />
+                      <ConfirmButton label="Revoke" confirmLabel="Revoke key" onConfirm={() => api.deleteMcpKey(key.id).then(() => void load())} />
+                    </span>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {scopeChips(key.scopes).map((chip) => (
+                      <span key={chip} className="badge border border-ink-700 bg-ink-800/60 break-all font-mono text-[10px] normal-case text-fg-secondary">{chip}</span>
+                    ))}
+                    {scopeChips(key.scopes).length === 0 && <span className="text-[11px] text-fg-muted">no scopes</span>}
+                  </div>
+                  <div className="mt-1 text-[10px] text-fg-muted">
+                    {key.lastUsedAt ? `last used ${formatRelative(key.lastUsedAt)}` : 'never used'} · created {formatRelative(key.createdAt)}
+                  </div>
+                </div>
+              ))}
+              {keys.length === 0 && <div className="text-sm text-fg-muted">No API keys.</div>}
+            </div>
+          </Section>
+
+          <Section
+            title="AI Assistant, Limitations & Guardrails"
+            description="Configure BYOK LLM providers, token budgets, secret redaction, and MCP tool blocklists."
+            actions={
+              <button type="button" className="btn-ghost text-xs" onClick={() => onNavigate('ai')}>
+                <Icon name="sparkles" className="h-4 w-4 text-accent" /> Open AI &amp; Guardrails
+              </button>
+            }
+          >
+            <p className="text-xs text-fg-muted">
+              Manage OpenAI, Anthropic, Gemini, OpenRouter, LiteLLM, Ollama, and Amazon Bedrock connections alongside prompt length limits and blocked MCP tools.
+            </p>
+          </Section>
+        </div>
+      )}
+
+      {keyModalOpen && (
+        <McpKeyModal onClose={() => setKeyModalOpen(false)} onSaved={() => void load()} notify={notify} />
+      )}
+      {editingKey && (
+        <McpKeyEditModal
+          keyInfo={editingKey}
+          onClose={() => setEditingKey(null)}
+          onSaved={() => { setEditingKey(null); void load(); }}
+          notify={notify}
+        />
+      )}
+      {rotatedKey && (
+        <McpTokenModal name={rotatedKey.name} token={rotatedKey.token} onClose={() => setRotatedKey(null)} notify={notify} />
+      )}
 
       {addOpen && (
         <AddUserModal
@@ -11460,75 +12175,29 @@ function McpKeyEditModal({
   );
 }
 
-function SecurityAndSsoView({ notify, onNavigate }: { notify: Notify; onNavigate: (v: ViewKey) => void }) {
+function MyAccountView({
+  session,
+  notify,
+  onNavigate
+}: {
+  session: SessionUser;
+  notify: Notify;
+  onNavigate: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
+}) {
   const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
-  const [keys, setKeys] = useState<McpKeyInfo[]>([]);
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qrSvg: string; otpauthUri: string } | null>(null);
   const [totpCode, setTotpCode] = useState('');
   const [totpDisableOpen, setTotpDisableOpen] = useState(false);
   const [totpDisableCode, setTotpDisableCode] = useState('');
-  const [samlSp, setSamlSp] = useState<Record<string, unknown>>({});
-  const [samlIdp, setSamlIdp] = useState<{
-    enabled: boolean;
-    entityId: string;
-    ssoUrl: string;
-    assertionLifetimeMinutes: number;
-    allowedSps: { entityId: string; acsUrl: string }[];
-  }>({ enabled: false, entityId: '', ssoUrl: '', assertionLifetimeMinutes: 5, allowedSps: [] });
-  const [oidcTab, setOidcTab] = useState<'google' | 'microsoft'>('google');
-  const [oidcGoogle, setOidcGoogle] = useState<Record<string, unknown>>({});
-  const [oidcMicrosoft, setOidcMicrosoft] = useState<Record<string, unknown>>({});
   const [curPassword, setCurPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [pwTotp, setPwTotp] = useState('');
-  const [keyModalOpen, setKeyModalOpen] = useState(false);
-  const [editingKey, setEditingKey] = useState<McpKeyInfo | null>(null);
-  const [rotatedKey, setRotatedKey] = useState<{ name: string; token: string } | null>(null);
 
   const load = useCallback(() => {
     api.passkeys().then(setPasskeys).catch(() => undefined);
-    api.mcpKeys().then(setKeys).catch(() => undefined);
-    api.samlSp().then(setSamlSp).catch(() => undefined);
-    api.samlIdp().then((d) => {
-      const raw = d as Record<string, unknown>;
-      setSamlIdp({
-        enabled: Boolean(raw.enabled),
-        entityId: (raw.entityId as string) ?? '',
-        ssoUrl: (raw.ssoUrl as string) ?? '',
-        assertionLifetimeMinutes: Number(raw.assertionLifetimeMinutes ?? 5),
-        allowedSps: Array.isArray(raw.allowedSps)
-          ? (raw.allowedSps as { entityId?: string; acsUrl?: string }[]).map((sp) => ({
-              entityId: sp.entityId ?? '',
-              acsUrl: sp.acsUrl ?? ''
-            }))
-          : []
-      });
-    }).catch(() => undefined);
-    api.oidcProvider('google').then(setOidcGoogle).catch(() => undefined);
-    api.oidcProvider('microsoft').then(setOidcMicrosoft).catch(() => undefined);
   }, []);
 
   useEffect(load, [load]);
-
-  const updateKey = async (id: number, payload: { enabled?: boolean; scopes?: string }) => {
-    try {
-      await api.updateMcpKey(id, payload);
-      notify('MCP key updated', 'success');
-      load();
-    } catch (error) {
-      notify((error as Error).message, 'error');
-    }
-  };
-
-  const rotateKey = async (key: McpKeyInfo) => {
-    try {
-      const result = await api.rotateMcpKey(key.id);
-      setRotatedKey({ name: result.name, token: result.token });
-      load();
-    } catch (error) {
-      notify((error as Error).message, 'error');
-    }
-  };
 
   const registerPasskey = async () => {
     try {
@@ -11546,11 +12215,38 @@ function SecurityAndSsoView({ notify, onNavigate }: { notify: Notify; onNavigate
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Security & SSO"
-        icon="shield"
-        subtitle="Sign-in methods and machine access."
-        info="Register passkeys, enable TOTP two-factor, connect Google/Microsoft OIDC or a SAML 2.0 identity provider, and issue scoped API keys for the MCP server."
+        eyebrow="Account"
+        title="My Account & Security"
+        icon="user"
+        subtitle={`Signed in as ${session.username}${session.email ? ` · ${session.email}` : ''}`}
+        info="Manage your personal password, hardware Passkeys, TOTP two-factor authentication, and active browser sessions."
+        actions={
+          session.role === 'Admin' ? (
+            <button type="button" className="btn-ghost text-xs" onClick={() => onNavigate('access')}>
+              <Icon name="shieldCheck" className="h-4 w-4" /> Access &amp; SSO
+            </button>
+          ) : undefined
+        }
       />
+
+      <Section title="Profile & Permissions">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-ink-700 bg-ink-900 text-fg-secondary">
+            <Icon name="user" className="h-5 w-5" />
+          </span>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="min-w-0 break-all text-sm font-semibold text-fg-primary">{session.username}</span>
+              <RoleBadge role={session.role} />
+              {session.customRole && <span className="badge border tone-info">Role: {session.customRole}</span>}
+              {(session.teams ?? []).map((team) => (
+                <span key={team} className="badge border tone-neutral">Team: {team}</span>
+              ))}
+            </div>
+            <p className="text-xs text-fg-muted">{roleBlurb(session.role)}</p>
+          </div>
+        </div>
+      </Section>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Section
@@ -11560,29 +12256,35 @@ function SecurityAndSsoView({ notify, onNavigate }: { notify: Notify; onNavigate
         >
           <Callout tone="info" title="Passkeys require a trusted certificate">
             Browsers only offer passkeys on a secure origin whose TLS certificate is valid — a
-            self-signed warning blocks <code>navigator.credentials</code> with
-            “WebAuthn is not supported on sites with TLS certificate errors”. Open this portal by its
+            self-signed warning blocks <code>navigator.credentials</code>. Open this portal by its
             hostname (not an IP address), install the DockManager root CA on the device
             (<a className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent" href={api.sslDownloadUrl}>download ca.crt</a>),
-            then reload before registering. DNS and SAN guidance is in Settings → TLS certificate.
+            then reload before registering.
           </Callout>
           <div className="mt-3 space-y-1">
             {passkeys.map((passkey) => (
-              <div key={passkey.id} className="flex items-center gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-sm">
-                <Icon name="key" className="h-4 w-4 text-slate-400" />
-                <span className="truncate">{passkey.name}</span>
-                <span className="text-xs text-slate-400">{new Date(passkey.createdAt).toLocaleDateString()}</span>
+              <div key={passkey.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-sm">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <Icon name="key" className="h-4 w-4 shrink-0 text-fg-muted" />
+                  <span className="min-w-0 truncate">{passkey.name}</span>
+                  <span className="shrink-0 text-xs text-fg-muted">{new Date(passkey.createdAt).toLocaleDateString()}</span>
+                </div>
                 <ConfirmButton className="ml-auto" label="Remove" confirmLabel="Remove passkey" onConfirm={() => api.deletePasskey(passkey.id).then(load)} />
               </div>
             ))}
-            {passkeys.length === 0 && <div className="text-sm text-slate-400">No passkeys registered.</div>}
+            {passkeys.length === 0 && <div className="text-sm text-fg-muted">No passkeys registered.</div>}
           </div>
         </Section>
 
         <Section
           title="TOTP authenticator"
-          info="Time-based one-time codes (RFC 6238, 6 digits, 30-second period). Used as a second factor for password logins."
+          info="Time-based one-time codes (RFC 6238, 6 digits, 30-second period). Used as a second factor for password logins and destructive action step-up."
         >
+          <div className="mb-3 text-xs text-fg-muted">
+            {session.totpEnabled
+              ? 'Two-factor authentication is active on your account.'
+              : 'Add an authenticator app to protect sign-in and destructive operations.'}
+          </div>
           <div className="flex flex-wrap gap-2">
             <button className="btn-primary" onClick={async () => { setTotpCode(''); setTotpSetup(await api.totpSetup()); }}>
               <Icon name="lock" className="h-4 w-4" /> Set up TOTP
@@ -11591,86 +12293,22 @@ function SecurityAndSsoView({ notify, onNavigate }: { notify: Notify; onNavigate
           </div>
         </Section>
 
-        {totpDisableOpen && (
-          <Modal title="Disable two-factor authentication" onClose={() => setTotpDisableOpen(false)}>
-            <div className="space-y-3">
-              <p className="text-xs text-slate-400">
-                Enter the current 6-digit code from your authenticator app to confirm disabling two-factor authentication.
-              </p>
-              <Field label="Current 6-digit code">
-                <input
-                  className="input tracking-[0.4em]"
-                  placeholder="000000"
-                  value={totpDisableCode}
-                  onChange={(e) => setTotpDisableCode(e.target.value)}
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                />
-              </Field>
-              <div className="flex justify-end gap-2">
-                <button className="btn-ghost" onClick={() => setTotpDisableOpen(false)}>Cancel</button>
-                <button
-                  className="btn-primary"
-                  disabled={totpDisableCode.trim().length !== 6}
-                  onClick={async () => {
-                    try {
-                      await api.totpDisable(totpDisableCode.trim());
-                      notify('TOTP disabled', 'success');
-                      setTotpDisableOpen(false);
-                      setTotpDisableCode('');
-                    } catch (error) {
-                      notify((error as Error).message, 'error');
-                    }
-                  }}
-                >
-                  Confirm disable
-                </button>
-              </div>
-            </div>
-          </Modal>
-        )}
-
-        {totpSetup && (
-          <Modal title="Set up two-factor authentication" onClose={() => setTotpSetup(null)}>
-            <div className="max-h-[70vh] space-y-3 overflow-y-auto pr-1">
-              <p className="text-xs text-slate-400">
-                Scan the QR code with Google Authenticator, Microsoft Authenticator, 1Password or any RFC 6238
-                app, then enter the 6-digit code it shows to finish.
-              </p>
-              <div
-                className="mx-auto w-full max-w-[240px] overflow-hidden rounded-lg bg-white p-3 [&>svg]:h-auto [&>svg]:w-full"
-                dangerouslySetInnerHTML={{ __html: totpSetup.qrSvg }}
-              />
-              <div>
-                <div className="label">Manual entry key</div>
-                <div className="break-all rounded-lg border border-ink-700 bg-ink-950 p-2 font-mono text-xs text-slate-300">{totpSetup.secret}</div>
-              </div>
-              <Field label="6-digit code" hint="Refreshes every 30 seconds.">
-                <input className="input tracking-[0.4em]" placeholder="000000" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" />
-              </Field>
-              <div className="flex justify-end gap-2">
-                <button className="btn-ghost" onClick={() => setTotpSetup(null)}>Cancel</button>
-                <button className="btn-primary" disabled={totpCode.trim().length !== 6} onClick={async () => {
-                  try { await api.totpEnable(totpCode); notify('TOTP enabled', 'success'); setTotpSetup(null); setTotpCode(''); }
-                  catch (error) { notify((error as Error).message, 'error'); }
-                }}>Enable two-factor</button>
-              </div>
-            </div>
-          </Modal>
-        )}
-
-        <Section title="Change password" info="Rotate your local DockManager password. Requires your current password (and current TOTP code if 2FA is active).">
-          <div className="grid gap-2 sm:grid-cols-2">
+        <Section
+          className="lg:col-span-2"
+          title="Change password"
+          info="Rotate your local DockManager password. Requires your current password (and current TOTP code if 2FA is active)."
+        >
+          <div className="grid gap-3 md:grid-cols-3 md:items-end">
             <Field label="Current password">
               <input className="input" type="password" autoComplete="current-password" value={curPassword} onChange={(e) => setCurPassword(e.target.value)} />
             </Field>
             <Field label="New password" hint="At least 8 characters.">
               <input className="input" type="password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
             </Field>
+            <Field label="TOTP code (if 2FA enabled)">
+              <input className="input tracking-[0.3em]" placeholder="000000" inputMode="numeric" autoComplete="one-time-code" value={pwTotp} onChange={(e) => setPwTotp(e.target.value)} />
+            </Field>
           </div>
-          <Field label="TOTP code (if 2FA enabled)" className="mt-2">
-            <input className="input tracking-[0.3em]" placeholder="000000" inputMode="numeric" autoComplete="one-time-code" value={pwTotp} onChange={(e) => setPwTotp(e.target.value)} />
-          </Field>
           <button
             className="btn-primary mt-3"
             disabled={!curPassword || newPassword.length < 8}
@@ -11689,270 +12327,83 @@ function SecurityAndSsoView({ notify, onNavigate }: { notify: Notify; onNavigate
             Update password
           </button>
         </Section>
-
-        <Section title="Google / Microsoft OIDC" info="OAuth2 / OpenID Connect. Unknown emails are created as Pending and must be approved in Users.">
-          <div className="mb-3 flex gap-1">
-            <button type="button" className={oidcTab === 'google' ? 'btn-primary px-3 py-1 text-xs' : 'btn-ghost px-3 py-1 text-xs'} onClick={() => setOidcTab('google')}>Google</button>
-            <button type="button" className={oidcTab === 'microsoft' ? 'btn-primary px-3 py-1 text-xs' : 'btn-ghost px-3 py-1 text-xs'} onClick={() => setOidcTab('microsoft')}>Microsoft</button>
-          </div>
-          {oidcTab === 'google' ? (
-            <>
-              <Field label="Google Client ID"><input className="input" value={(oidcGoogle.clientId as string) ?? ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientId: e.target.value })} /></Field>
-              <Field label="Google Client Secret" className="mt-2"><input className="input" type="password" placeholder={oidcGoogle.hasSecret ? '(unchanged)' : ''} onChange={(e) => setOidcGoogle({ ...oidcGoogle, clientSecret: e.target.value })} /></Field>
-              <label className="mt-2 flex items-center gap-2 text-sm">
-                <Toggle checked={Boolean(oidcGoogle.enabled)} onChange={(value) => setOidcGoogle({ ...oidcGoogle, enabled: value })} label="Google OIDC enabled" /> Enabled
-              </label>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button className="btn-primary" onClick={async () => {
-                  try { await api.saveOidcProvider('google', oidcGoogle); notify('Google OIDC saved (restart to apply)', 'success'); }
-                  catch (error) { notify((error as Error).message, 'error'); }
-                }}>Save Google OIDC</button>
-                <button className="btn-ghost" onClick={async () => {
-                  try {
-                    const res = await api.testOidcProvider('google');
-                    notify(res.ok ? `Google OIDC discovery reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
-                  } catch (error) { notify((error as Error).message, 'error'); }
-                }}>Test connection</button>
-              </div>
-            </>
-          ) : (
-            <>
-              <Field label="Microsoft Client ID"><input className="input" value={(oidcMicrosoft.clientId as string) ?? ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, clientId: e.target.value })} /></Field>
-              <Field label="Microsoft Client Secret" className="mt-2"><input className="input" type="password" placeholder={oidcMicrosoft.hasSecret ? '(unchanged)' : ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, clientSecret: e.target.value })} /></Field>
-              <Field label="Tenant ID" className="mt-2" hint="Strongly recommended: pin your Entra ID tenant GUID/domain so accounts from external tenants cannot sign in.">
-                <input className="input font-mono text-xs" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" value={(oidcMicrosoft.tenantId as string) ?? ''} onChange={(e) => setOidcMicrosoft({ ...oidcMicrosoft, tenantId: e.target.value })} />
-              </Field>
-              <label className="mt-2 flex items-center gap-2 text-sm">
-                <Toggle checked={Boolean(oidcMicrosoft.enabled)} onChange={(value) => setOidcMicrosoft({ ...oidcMicrosoft, enabled: value })} label="Microsoft OIDC enabled" /> Enabled
-              </label>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <button className="btn-primary" onClick={async () => {
-                  try { await api.saveOidcProvider('microsoft', oidcMicrosoft); notify('Microsoft OIDC saved (restart to apply)', 'success'); }
-                  catch (error) { notify((error as Error).message, 'error'); }
-                }}>Save Microsoft OIDC</button>
-                <button className="btn-ghost" onClick={async () => {
-                  try {
-                    const res = await api.testOidcProvider('microsoft');
-                    notify(res.ok ? `Microsoft OIDC discovery reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
-                  } catch (error) { notify((error as Error).message, 'error'); }
-                }}>Test connection</button>
-              </div>
-            </>
-          )}
-        </Section>
-
-        <Section title="SAML 2.0 Service Provider" info="Connect Microsoft Entra ID, Google Workspace, Okta or JumpCloud. Download the SP metadata to configure your IdP.">
-          <Callout tone="info" title="How SAML sign-in works">
-            DockManager is the <strong>Service Provider</strong> (SP): users start at DockManager, are sent to your
-            identity provider, and come back with a signed assertion. Give the identity provider the{' '}
-            <strong>SP metadata</strong> below, then paste the provider's <strong>IdP metadata URL</strong> here.
-          </Callout>
-          <Field
-            label="SP Entity ID"
-            className="mt-3"
-            info="The unique identifier your identity provider uses for DockManager. Usually the SP metadata URL."
-          >
-            <input className="input font-mono text-xs" value={(samlSp.entityId as string) ?? ''} onChange={(e) => setSamlSp({ ...samlSp, entityId: e.target.value })} />
-          </Field>
-          <Field
-            label="IdP metadata URL"
-            className="mt-2"
-            info="A URL the identity provider publishes with its signing certificate and SSO endpoint. DockManager fetches it to validate assertions."
-          >
-            <input className="input font-mono text-xs" value={(samlSp.idpMetadataUrl as string) ?? ''} onChange={(e) => setSamlSp({ ...samlSp, idpMetadataUrl: e.target.value })} placeholder="https://idp.example.com/app/metadata" />
-          </Field>
-          <label className="mt-2 flex items-center gap-2 text-sm">
-            <Toggle checked={Boolean(samlSp.enabled)} onChange={(value) => setSamlSp({ ...samlSp, enabled: value })} label="SAML SP enabled" /> Enabled
-          </label>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <a className="btn-ghost" href={api.samlMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> SP metadata</a>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button className="btn-primary" onClick={async () => {
-              try { await api.saveSamlSp(samlSp); notify('SAML SP saved', 'success'); }
-              catch (error) { notify((error as Error).message, 'error'); }
-            }}>Save SAML SP</button>
-            <button className="btn-ghost" onClick={async () => {
-              try {
-                const res = await api.testSamlSp();
-                notify(res.ok ? `SAML IdP metadata reachable (${res.statusCode})` : (res.error || `HTTP ${res.statusCode}`), res.ok ? 'success' : 'error');
-              } catch (error) { notify((error as Error).message, 'error'); }
-            }}>Test connection</button>
-          </div>
-        </Section>
-
-        <Section
-          title="SAML 2.0 Identity Provider"
-          info="Let self-hosted apps trust DockManager as their SAML 2.0 Identity Provider. Only explicitly registered HTTPS Service Providers can receive signed assertions."
-          actions={<a className="btn-ghost px-2 py-1 text-xs" href={api.samlIdpMetadataUrl} target="_blank" rel="noreferrer"><Icon name="download" className="h-3.5 w-3.5" /> IdP metadata</a>}
-        >
-          <label className="mb-2 flex items-center gap-2 text-sm">
-            <Toggle checked={samlIdp.enabled} onChange={(value) => setSamlIdp({ ...samlIdp, enabled: value })} label="SAML IdP enabled" /> Enabled
-          </label>
-          <div className="grid gap-2 sm:grid-cols-2">
-            <Field label="IdP Entity ID">
-              <input className="input font-mono text-xs" value={samlIdp.entityId} onChange={(e) => setSamlIdp({ ...samlIdp, entityId: e.target.value })} />
-            </Field>
-            <Field label="Assertion lifetime (min)">
-              <input className="input" type="number" min={1} max={60} value={samlIdp.assertionLifetimeMinutes} onChange={(e) => setSamlIdp({ ...samlIdp, assertionLifetimeMinutes: Number(e.target.value) || 5 })} />
-            </Field>
-          </div>
-          <Field label="IdP SSO URL" className="mt-2">
-            <input className="input font-mono text-xs" value={samlIdp.ssoUrl} onChange={(e) => setSamlIdp({ ...samlIdp, ssoUrl: e.target.value })} />
-          </Field>
-          <div className="mt-3">
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="label mb-0">Allowed Service Providers</span>
-              <button
-                type="button"
-                className="btn-ghost px-2 py-1 text-xs"
-                onClick={() => setSamlIdp({ ...samlIdp, allowedSps: [...samlIdp.allowedSps, { entityId: '', acsUrl: '' }] })}
-              >
-                <Icon name="plus" className="h-3.5 w-3.5" /> Add SP
-              </button>
-            </div>
-            <div className="space-y-2">
-              {samlIdp.allowedSps.map((sp, idx) => (
-                <div key={idx} className="grid gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
-                  <Field label="SP Entity ID">
-                    <input
-                      className="input font-mono text-xs"
-                      placeholder="https://app.example.com/saml"
-                      value={sp.entityId}
-                      onChange={(e) => {
-                        const next = [...samlIdp.allowedSps];
-                        next[idx] = { ...next[idx], entityId: e.target.value };
-                        setSamlIdp({ ...samlIdp, allowedSps: next });
-                      }}
-                    />
-                  </Field>
-                  <Field label="ACS URL (https://)">
-                    <input
-                      className="input font-mono text-xs"
-                      placeholder="https://app.example.com/saml/acs"
-                      value={sp.acsUrl}
-                      onChange={(e) => {
-                        const next = [...samlIdp.allowedSps];
-                        next[idx] = { ...next[idx], acsUrl: e.target.value };
-                        setSamlIdp({ ...samlIdp, allowedSps: next });
-                      }}
-                    />
-                  </Field>
-                  <button
-                    type="button"
-                    className="btn-ghost px-2 py-2 text-xs text-rose-300"
-                    aria-label="Remove allowed SP"
-                    onClick={() => setSamlIdp({ ...samlIdp, allowedSps: samlIdp.allowedSps.filter((_, i) => i !== idx) })}
-                  >
-                    <Icon name="trash" className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
-              {samlIdp.allowedSps.length === 0 && (
-                <div className="text-xs text-slate-400">No Service Providers registered yet — /api/saml/idp/sso rejects all requests until at least one HTTPS SP is added.</div>
-              )}
-            </div>
-          </div>
-          <button
-            className="btn-primary mt-3"
-            onClick={async () => {
-              try {
-                await api.saveSamlIdp(samlIdp);
-                notify('SAML IdP saved', 'success');
-              } catch (error) {
-                notify((error as Error).message, 'error');
-              }
-            }}
-          >
-            Save SAML IdP
-          </button>
-        </Section>
-
-        <Section
-          className="lg:col-span-2"
-          title="MCP API keys"
-          info="Scoped bearer tokens (ehdm_…) for the built-in MCP server. Actions are audited and stamped as the MCP actor."
-          actions={<button className="btn-primary px-2 py-1 text-xs" onClick={() => setKeyModalOpen(true)}><Icon name="plus" className="h-3.5 w-3.5" /> Create key</button>}
-        >
-          <Callout tone="info" title="Connect an MCP client">
-            Point it at <code>https://{window.location.host}/mcp</code> with the header{' '}
-            <code>Authorization: Bearer ehdm_…</code>. DockManager speaks JSON-RPC 2.0 (Streamable HTTP);
-            <code>tools/list</code> returns only the tools the key's scopes allow, and users are read-only via MCP
-            (Admin accounts are protected). Each key's <strong>name</strong> is what appears in the audit log, so use a
-            meaningful one.
-          </Callout>
-          <div className="mt-3 space-y-2">
-            {keys.map((key) => (
-              <div key={key.id} className="rounded-lg border border-ink-800 bg-ink-900/50 p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Icon name="key" className="h-4 w-4 text-slate-400" />
-                  <span className="text-sm font-medium">{key.name}</span>
-                  {!key.enabled && <span className="badge border border-amber-800/60 bg-amber-950/60 text-amber-300">disabled</span>}
-                  <code className="text-[11px] text-slate-400">{key.prefix}…</code>
-                  <span className="ml-auto flex flex-wrap items-center gap-2">
-                    <label className="flex items-center gap-1.5 text-xs text-slate-400">
-                      <Toggle checked={key.enabled} onChange={(value) => updateKey(key.id, { enabled: value })} label={`Enable ${key.name}`} />
-                      Enabled
-                    </label>
-                    <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setEditingKey(key)}>
-                      <Icon name="pencil" className="h-3.5 w-3.5" /> Edit
-                    </button>
-                    <ConfirmButton label="Rotate" confirmLabel="Rotate secret" icon="refreshCw" onConfirm={() => rotateKey(key)} />
-                    <ConfirmButton label="Revoke" confirmLabel="Revoke key" onConfirm={() => api.deleteMcpKey(key.id).then(load)} />
-                  </span>
-                </div>
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {scopeChips(key.scopes).map((chip) => (
-                    <span key={chip} className="badge border border-ink-700 bg-ink-800/60 font-mono text-[10px] normal-case text-slate-300">{chip}</span>
-                  ))}
-                  {scopeChips(key.scopes).length === 0 && <span className="text-[11px] text-slate-400">no scopes</span>}
-                </div>
-                <div className="mt-1 text-[10px] text-slate-400">
-                  {key.lastUsedAt ? `last used ${formatRelative(key.lastUsedAt)}` : 'never used'} · created {formatRelative(key.createdAt)}
-                </div>
-              </div>
-            ))}
-            {keys.length === 0 && <div className="text-sm text-slate-400">No API keys.</div>}
-          </div>
-        </Section>
-
-        {keyModalOpen && (
-          <McpKeyModal onClose={() => setKeyModalOpen(false)} onSaved={load} notify={notify} />
-        )}
-        {editingKey && (
-          <McpKeyEditModal
-            keyInfo={editingKey}
-            onClose={() => setEditingKey(null)}
-            onSaved={() => { setEditingKey(null); load(); }}
-            notify={notify}
-          />
-        )}
-        {rotatedKey && (
-          <McpTokenModal name={rotatedKey.name} token={rotatedKey.token} onClose={() => setRotatedKey(null)} notify={notify} />
-        )}
       </div>
 
       <MySessionsPanel notify={notify} />
 
-      <Section
-        title="AI Assistant, Limitations & Guardrails"
-        description="LLM provider keys, RBAC/read-only safety locks, tool step caps, secret redaction, and MCP config moved to the dedicated AI & Guardrails view."
-        actions={
-          <button type="button" className="btn-primary text-xs" onClick={() => onNavigate('ai')}>
-            <Icon name="sparkles" className="h-4 w-4" /> Open AI &amp; Guardrails
-          </button>
-        }
-      >
-        <p className="text-xs text-slate-400">
-          Manage OpenAI, Anthropic, Gemini, OpenRouter, LiteLLM, Ollama, and Amazon Bedrock connections alongside prompt length limits, blocked MCP tools, and secret redaction rules.
-        </p>
-      </Section>
+      {totpDisableOpen && (
+        <Modal title="Disable two-factor authentication" onClose={() => setTotpDisableOpen(false)}>
+          <div className="space-y-3">
+            <p className="text-xs text-fg-muted">
+              Enter the current 6-digit code from your authenticator app to confirm disabling two-factor authentication.
+            </p>
+            <Field label="Current 6-digit code">
+              <input
+                className="input tracking-[0.4em]"
+                placeholder="000000"
+                value={totpDisableCode}
+                onChange={(e) => setTotpDisableCode(e.target.value)}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button className="btn-ghost" onClick={() => setTotpDisableOpen(false)}>Cancel</button>
+              <button
+                className="btn-primary"
+                disabled={totpDisableCode.trim().length !== 6}
+                onClick={async () => {
+                  try {
+                    await api.totpDisable(totpDisableCode.trim());
+                    notify('TOTP disabled', 'success');
+                    setTotpDisableOpen(false);
+                    setTotpDisableCode('');
+                  } catch (error) {
+                    notify((error as Error).message, 'error');
+                  }
+                }}
+              >
+                Confirm disable
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {totpSetup && (
+        <Modal title="Set up two-factor authentication" onClose={() => setTotpSetup(null)}>
+          <div className="max-h-[70vh] space-y-3 overflow-y-auto pr-1">
+            <p className="text-xs text-fg-muted">
+              Scan the QR code with Google Authenticator, Microsoft Authenticator, 1Password or any RFC 6238
+              app, then enter the 6-digit code it shows to finish.
+            </p>
+            <div
+              className="mx-auto w-full max-w-[240px] overflow-hidden rounded-lg bg-white p-3 [&>svg]:h-auto [&>svg]:w-full"
+              dangerouslySetInnerHTML={{ __html: totpSetup.qrSvg }}
+            />
+            <div>
+              <div className="label">Manual entry key</div>
+              <div className="break-all rounded-lg border border-ink-700 bg-ink-950 p-2 font-mono text-xs text-fg-secondary">{totpSetup.secret}</div>
+            </div>
+            <Field label="6-digit code" hint="Refreshes every 30 seconds.">
+              <input className="input tracking-[0.4em]" placeholder="000000" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button className="btn-ghost" onClick={() => setTotpSetup(null)}>Cancel</button>
+              <button className="btn-primary" disabled={totpCode.trim().length !== 6} onClick={async () => {
+                try { await api.totpEnable(totpCode); notify('TOTP enabled', 'success'); setTotpSetup(null); setTotpCode(''); }
+                catch (error) { notify((error as Error).message, 'error'); }
+              }}>Enable two-factor</button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// View 10 — Settings
+// Settings & Platform Configuration
 // ────────────────────────────────────────────────────────────────────────────
 function certCovers(cert: CertificateInfo | undefined, domain: string): boolean {
   if (!cert || !domain) return false;
@@ -11961,42 +12412,6 @@ function certCovers(cert: CertificateInfo | undefined, domain: string): boolean 
   const parts = domain.split('.');
   if (parts.length < 2) return false;
   return dns.includes(`*.${parts.slice(1).join('.')}`);
-}
-
-function UpdatesView({
-  notify,
-  onNavigate,
-  onAskAi,
-  onOpenAudit
-}: {
-  notify: Notify;
-  onNavigate?: (v: ViewKey) => void;
-  onAskAi?: (prompt?: string) => void;
-  onOpenAudit?: (opts?: AuditFilterRequest) => void;
-}) {
-  return (
-    <div className="space-y-4">
-      <PageHeader
-        title="Updates"
-        icon="download"
-        subtitle="Check for newer DockManager versions, configure self-updates, inspect image retention, and roll back cleanly."
-        info="Pulls the configured DockManager image via the local Docker socket and recreates this container cleanly using a short-lived helper container with a 25s health guard."
-        actions={
-          onOpenAudit && (
-            <button
-              type="button"
-              className="btn-ghost text-xs"
-              onClick={() => onOpenAudit({ category: 'Updates & Rollbacks', tab: 'updates' })}
-            >
-              <Icon name="history" className="h-4 w-4" /> Full update logs
-            </button>
-          )
-        }
-      />
-      <RecommendationsBar view="updates" onNavigate={onNavigate} onAskAi={onAskAi} />
-      <SelfUpdateSection notify={notify} />
-    </div>
-  );
 }
 
 /** Grouped display preferences (kept in localStorage, applied by every relevant view). */
@@ -12416,20 +12831,35 @@ function DisplaySettings() {
   );
 }
 
+type SettingsTabKey = 'general' | 'webhooks' | 'backup' | 'system';
+
 function SettingsView({
   notify,
+  activeTab,
+  onTabChange,
   onServerDefaultsUpdated
 }: {
   notify: Notify;
-  onServerDefaultsUpdated?: (theme: ThemeMode, density: DensityMode) => void;
+  activeTab?: string;
+  onTabChange?: (tab: SettingsTabKey) => void;
+  onServerDefaultsUpdated?: (theme: ThemeMode) => void;
 }) {
+  const [localTab, setLocalTab] = useState<SettingsTabKey>('general');
+  const validTabs: readonly SettingsTabKey[] = ['general', 'webhooks', 'backup', 'system'];
+  const tab: SettingsTabKey = activeTab && (validTabs as readonly string[]).includes(activeTab)
+    ? (activeTab as SettingsTabKey)
+    : localTab;
+  const setTab = (next: SettingsTabKey) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [info, setInfo] = useState<SystemInfo | null>(null);
+  const [webhooks, setWebhooks] = useState<WebhookInfo[]>([]);
   const [domain, setDomain] = useState('');
   const [lanIp, setLanIp] = useState('');
   const [auditRetentionDays, setAuditRetentionDays] = useState(90);
   const [defaultTheme, setDefaultTheme] = useState<ThemeMode>('dark');
-  const [defaultDensity, setDefaultDensity] = useState<DensityMode>('compact');
   const [regenerate, setRegenerate] = useState(true);
   const [busy, setBusy] = useState(false);
   const [acme, setAcme] = useState<AcmeSettings | null>(null);
@@ -12466,6 +12896,10 @@ function SettingsView({
       .catch(() => undefined);
   }, []);
 
+  const loadWebhooks = useCallback(() => {
+    api.webhooks().then(setWebhooks).catch(() => undefined);
+  }, []);
+
   const load = useCallback(() => {
     api.systemSettings().then((value) => {
       setSettings(value);
@@ -12473,11 +12907,11 @@ function SettingsView({
       setLanIp(value.lanIp);
       setAuditRetentionDays(value.auditRetentionDays ?? 90);
       setDefaultTheme((value.defaultTheme as ThemeMode) ?? 'dark');
-      setDefaultDensity((value.defaultDensity as DensityMode) ?? 'compact');
     }).catch((e) => notify((e as Error).message, 'error'));
     api.systemInfo().then(setInfo).catch(() => undefined);
     loadAcme();
-  }, [notify, loadAcme]);
+    loadWebhooks();
+  }, [notify, loadAcme, loadWebhooks]);
 
   useEffect(load, [load]);
 
@@ -12532,16 +12966,12 @@ function SettingsView({
         lanIp,
         regenerateCertificate: regenerate,
         auditRetentionDays,
-        defaultTheme,
-        defaultDensity
+        defaultTheme
       });
-      if (saved.defaultTheme || saved.defaultDensity) {
-        onServerDefaultsUpdated?.(
-          (saved.defaultTheme as ThemeMode) ?? defaultTheme,
-          (saved.defaultDensity as DensityMode) ?? defaultDensity
-        );
+      if (saved.defaultTheme) {
+        onServerDefaultsUpdated?.((saved.defaultTheme as ThemeMode) ?? defaultTheme);
       }
-      notify('Settings applied (including audit retention & org UI defaults)', 'success');
+      notify('Settings applied (including audit retention & org theme default)', 'success');
       load();
     } catch (error) {
       notify((error as Error).message, 'error');
@@ -12563,56 +12993,64 @@ function SettingsView({
   return (
     <div className="space-y-4">
       <PageHeader
+        eyebrow="Platform"
         title="Settings"
         icon="settings"
-        subtitle="Server identity, TLS certificate and system information."
-        info="Set the hostname DockManager publishes under so portal links and the TLS certificate line up with your DNS."
+        subtitle="Server identity, TLS certificate, Let’s Encrypt, webhooks, disaster-recovery backups and system information."
+        info="Set the hostname DockManager publishes under so portal links and TLS line up with DNS, configure outbound webhooks, or back up and restore your SQLite + Vault + stack data."
       />
 
-      <Section
-        title="Server identity & hostname"
-        info="The portal domain is the base hostname for every published app: an app with route /nextcloud is served at https://<domain>/nextcloud/. It must resolve in DNS (an A record) and be covered by the TLS certificate."
-      >
-        <div className="grid gap-4 lg:grid-cols-[1fr_1fr]">
-          <div className="space-y-3">
-            <Field label="Portal domain" hint="For example dock.lan or home.example.com.">
-              <input className="input font-mono" value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="dock.lan" />
-            </Field>
-            <Field label="LAN IP address" hint="Used for the certificate and Wake-on-LAN guidance.">
-              <input className="input font-mono" value={lanIp} onChange={(e) => setLanIp(e.target.value)} placeholder="10.10.1.1" />
-            </Field>
-            <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="Audit Retention (days)" hint="7–3650 days">
-                <input
-                  type="number"
-                  min={7}
-                  max={3650}
-                  className="input"
-                  value={auditRetentionDays}
-                  onChange={(e) => setAuditRetentionDays(Math.max(7, Math.min(3650, Number(e.target.value) || 90)))}
-                />
-              </Field>
-              <Field label="Org Default Theme">
-                <select className="input" value={defaultTheme} onChange={(e) => setDefaultTheme(e.target.value as ThemeMode)}>
-                  <option value="dark">Dark</option>
-                  <option value="light">Light</option>
-                  <option value="system">System</option>
-                </select>
-              </Field>
-              <Field label="Org Default Density">
-                <select className="input" value={defaultDensity} onChange={(e) => setDefaultDensity(e.target.value as DensityMode)}>
-                  <option value="compact">Compact</option>
-                  <option value="comfortable">Airy (Comfortable)</option>
-                </select>
-              </Field>
-            </div>
+      <Tabs
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { key: 'general', label: 'General & TLS', icon: 'globe' },
+          { key: 'webhooks', label: 'Webhooks', icon: 'webhook', badge: webhooks.length },
+          { key: 'backup', label: 'Backup & Restore', icon: 'database' },
+          { key: 'system', label: 'Display & System', icon: 'monitor' }
+        ]}
+      />
+
+      {tab === 'general' && (
+        <div className="space-y-4">
+          <Section
+            title="Server identity & hostname"
+            info="The portal domain is the base hostname for every published app: an app with route /nextcloud is served at https://<domain>/nextcloud/. It must resolve in DNS (an A record) and be covered by the TLS certificate."
+          >
+            <div className="grid gap-4 lg:grid-cols-[1fr_1fr]">
+              <div className="space-y-3">
+                <Field label="Portal domain" hint="For example dock.lan or home.example.com.">
+                  <input className="input font-mono" value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="dock.lan" />
+                </Field>
+                <Field label="LAN IP address" hint="Used for the certificate and Wake-on-LAN guidance.">
+                  <input className="input font-mono" value={lanIp} onChange={(e) => setLanIp(e.target.value)} placeholder="10.10.1.1" />
+                </Field>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Audit Retention (days)" hint="7–3650 days">
+                    <input
+                      type="number"
+                      min={7}
+                      max={3650}
+                      className="input"
+                      value={auditRetentionDays}
+                      onChange={(e) => setAuditRetentionDays(Math.max(7, Math.min(3650, Number(e.target.value) || 90)))}
+                    />
+                  </Field>
+                  <Field label="Org Default Theme">
+                    <select className="input" value={defaultTheme} onChange={(e) => setDefaultTheme(e.target.value as ThemeMode)}>
+                      <option value="dark">Dark</option>
+                      <option value="light">Light</option>
+                      <option value="system">System</option>
+                    </select>
+                  </Field>
+                </div>
             <label className="flex items-start gap-2 text-sm">
               <input type="checkbox" className="mt-1" checked={regenerate} onChange={(e) => setRegenerate(e.target.checked)} />
               <span>Regenerate the TLS certificate for this domain (recommended)<span className="block text-[11px] text-slate-400">Adds <code>{domain || 'domain'}</code> and <code>*.{domain || 'domain'}</code> to the certificate SANs and hot-swaps it with no downtime.</span></span>
             </label>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button className="btn-primary" disabled={busy} onClick={apply}><Icon name="check" className="h-4 w-4" /> {busy ? 'Applying…' : 'Apply'}</button>
-              <span className="text-xs text-slate-400">Currently: <span className="text-slate-300">{settings?.portalDomain ?? '…'}</span> · source: {sourceLabel}</span>
+              <span className="min-w-0 break-all text-xs text-slate-400">Currently: <span className="text-slate-300">{settings?.portalDomain ?? '…'}</span> · source: {sourceLabel}</span>
             </div>
           </div>
 
@@ -12642,7 +13080,7 @@ function SettingsView({
         info="An ECDSA P-256 leaf signed by the internal root CA. Regenerating hot-swaps it into Kestrel without dropping connections. Download ca.crt to trust the internal CA on your devices."
       >
         <div className="grid gap-3 sm:grid-cols-2">
-          <div className="text-sm">
+          <div className="min-w-0 text-sm">
             <div className="text-xs uppercase tracking-wide text-slate-400">Subject</div>
             <div className="truncate font-mono text-xs text-slate-300">{settings?.certificate.subject || '—'}</div>
             <div className="mt-2 text-xs uppercase tracking-wide text-slate-400">Expires</div>
@@ -12650,29 +13088,29 @@ function SettingsView({
             <div className="mt-2 text-xs uppercase tracking-wide text-slate-400">Thumbprint</div>
             <div className="truncate font-mono text-[11px] text-slate-400">{settings?.certificate.thumbprint || '—'}</div>
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="text-xs uppercase tracking-wide text-slate-400">Subject alternative names</div>
             <div className="mt-1 flex flex-wrap gap-1">
-              {(settings?.certificate.dnsNames ?? []).map((name) => (<span key={name} className="badge border border-ink-700 bg-ink-800/60 font-mono text-[10px] normal-case text-slate-300">{name}</span>))}
-              {(settings?.certificate.ipAddresses ?? []).map((ip) => (<span key={ip} className="badge border border-ink-700 bg-ink-800/60 font-mono text-[10px] normal-case text-slate-400">{ip}</span>))}
+              {(settings?.certificate.dnsNames ?? []).map((name) => (<span key={name} className="badge border border-ink-700 bg-ink-800/60 break-all font-mono text-[10px] normal-case text-slate-300">{name}</span>))}
+              {(settings?.certificate.ipAddresses ?? []).map((ip) => (<span key={ip} className="badge border border-ink-700 bg-ink-800/60 break-all font-mono text-[10px] normal-case text-slate-400">{ip}</span>))}
               {(settings?.certificate.dnsNames?.length ?? 0) === 0 && <span className="text-xs text-slate-400">none</span>}
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
               <button className="btn-ghost" onClick={async () => { const result = await api.sslRegenerate([domain, `*.${domain}`, 'localhost'], [lanIp, '127.0.0.1', '::1'].filter(Boolean)); notify(`New certificate ${result.thumbprint.slice(0, 12)}… (hot-swapped)`, 'success'); load(); }}>
                 <Icon name="refreshCw" className="h-4 w-4" /> Regenerate now
               </button>
-              <a className="btn-ghost" href={api.sslDownloadUrl} download={caFileName}><Icon name="download" className="h-4 w-4" /> Download {caFileName}</a>
+              <a className="btn-ghost" href={api.sslDownloadUrl} download={caFileName}><Icon name="download" className="h-4 w-4" /> <span className="min-w-0 break-all">Download {caFileName}</span></a>
             </div>
           </div>
         </div>
         <div className="mt-4 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-xs text-slate-400">
           <div className="mb-1 font-semibold text-slate-300">Trust this certificate on your devices</div>
-          <p className="mb-2">
+          <p className="mb-2 break-words">
             Browsers warn until the internal root CA is trusted, and passkeys are blocked outright on a
             certificate-error origin. Download{' '}
-            <a className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent" href={api.sslDownloadUrl} download={caFileName}>{caFileName}</a>, then:
+            <a className="break-all text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent" href={api.sslDownloadUrl} download={caFileName}>{caFileName}</a>, then:
           </p>
-          <ul className="grid gap-1.5 sm:grid-cols-2">
+          <ul className="grid gap-1.5 break-words sm:grid-cols-2">
             <li><strong className="text-slate-300">Windows</strong> — double-click the file → Install Certificate → Local Machine → Trusted Root Certification Authorities. (Firefox keeps its own store: Settings → Certificates → Authorities → Import.)</li>
             <li><strong className="text-slate-300">macOS</strong> — open the file in Keychain, then set Trust → Always Trust (or <code>sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.crt</code>).</li>
             <li><strong className="text-slate-300">Linux</strong> — <code>sudo cp ca.crt /usr/local/share/ca-certificates/dockmanager-ca.crt &amp;&amp; sudo update-ca-certificates</code>; Chrome also needs it in NSS (<code>certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n DockManager -i ca.crt</code>).</li>
@@ -12730,38 +13168,47 @@ function SettingsView({
           </div>
         )}
       </Section>
+        </div>
+      )}
 
-      <DisplaySettings />
+      {tab === 'webhooks' && <WebhookManager webhooks={webhooks} reload={loadWebhooks} notify={notify} />}
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Section title="System information" info="Runtime facts reported by the server.">
-          <dl className="grid grid-cols-2 gap-y-2 text-sm">
-            <dt className="text-slate-400">App version</dt><dd className="text-right font-mono text-xs">{info?.version ? `v${info.version}` : '—'}</dd>
-            <dt className="text-slate-400">Build token</dt><dd className="truncate text-right font-mono text-[10px] text-slate-400" title={info?.appVersion}>{info?.appVersion ?? '—'}</dd>
-            <dt className="text-slate-400">Boot ID</dt><dd className="text-right font-mono text-xs">{info?.bootId ?? '—'}</dd>
-            <dt className="text-slate-400">Portal domain</dt><dd className="text-right font-mono text-xs">{info?.portalDomain ?? '—'}</dd>
-            <dt className="text-slate-400">Data directory</dt><dd className="text-right font-mono text-xs">{info?.dataDirectory ?? '—'}</dd>
-            <dt className="text-slate-400">Uptime</dt><dd className="text-right text-xs">{uptimeHours}h</dd>
-            <dt className="text-slate-400">Proxy routes</dt><dd className="text-right text-xs">{info?.routes ?? 0}</dd>
-            <dt className="text-slate-400">Docker hosts</dt><dd className="text-right text-xs">{info?.dockerHosts ?? 0}</dd>
-            <dt className="text-slate-400">Kubernetes clusters</dt><dd className="text-right text-xs">{info?.kubeClusters ?? 0}</dd>
-            <dt className="text-slate-400">SAML SP / IdP</dt><dd className="text-right text-xs">{info?.samlSpEnabled ? 'on' : 'off'} / {info?.samlIdpEnabled ? 'on' : 'off'}</dd>
-          </dl>
-        </Section>
+      {tab === 'system' && (
+        <div className="space-y-4">
+          <DisplaySettings />
 
-        <Section title="About" info="eh.DockManager is the control plane for home servers and enterprise container hosts.">
-          <p className="text-sm text-slate-400">
-            Port 443 reverse proxy and app portal, Docker and Kubernetes management, health-guarded
-            auto-updates and a built-in MCP server. The public landing page lives at{' '}
-            <a className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent" href="/">the portal</a>.
-          </p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <a className="btn-ghost" href={api.samlIdpMetadataUrl} target="_blank" rel="noreferrer">IdP metadata</a>
-            <a className="btn-ghost" href={api.sslDownloadUrl}>Root CA</a>
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Section title="System information" info="Runtime facts reported by the server.">
+              <dl className="grid grid-cols-2 gap-x-3 gap-y-2 text-sm">
+                <dt className="text-slate-400">App version</dt><dd className="min-w-0 break-all text-right font-mono text-xs">{info?.version ? `v${info.version}` : '—'}</dd>
+                <dt className="text-slate-400">Build token</dt><dd className="min-w-0 truncate text-right font-mono text-[10px] text-slate-400" title={info?.appVersion}>{info?.appVersion ?? '—'}</dd>
+                <dt className="text-slate-400">Boot ID</dt><dd className="min-w-0 break-all text-right font-mono text-xs">{info?.bootId ?? '—'}</dd>
+                <dt className="text-slate-400">Portal domain</dt><dd className="min-w-0 break-all text-right font-mono text-xs">{info?.portalDomain ?? '—'}</dd>
+                <dt className="text-slate-400">Data directory</dt><dd className="min-w-0 break-all text-right font-mono text-xs">{info?.dataDirectory ?? '—'}</dd>
+                <dt className="text-slate-400">Uptime</dt><dd className="text-right text-xs">{uptimeHours}h</dd>
+                <dt className="text-slate-400">Proxy routes</dt><dd className="text-right text-xs">{info?.routes ?? 0}</dd>
+                <dt className="text-slate-400">Docker hosts</dt><dd className="text-right text-xs">{info?.dockerHosts ?? 0}</dd>
+                <dt className="text-slate-400">Kubernetes clusters</dt><dd className="text-right text-xs">{info?.kubeClusters ?? 0}</dd>
+                <dt className="text-slate-400">SAML SP / IdP</dt><dd className="text-right text-xs">{info?.samlSpEnabled ? 'on' : 'off'} / {info?.samlIdpEnabled ? 'on' : 'off'}</dd>
+              </dl>
+            </Section>
+
+            <Section title="About" info="eh.DockManager is the control plane for home servers and enterprise container hosts.">
+              <p className="text-sm text-slate-400">
+                Port 443 reverse proxy and app portal, Docker and Kubernetes management, health-guarded
+                auto-updates and a built-in MCP server. The public landing page lives at{' '}
+                <a className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent" href="/">the portal</a>.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <a className="btn-ghost" href={api.samlIdpMetadataUrl} target="_blank" rel="noreferrer">IdP metadata</a>
+                <a className="btn-ghost" href={api.sslDownloadUrl}>Root CA</a>
+              </div>
+            </Section>
           </div>
-        </Section>
-      </div>
+        </div>
+      )}
 
+      {tab === 'backup' && (
       <Section title="Backup & Restore" info="Download a consistent SQLite + compose stack backup zip (optionally encrypted with Vault + master key + PKI for full cross-host disaster recovery), or restore All vs Vault Only.">
         <div className="grid gap-4 lg:grid-cols-2">
           <div className="space-y-2 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-xs">
@@ -12843,7 +13290,7 @@ function SettingsView({
             <input
               type="file"
               accept=".zip"
-              className="block w-full text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-ink-700 file:bg-ink-900 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
+              className="block w-full max-w-full overflow-hidden text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-ink-700 file:bg-ink-900 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
               onChange={async (e) => {
                 const file = e.target.files?.[0] ?? null;
                 setRestoreFile(file);
@@ -12917,6 +13364,7 @@ function SettingsView({
           </div>
         </div>
       </Section>
+      )}
     </div>
   );
 }
@@ -12949,14 +13397,14 @@ function EventsDrawerModal({
     <Modal title="Recent events (7-day history)" onClose={onClose} wide>
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
-          <select className="input w-32" value={level} onChange={(e) => setLevel(e.target.value)} aria-label="Filter event level">
+          <select className="input w-full sm:w-32" value={level} onChange={(e) => setLevel(e.target.value)} aria-label="Filter event level">
             <option value="">All levels</option>
             <option value="info">info</option>
             <option value="warn">warn</option>
             <option value="error">error</option>
           </select>
           <input
-            className="input flex-1"
+            className="input min-w-[10rem] flex-1"
             placeholder="Filter by kind or action (e.g. container, stack, volume)…"
             value={kind}
             onChange={(e) => setKind(e.target.value)}
@@ -12987,7 +13435,7 @@ function EventsDrawerModal({
                       <span className="rounded bg-ink-800 px-1.5 py-0.5 text-[10px] text-slate-300">{ev.category}</span>
                     )}
                     {readableTarget && (
-                      <span className="truncate font-mono text-[11px] text-accent" title={ev.target ?? undefined}>
+                      <span className="max-w-full break-all font-mono text-[11px] text-accent" title={ev.target ?? undefined}>
                         {readableTarget}
                       </span>
                     )}

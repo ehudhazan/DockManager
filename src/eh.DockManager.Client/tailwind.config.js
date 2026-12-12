@@ -14,6 +14,22 @@ export default {
           700: 'rgb(var(--ink-700) / <alpha-value>)',
           600: 'rgb(var(--ink-600) / <alpha-value>)'
         },
+        fg: {
+          primary: 'rgb(var(--fg-primary) / <alpha-value>)',
+          secondary: 'rgb(var(--fg-secondary) / <alpha-value>)',
+          muted: 'rgb(var(--fg-muted) / <alpha-value>)',
+          subtle: 'rgb(var(--fg-subtle) / <alpha-value>)'
+        },
+        surface: {
+          canvas: 'rgb(var(--ink-950) / <alpha-value>)',
+          chrome: 'rgb(var(--ink-900) / <alpha-value>)',
+          card: 'rgb(var(--ink-850) / <alpha-value>)',
+          raised: 'rgb(var(--ink-800) / <alpha-value>)'
+        },
+        line: {
+          subtle: 'rgb(var(--ink-800) / <alpha-value>)',
+          strong: 'rgb(var(--ink-700) / <alpha-value>)'
+        },
         accent: {
           DEFAULT: 'rgb(var(--accent) / <alpha-value>)',
           soft: 'rgb(var(--accent-soft) / <alpha-value>)',
@@ -32,20 +48,20 @@ export default {
           '50%': { opacity: '0.35' }
         },
         // `translate`/`scale` are independent CSS properties, so they animate without clobbering
-        // the Tailwind `-translate-x-1/2` used to centre the toast on wide screens.
+        // positioning transforms on mobile or desktop toasts.
         toastIn: {
-          '0%': { opacity: '0', translate: '0 1rem', scale: '0.97' },
+          '0%': { opacity: '0', translate: '0 0.75rem', scale: '0.97' },
           '100%': { opacity: '1', translate: '0 0', scale: '1' }
         },
         toastOut: {
           '0%': { opacity: '1', translate: '0 0', scale: '1' },
-          '100%': { opacity: '0', translate: '0 0.85rem', scale: '0.98' }
+          '100%': { opacity: '0', translate: '0 0.6rem', scale: '0.98' }
         }
       },
       animation: {
         pulseSoft: 'pulseSoft 1.6s ease-in-out infinite',
-        toastIn: 'toastIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both',
-        toastOut: 'toastOut 220ms ease-in both'
+        toastIn: 'toastIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both',
+        toastOut: 'toastOut 200ms ease-in both'
       }
     }
   },

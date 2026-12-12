@@ -1,7 +1,7 @@
 // File: src/eh.DockManager.Client/src/ui.tsx
 import { cloneElement, isValidElement, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { ReactElement, ReactNode } from 'react';
+import type { ReactElement, ReactNode, RefObject } from 'react';
 import { Icon, type IconName } from './icons';
 import {
   chartHoverIndex,
@@ -68,19 +68,19 @@ export function formatRelative(input: string | number | null | undefined): strin
 // ────────────────────────────────────────────────────────────────────────────
 function statusTone(status: string): string {
   const value = status.toLowerCase();
-  if (/(running|online|healthy|active|ready|succeeded|up|deployed|bound|public)/.test(value))
-    return 'bg-emerald-950/60 text-emerald-300 border-emerald-800/60';
+  if (/(running|online|healthy|active|ready|succeeded|up|deployed|bound|public|current)/.test(value))
+    return 'tone-ok';
   if (/(paused|starting|pending|degraded|provisioning|creating|restarting|warning|sso|idle|stopped|exited)/.test(value))
-    return 'bg-amber-950/60 text-amber-300 border-amber-800/60';
+    return 'tone-warn';
   if (/(failed|error|dead|unhealthy|offline|crash|admin|down)/.test(value))
-    return 'bg-red-950/60 text-red-300 border-red-900/60';
-  return 'bg-ink-800/80 text-slate-300 border-ink-700';
+    return 'tone-bad';
+  return 'tone-neutral';
 }
 
 export function StatusPill({ status, dot = true }: { status: string; dot?: boolean }) {
   return (
-    <span className={classNames('badge border normal-case tracking-normal', statusTone(status))}>
-      {dot && <span className="h-1.5 w-1.5 rounded-full bg-current" />}
+    <span className={classNames('badge shrink-0 whitespace-nowrap border normal-case tracking-normal', statusTone(status))}>
+      {dot && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />}
       {status}
     </span>
   );
@@ -89,17 +89,17 @@ export function StatusPill({ status, dot = true }: { status: string; dot?: boole
 const ROLE_META: Record<string, { icon: IconName; tone: string; blurb: string }> = {
   Admin: {
     icon: 'shieldCheck',
-    tone: 'bg-accent-muted/60 text-accent border-accent-soft/50',
+    tone: 'tone-info',
     blurb: 'Full control: containers, stacks, clusters, hosts, users and settings.'
   },
   Viewer: {
     icon: 'eye',
-    tone: 'bg-sky-950/60 text-sky-300 border-sky-800/60',
+    tone: 'tone-info',
     blurb: 'Portal access only: can open published apps but cannot change the system.'
   },
   Pending: {
     icon: 'clock',
-    tone: 'bg-amber-950/60 text-amber-300 border-amber-800/60',
+    tone: 'tone-warn',
     blurb: 'Waiting for an administrator to approve access.'
   }
 };
@@ -206,7 +206,10 @@ export function InfoTip({ label, children, className }: { label: string; childre
       if (!ref.current?.contains(target) && !tipRef.current?.contains(target)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
@@ -277,22 +280,22 @@ export function PageHeader({
   return (
     <div className="flex flex-wrap items-start gap-3 border-b border-ink-800/80 pb-3.5">
       {icon && (
-        <span className="mt-0.5 hidden h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-soft/30 bg-gradient-to-br from-accent/20 via-ink-850 to-ink-900 text-accent shadow-sm sm:inline-flex">
-          <Icon name={icon} className="h-5 w-5" />
+        <span className="mt-0.5 hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-ink-700/80 bg-ink-900 text-accent sm:inline-flex">
+          <Icon name={icon} className="h-4 w-4" />
         </span>
       )}
-      {/* `min-w-[12rem]`: keep the title and subtitle from being squeezed into a narrow column by actions on mobile */}
-      <div className="min-w-[12rem] flex-1">
+      {/* `min-w-[10rem]`: keep the title and subtitle from being squeezed into a narrow column by actions on mobile */}
+      <div className="min-w-[10rem] flex-1">
         {eyebrow && (
-          <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wider text-accent/90">{eyebrow}</div>
+          <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-muted">{eyebrow}</div>
         )}
         <div className="flex min-w-0 items-center gap-1.5">
-          <h1 className="min-w-0 break-words text-lg font-semibold tracking-tight sm:text-xl">{title}</h1>
+          <h1 className="min-w-0 break-words text-lg font-semibold tracking-[-0.02em] text-fg-primary sm:text-xl">{title}</h1>
           {info && <InfoTip label={title}>{info}</InfoTip>}
         </div>
-        {subtitle && <p className="mt-0.5 text-xs text-slate-400 sm:text-sm">{subtitle}</p>}
+        {subtitle && <p className="mt-0.5 text-xs text-fg-muted sm:text-sm">{subtitle}</p>}
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
 }
@@ -328,7 +331,7 @@ export function Section({
               {description && <p className="mt-0.5 text-xs text-slate-400">{description}</p>}
             </div>
           )}
-          {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+          {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
         </div>
       )}
       {children}
@@ -395,9 +398,9 @@ export function StatTile({
           </span>
         )}
       </div>
-      <div className="mt-3 text-2xl font-semibold tracking-tight tabular-nums">{value}</div>
-      <div className="text-xs font-medium text-slate-300">{label}</div>
-      {hint && <div className="mt-0.5 text-[11px] text-slate-400">{hint}</div>}
+      <div className="mt-3 w-full truncate text-2xl font-semibold tracking-tight tabular-nums" title={value}>{value}</div>
+      <div className="w-full truncate text-xs font-medium text-slate-300" title={label}>{label}</div>
+      {hint && <div className="mt-0.5 w-full truncate text-[11px] text-slate-400" title={hintTitle}>{hint}</div>}
     </>
   );
 
@@ -409,8 +412,8 @@ export function StatTile({
           onClick={onClick}
           aria-pressed={active}
           className={classNames(
-            'card dense-stat group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-all hover:-translate-y-0.5 hover:border-ink-600 hover:bg-ink-850 hover:outline-accent-soft/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
-            active && 'border-accent-soft/80 bg-accent-muted/25 ring-1 ring-accent/60'
+            'card dense-stat group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-colors hover:border-ink-600 hover:bg-ink-850 hover:outline-accent-soft/45 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
+            active && 'border-accent-soft/75 bg-accent-muted/20 ring-1 ring-accent/50'
           )}
         >
           {body}
@@ -738,7 +741,7 @@ export function Sparkline({
   yAxisLabel?: string;
   xAxisLabel?: string;
 }) {
-  if (data.length < 2) return <div style={{ height }} className="text-[10px] text-slate-400">awaiting samples…</div>;
+  if (data.length < 2) return <div style={{ height }} className="flex items-center truncate text-[10px] text-slate-400" title="Awaiting samples…">awaiting samples…</div>;
   return (
     <InteractiveChart
       series={[{ label, data, stroke, formatValue }]}
@@ -840,10 +843,42 @@ export function counterRate(previous: number | undefined, current: number, secon
   return delta >= 0 ? delta / seconds : 0;
 }
 
-export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; onChange: (value: T) => void; tabs: { key: T; label: string; icon?: IconName; badge?: ReactNode }[] }) {
+export function Tabs<T extends string>({
+  value,
+  onChange,
+  tabs,
+  ariaLabel = 'Sections'
+}: {
+  value: T;
+  onChange: (value: T) => void;
+  tabs: { key: T; label: string; icon?: IconName; badge?: ReactNode }[];
+  ariaLabel?: string;
+}) {
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const handleKeyDown = (index: number, event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (tabs.length === 0) return;
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = tabs.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const targetTab = tabs[nextIndex];
+    if (!targetTab) return;
+    onChange(targetTab.key);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
   return (
-    <div className="flex max-w-full flex-wrap gap-1 rounded-xl border border-ink-700/80 bg-ink-900/75 p-1 shadow-inner sm:inline-flex">
-      {tabs.map((tab) => {
+    <div
+      role="tablist"
+      aria-orientation="horizontal"
+      aria-label={ariaLabel}
+      className="flex max-w-full flex-wrap gap-1 rounded-xl border border-ink-700/80 bg-ink-900/75 p-1 shadow-inner sm:inline-flex"
+    >
+      {tabs.map((tab, index) => {
         const active = value === tab.key;
         const hasBadge = tab.badge !== undefined && tab.badge !== null && tab.badge !== false;
         const badgeNode = !hasBadge
@@ -864,13 +899,20 @@ export function Tabs<T extends string>({ value, onChange, tabs }: { value: T; on
         return (
           <button
             key={tab.key}
+            ref={(el) => {
+              tabRefs.current[index] = el;
+            }}
             type="button"
+            role="tab"
+            aria-selected={active}
+            tabIndex={active ? 0 : -1}
             onClick={() => onChange(tab.key)}
+            onKeyDown={(event) => handleKeyDown(index, event)}
             className={classNames(
-              'inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all duration-150 sm:px-3',
+              'inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 sm:px-3',
               active
-                ? 'bg-ink-800 text-white shadow-sm ring-1 ring-accent-soft/45'
-                : 'text-slate-400 hover:bg-ink-800/60 hover:text-slate-200'
+                ? 'bg-ink-800 text-fg-primary shadow-sm ring-1 ring-accent-soft/40'
+                : 'text-fg-muted hover:bg-ink-800/60 hover:text-fg-secondary'
             )}
           >
             {tab.icon && <Icon name={tab.icon} className="h-3.5 w-3.5 shrink-0" />}
@@ -1031,24 +1073,124 @@ export function ConfirmButton({
   );
 }
 
-export function Modal({ title, children, onClose, wide = false }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean }) {
+// ────────────────────────────────────────────────────────────────────────────
+// Accessible Dialog Stack & Focus Trap
+// ────────────────────────────────────────────────────────────────────────────
+const dialogStack: symbol[] = [];
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+  '[contenteditable="true"]'
+].join(', ');
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) =>
+      !el.hasAttribute('disabled') &&
+      el.getAttribute('aria-hidden') !== 'true' &&
+      (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)
+  );
+}
+
+export function useDialogA11y(
+  ref: RefObject<HTMLElement | null>,
+  onClose: () => void,
+  active = true
+): void {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+    if (!active || typeof document === 'undefined') return undefined;
+    const token = Symbol('dialog');
+    dialogStack.push(token);
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const raf = window.requestAnimationFrame(() => {
+      const container = ref.current;
+      if (!container) return;
+      if (document.activeElement && container.contains(document.activeElement)) return;
+      const focusables = getFocusableElements(container);
+      if (focusables.length > 0) focusables[0].focus();
+      else container.focus();
+    });
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (dialogStack[dialogStack.length - 1] !== token) return;
+      const container = ref.current;
+      if (!container) return;
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const focusables = getFocusableElements(container);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          container.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const current = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!current || current === first || !container.contains(current)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!current || current === last || !container.contains(current)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      document.removeEventListener('keydown', onKeyDown);
+      const idx = dialogStack.lastIndexOf(token);
+      if (idx >= 0) dialogStack.splice(idx, 1);
+      if (previousFocus && previousFocus.isConnected) {
+        try {
+          previousFocus.focus();
+        } catch {
+          /* ignore focus restore failure */
+        }
+      }
+    };
+  }, [ref, active]);
+}
+
+export function Modal({ title, children, onClose, wide = false }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean }) {
+  const titleId = useId();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(panelRef, onClose);
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-[60] flex items-end justify-center bg-black/55 p-0 backdrop-blur-[2px] sm:items-center sm:p-4" onClick={onClose}>
       <div
-        className={classNames('card max-h-[92vh] w-full overflow-y-auto rounded-b-none p-5 sm:rounded-xl', wide ? 'sm:max-w-2xl' : 'sm:max-w-lg')}
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className={classNames('card max-h-[92vh] w-full min-w-0 max-w-full overflow-x-hidden overflow-y-auto rounded-b-none p-5 outline-none sm:rounded-xl', wide ? 'sm:max-w-2xl' : 'sm:max-w-lg')}
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="mb-4 flex items-center gap-2">
-          <h2 className="text-sm font-semibold">{title}</h2>
-          <button type="button" className="btn-ghost ml-auto px-2 py-1 text-xs" onClick={onClose} aria-label="Close dialog">
+        <div className="mb-4 flex min-w-0 items-center gap-2 border-b border-ink-800/80 pb-3">
+          <h2 id={titleId} className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-sm font-semibold text-fg-primary">{title}</h2>
+          <button type="button" className="btn-ghost ml-auto min-h-0 shrink-0 px-2 py-1 text-xs" onClick={onClose} aria-label="Close dialog">
             <Icon name="x" className="h-4 w-4" />
           </button>
         </div>
@@ -1060,16 +1202,16 @@ export function Modal({ title, children, onClose, wide = false }: { title: strin
 
 export function Callout({ tone = 'info', icon, title, children }: { tone?: 'info' | 'warn' | 'ok' | 'bad'; icon?: IconName; title?: ReactNode; children: ReactNode }) {
   const tones = {
-    info: 'border-accent-soft/40 bg-accent-muted/20 text-slate-200',
-    warn: 'border-amber-800/60 bg-amber-950/30 text-amber-100',
-    ok: 'border-emerald-800/60 bg-emerald-950/30 text-emerald-100',
-    bad: 'border-red-900/60 bg-red-950/30 text-red-100'
+    info: 'tone-info',
+    warn: 'tone-warn',
+    ok: 'tone-ok',
+    bad: 'tone-bad'
   } as const;
   const icons: Record<string, IconName> = { info: 'info', warn: 'alertTriangle', ok: 'circleCheck', bad: 'circleAlert' };
   return (
     <div className={classNames('flex gap-2.5 rounded-xl border p-3 text-xs leading-relaxed', tones[tone])}>
       <Icon name={icon ?? icons[tone]} className="mt-0.5 h-4 w-4 shrink-0" />
-      <div className="min-w-0">
+      <div className="min-w-0 flex-1 break-words">
         {title && <div className="font-semibold">{title}</div>}
         <div className={title ? 'mt-0.5' : ''}>{children}</div>
       </div>
@@ -1262,7 +1404,7 @@ export function Expand({
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm text-slate-300"
+          className="flex min-w-[11rem] max-w-full flex-1 items-center gap-2 text-left text-sm text-slate-300"
         >
           <Icon name={open ? 'chevronDown' : icon} className="h-4 w-4 shrink-0 text-slate-400" />
           <span className="min-w-0 flex-1 truncate">{title}</span>

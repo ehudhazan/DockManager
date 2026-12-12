@@ -870,24 +870,32 @@ export interface HostAlertRules {
   forwardToWebhooks: boolean;
 }
 
-export type ViewKey =
+export type CanonicalViewKey =
   | 'portal'
   | 'dashboard'
-  | 'monitor'
-  | 'audit'
   | 'stacks'
-  | 'vault'
   | 'containers'
   | 'kubernetes'
+  | 'resources'
+  | 'vault'
+  | 'monitor'
+  | 'audit'
+  | 'hosts'
+  | 'access'
+  | 'ai'
+  | 'settings'
+  | 'account';
+
+export type LegacyViewKey =
   | 'images'
   | 'volumes'
   | 'networks'
-  | 'hosts'
   | 'users'
   | 'security'
-  | 'ai'
   | 'updates'
-  | 'settings';
+  | 'webhooks';
+
+export type ViewKey = CanonicalViewKey | LegacyViewKey;
 
 export interface RecommendationItem {
   id: string;

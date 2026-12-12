@@ -1,7 +1,6 @@
 // File: src/eh.DockManager.Client/tests/theme-and-helpers.test.mjs
 import assert from 'node:assert/strict';
 import {
-  normalizeDensityMode,
   normalizeThemeMode,
   resolveEffectiveTheme
 } from '../.test-build/theme.mjs';
@@ -18,13 +17,6 @@ test('normalizeThemeMode defaults invalid/empty values to dark', () => {
   assert.equal(normalizeThemeMode('LIGHT'), 'light');
   assert.equal(normalizeThemeMode('system'), 'system');
   assert.equal(normalizeThemeMode('bogus'), 'dark');
-});
-
-test('normalizeDensityMode distinguishes compact vs comfortable', () => {
-  assert.equal(normalizeDensityMode(null), 'compact');
-  assert.equal(normalizeDensityMode('comfortable'), 'comfortable');
-  assert.equal(normalizeDensityMode('  COMFORTABLE  '), 'comfortable');
-  assert.equal(normalizeDensityMode('other'), 'compact');
 });
 
 test('resolveEffectiveTheme resolves system theme against OS preference', () => {

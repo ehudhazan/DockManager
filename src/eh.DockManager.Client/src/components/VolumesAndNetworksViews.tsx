@@ -22,12 +22,14 @@ export function VolumesView({
   activeHost,
   notify,
   setView,
-  onAskAi
+  onAskAi,
+  embedded = false
 }: {
   activeHost?: number;
   notify: Notify;
   setView: (view: ViewKey) => void;
   onAskAi?: (prompt?: string) => void;
+  embedded?: boolean;
 }) {
   const [volumes, setVolumes] = useState<DockerVolumeInfo[]>([]);
   const [query, setQuery] = useState('');
@@ -62,21 +64,35 @@ export function VolumesView({
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        eyebrow="Manage"
-        title="Docker Volumes"
-        icon="hardDrive"
-        subtitle="Persistent data volumes attached to containers on the selected host."
-        info="Named volumes store database and application state independently of container lifecycles. Dangling volumes have zero container references and can be previewed before pruning."
-        actions={
-          <>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-fg-muted">
+            Named volumes store persistent database and application state independently of container lifecycles.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button type="button" className="btn-ghost" onClick={load}>
               <Icon name="refreshCw" className="h-4 w-4" /> Refresh
             </button>
-          </>
-        }
-      />
+          </div>
+        </div>
+      ) : (
+        <PageHeader
+          eyebrow="Workloads"
+          title="Docker Volumes"
+          icon="hardDrive"
+          subtitle="Persistent data volumes attached to containers on the selected host."
+          info="Named volumes store database and application state independently of container lifecycles. Dangling volumes have zero container references and can be previewed before pruning."
+          actions={
+            <>
+              <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
+              <button type="button" className="btn-ghost" onClick={load}>
+                <Icon name="refreshCw" className="h-4 w-4" /> Refresh
+              </button>
+            </>
+          }
+        />
+      )}
 
       <RecommendationsBar view="volumes" hostId={activeHost} onNavigate={setView} onAskAi={onAskAi} />
 
@@ -99,7 +115,7 @@ export function VolumesView({
       >
         <div className="flex flex-wrap items-center gap-2">
           <input
-            className="input min-w-[12rem] flex-1"
+            className="input min-w-[10rem] flex-1"
             placeholder="Volume name"
             value={newVolName}
             onChange={(e) => setNewVolName(e.target.value)}
@@ -165,7 +181,8 @@ export function VolumesView({
         </div>
       </div>
 
-      <div className="card hidden overflow-x-auto p-0 md:block">
+      <div className="card hidden overflow-hidden p-0 lg:block">
+        <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
             <tr className="border-b border-ink-800">
@@ -181,7 +198,7 @@ export function VolumesView({
               <tr key={v.name} className="table-row">
                 <td className="px-3 py-2 font-mono text-xs text-slate-200">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span>{v.name}</span>
+                    <span className="break-all">{v.name}</span>
                     {v.refCount === 0 && (
                       <span className="badge border-amber-500/30 bg-amber-500/10 text-amber-300">Dangling</span>
                     )}
@@ -213,15 +230,16 @@ export function VolumesView({
             ))}
           </tbody>
         </table>
+        </div>
       </div>
 
-      <div className="space-y-2 md:hidden">
+      <div className="space-y-2 lg:hidden">
         {filtered.map((v) => (
           <div key={v.name} className="card dense-card space-y-2">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="truncate font-mono text-xs font-semibold text-slate-200">{v.name}</span>
+                  <span className="break-all font-mono text-xs font-semibold text-slate-200">{v.name}</span>
                   {v.refCount === 0 && (
                     <span className="badge border-amber-500/30 bg-amber-500/10 text-amber-300">Dangling</span>
                   )}
@@ -314,12 +332,14 @@ export function NetworksView({
   activeHost,
   notify,
   setView,
-  onAskAi
+  onAskAi,
+  embedded = false
 }: {
   activeHost?: number;
   notify: Notify;
   setView: (view: ViewKey) => void;
   onAskAi?: (prompt?: string) => void;
+  embedded?: boolean;
 }) {
   const [networks, setNetworks] = useState<DockerNetworkInfo[]>([]);
   const [containers, setContainers] = useState<DockerContainerSummary[]>([]);
@@ -354,21 +374,35 @@ export function NetworksView({
 
   return (
     <div className="space-y-4">
-      <PageHeader
-        eyebrow="Manage"
-        title="Docker Networks"
-        icon="network"
-        subtitle="Container bridge, overlay, and macvlan networks on the active host."
-        info="Create isolated bridge/overlay/macvlan networks, connect or disconnect containers live, and inspect CIDR subnets."
-        actions={
-          <>
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-fg-muted">
+            Create isolated bridge, overlay, or macvlan networks and connect or disconnect containers live.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button type="button" className="btn-ghost" onClick={load}>
               <Icon name="refreshCw" className="h-4 w-4" /> Refresh
             </button>
-          </>
-        }
-      />
+          </div>
+        </div>
+      ) : (
+        <PageHeader
+          eyebrow="Workloads"
+          title="Docker Networks"
+          icon="network"
+          subtitle="Container bridge, overlay, and macvlan networks on the active host."
+          info="Create isolated bridge/overlay/macvlan networks, connect or disconnect containers live, and inspect CIDR subnets."
+          actions={
+            <>
+              <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
+              <button type="button" className="btn-ghost" onClick={load}>
+                <Icon name="refreshCw" className="h-4 w-4" /> Refresh
+              </button>
+            </>
+          }
+        />
+      )}
 
       <RecommendationsBar view="networks" hostId={activeHost} onNavigate={setView} onAskAi={onAskAi} />
 
@@ -381,13 +415,13 @@ export function NetworksView({
       <Section title="Create network" info="Create a Docker network with optional driver and CIDR subnet.">
         <div className="flex flex-wrap items-center gap-2">
           <input
-            className="input min-w-[12rem] flex-1"
+            className="input min-w-[10rem] flex-1"
             placeholder="Network name"
             value={newNetName}
             onChange={(e) => setNewNetName(e.target.value)}
           />
           <select
-            className="input w-32"
+            className="input w-full sm:w-32"
             value={newNetDriver}
             onChange={(e) => setNewNetDriver(e.target.value)}
             aria-label="Network driver"
@@ -397,7 +431,7 @@ export function NetworksView({
             <option value="macvlan">macvlan</option>
           </select>
           <input
-            className="input w-44 font-mono text-xs"
+            className="input w-full font-mono text-xs sm:w-44"
             placeholder="Subnet (e.g. 172.28.0.0/16)"
             value={newNetSubnet}
             onChange={(e) => setNewNetSubnet(e.target.value)}
@@ -439,7 +473,8 @@ export function NetworksView({
         </div>
       </div>
 
-      <div className="card hidden overflow-x-auto p-0 md:block">
+      <div className="card hidden overflow-hidden p-0 lg:block">
+        <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
             <tr className="border-b border-ink-800">
@@ -458,7 +493,7 @@ export function NetworksView({
                 <tr key={net.Id} className="table-row">
                   <td className="px-3 py-2 font-mono text-xs text-slate-200">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span>{net.Name}</span>
+                      <span className="break-all">{net.Name}</span>
                       {attached.length > 0 ? (
                         <span className="badge border-emerald-500/30 bg-emerald-500/10 text-emerald-300">In use</span>
                       ) : (
@@ -541,22 +576,23 @@ export function NetworksView({
             })}
           </tbody>
         </table>
+        </div>
       </div>
 
-      <div className="space-y-2 md:hidden">
+      <div className="space-y-2 lg:hidden">
         {filtered.map((net) => {
           const attached = Object.entries(net.Containers ?? {});
           const subnet = net.IPAM?.Config?.[0]?.Subnet ?? '—';
           return (
             <div key={net.Id} className="card dense-card space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="truncate font-mono text-xs font-semibold text-slate-200">{net.Name}</div>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="break-all font-mono text-xs font-semibold text-slate-200">{net.Name}</div>
                   <div className="text-[11px] text-slate-400">
                     {net.Driver} · {net.Scope} · {subnet}
                   </div>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex shrink-0 flex-wrap items-center gap-1">
                   <button
                     type="button"
                     className="btn-ghost px-2 py-1 text-xs"

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
 import { InfoTip } from '../ui';
+import { buildShareUrl, type VaultDrawerTab } from '../routing';
 import { expiryCountdown } from './vaultHelpers';
 import type {
   AuditLogEntry,
@@ -49,18 +50,30 @@ function downloadBlob(blob: Blob, filename: string): void {
   URL.revokeObjectURL(url);
 }
 
+export type VaultTab = 'inventory' | 'leases' | 'operations';
+
 export function VaultView({
   session,
   stacks,
   notify,
   onNavigateToStack,
-  onOpenAudit
+  onOpenAudit,
+  activeTab,
+  onTabChange,
+  requestedSecretId,
+  requestedDrawerTab,
+  onSecretChange
 }: {
   session: SessionUser;
   stacks?: StackSummary[];
   notify: Notify;
   onNavigateToStack?: (stackName: string) => void;
   onOpenAudit?: () => void;
+  activeTab?: string;
+  onTabChange?: (tab: VaultTab) => void;
+  requestedSecretId?: number;
+  requestedDrawerTab?: VaultDrawerTab;
+  onSecretChange?: (secretId: number | null, drawerTab?: VaultDrawerTab) => void;
 }) {
   const canEdit = session.role === 'Admin' || !!session.canEditVault;
   const canReveal = session.role === 'Admin' || !!session.canRevealVault;
@@ -68,7 +81,15 @@ export function VaultView({
   const canBackup = session.role === 'Admin' || !!session.canBackupVault;
   const canRead = session.role === 'Admin' || !!session.canReadVault || canEdit || canReveal;
 
-  const [tab, setTab] = useState<'inventory' | 'leases' | 'operations'>('inventory');
+  const [localTab, setLocalTab] = useState<VaultTab>('inventory');
+  const validTabs: readonly VaultTab[] = ['inventory', 'leases', 'operations'];
+  const tab: VaultTab = activeTab && (validTabs as readonly string[]).includes(activeTab)
+    ? (activeTab as VaultTab)
+    : localTab;
+  const setTab = (next: VaultTab) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [stacksList, setStacksList] = useState<StackSummary[]>(stacks ?? []);
   const [secrets, setSecrets] = useState<VaultSecretSummary[]>([]);
@@ -83,7 +104,7 @@ export function VaultView({
   // Detail Drawer state
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<VaultSecretDetail | null>(null);
-  const [drawerTab, setDrawerTab] = useState<'value' | 'versions' | 'bindings' | 'activity'>('value');
+  const [drawerTab, setDrawerTab] = useState<VaultDrawerTab>('value');
   const [secretAudit, setSecretAudit] = useState<AuditLogEntry[]>([]);
   const [revealedValue, setRevealedValue] = useState<{ value: string; version: number; secondsLeft: number } | null>(null);
   const [rotateValue, setRotateValue] = useState('');
@@ -153,13 +174,15 @@ export function VaultView({
     void loadAll();
   }, [loadAll]);
 
-  const openDetail = useCallback(async (id: number) => {
+  const openDetail = useCallback(async (id: number, targetDrawerTab?: VaultDrawerTab, syncUrl = true) => {
+    const nextDrawerTab = targetDrawerTab ?? 'value';
     setSelectedId(id);
     setRevealedValue(null);
     setRotateValue('');
     setRotateNote('');
     setDeleteConfirmText('');
-    setDrawerTab('value');
+    setDrawerTab(nextDrawerTab);
+    if (syncUrl) onSecretChange?.(id, nextDrawerTab);
     try {
       const d = await api.vault.get(id);
       setDetail(d);
@@ -167,7 +190,24 @@ export function VaultView({
     } catch (err) {
       notify((err as Error).message, 'error');
     }
-  }, [notify]);
+  }, [notify, onSecretChange]);
+
+  const closeDetail = useCallback(() => {
+    setSelectedId(null);
+    setDetail(null);
+    onSecretChange?.(null);
+  }, [onSecretChange]);
+
+  useEffect(() => {
+    if (requestedSecretId && requestedSecretId !== selectedId) {
+      void openDetail(requestedSecretId, requestedDrawerTab, false);
+    } else if (!requestedSecretId && selectedId !== null && onSecretChange) {
+      setSelectedId(null);
+      setDetail(null);
+    } else if (requestedDrawerTab && requestedDrawerTab !== drawerTab && selectedId !== null) {
+      setDrawerTab(requestedDrawerTab);
+    }
+  }, [requestedSecretId, requestedDrawerTab, selectedId, drawerTab, openDetail, onSecretChange]);
 
   // 30-second auto-mask countdown whenever plaintext secret is revealed
   useEffect(() => {
@@ -275,7 +315,9 @@ export function VaultView({
   return (
     <div className="min-w-0 space-y-4">
       <PageHeader
+        eyebrow="Workloads"
         title="Secret Vault"
+        icon="vault"
         info="Envelope-encrypted (DEK/KEK AES-256-GCM) container secret manager with RAM tmpfs /run/secrets mounts, Tier-2 isolated mTLS pull API, and RBAC reveal isolation."
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -1032,18 +1074,40 @@ export function VaultView({
 
       {/* Secret Detail Drawer Modal */}
       {selectedId !== null && detail && (
-        <Modal title={`${detail.summary.scope === 'stack' ? `${detail.summary.stackName}:` : 'global:'}${detail.summary.name}`} onClose={() => setSelectedId(null)} wide>
+        <Modal title={`${detail.summary.scope === 'stack' ? `${detail.summary.stackName}:` : 'global:'}${detail.summary.name}`} onClose={closeDetail} wide>
           <div className="min-w-0 space-y-4">
-            <Tabs
-              value={drawerTab}
-              onChange={setDrawerTab}
-              tabs={[
-                { key: 'value', label: 'Value & Rotate', icon: 'key' },
-                { key: 'versions', label: `Versions (${detail.versions.length})`, icon: 'history' },
-                { key: 'bindings', label: `Where Used (${detail.bindings.length})`, icon: 'link' },
-                { key: 'activity', label: 'Activity', icon: 'scrollText' }
-              ]}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Tabs
+                value={drawerTab}
+                onChange={(next) => {
+                  setDrawerTab(next);
+                  onSecretChange?.(detail.summary.id, next);
+                }}
+                tabs={[
+                  { key: 'value', label: 'Value & Rotate', icon: 'key' },
+                  { key: 'versions', label: `Versions (${detail.versions.length})`, icon: 'history' },
+                  { key: 'bindings', label: `Where Used (${detail.bindings.length})`, icon: 'link' },
+                  { key: 'activity', label: 'Activity', icon: 'scrollText' }
+                ]}
+              />
+              <button
+                type="button"
+                className="btn-ghost px-2.5 py-1 text-xs"
+                title="Copy direct link to this secret"
+                onClick={() => {
+                  const url = buildShareUrl({
+                    view: 'vault',
+                    tab,
+                    secret: detail.summary.id,
+                    secretTab: drawerTab
+                  });
+                  void navigator.clipboard?.writeText(url);
+                  notify('Direct link copied', 'success');
+                }}
+              >
+                <Icon name="link" className="h-3.5 w-3.5" /> Copy link
+              </button>
+            </div>
 
             {drawerTab === 'value' && (
               <div className="space-y-3 text-xs">
@@ -1054,7 +1118,7 @@ export function VaultView({
                       <code className="font-mono text-slate-400">{detail.summary.valueSha256Prefix}…</code>
                     </span>
                     {canReveal && (
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {revealedValue ? (
                           <>
                             <span className="font-mono text-amber-300">Auto-masks in {revealedValue.secondsLeft}s</span>
@@ -1159,7 +1223,7 @@ export function VaultView({
                       Type <code className="font-mono">{detail.summary.name}</code> to delete permanently:
                     </span>
                     <input
-                      className="input w-44 py-1 font-mono text-xs"
+                      className="input w-full py-1 font-mono text-xs sm:w-44"
                       value={deleteConfirmText}
                       onChange={(e) => setDeleteConfirmText(e.target.value)}
                     />
@@ -1172,7 +1236,7 @@ export function VaultView({
                         }
                         try {
                           await api.vault.delete(detail.summary.id, detail.bindings.length > 0);
-                          setSelectedId(null);
+                          closeDetail();
                           await loadAll();
                           notify('Vault secret deleted', 'success');
                         } catch (err) {
@@ -1191,7 +1255,7 @@ export function VaultView({
                   {detail.versions.map((v) => (
                     <div key={v.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2.5">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono font-semibold text-slate-100">v{v.version}</span>
                           {v.isCurrent && <StatusPill status="Active" dot={false} />}
                           <span className="font-mono text-[10px] text-slate-500">sha256:{v.valueSha256Prefix}…</span>
@@ -1229,9 +1293,9 @@ export function VaultView({
                 ) : (
                   detail.bindings.map((b) => (
                     <div key={b.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2.5">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono font-semibold text-slate-100">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="min-w-0 break-all font-mono font-semibold text-slate-100">
                             {b.stackName}/{b.serviceName}
                           </span>
                           <span className="badge border border-ink-700 bg-ink-800 text-[10px] text-slate-300">{String(b.deliveryTier)}</span>
@@ -1269,7 +1333,7 @@ export function VaultView({
                             type="button"
                             className="btn-ghost px-2.5 py-1 text-[11px]"
                             onClick={() => {
-                              setSelectedId(null);
+                              closeDetail();
                               onNavigateToStack(b.stackName);
                             }}
                           >

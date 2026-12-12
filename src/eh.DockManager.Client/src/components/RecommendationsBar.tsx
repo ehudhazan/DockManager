@@ -21,7 +21,7 @@ export function RecommendationsBar({
   view: string;
   hostId?: number | null;
   target?: string | null;
-  onNavigate?: (view: ViewKey) => void;
+  onNavigate?: (view: ViewKey, extra?: { tab?: string }) => void;
   onAskAi?: (prompt: string) => void;
 }) {
   const [items, setItems] = useState<RecommendationItem[]>([]);
@@ -96,7 +96,15 @@ export function RecommendationsBar({
                 {rec.actionView && onNavigate && (
                   <button
                     type="button"
-                    onClick={() => onNavigate(rec.actionView as ViewKey)}
+                    onClick={() => {
+                      if (rec.id === 'sec.admin-no-mfa') {
+                        onNavigate('account');
+                      } else if (rec.id.startsWith('sec.mcp-')) {
+                        onNavigate('access', { tab: 'mcp' });
+                      } else {
+                        onNavigate(rec.actionView as ViewKey);
+                      }
+                    }}
                     className="inline-flex items-center gap-1 rounded bg-ink-950/50 px-2 py-1 text-[11px] font-medium hover:bg-ink-950/80"
                   >
                     {rec.actionLabel ?? 'Review'}

@@ -26,6 +26,7 @@ made by the Web UI, the CLI, the auto-updater or an MCP agent looks and behaves 
 - [Building & publishing](#building--publishing)
 - [Project layout](#project-layout)
 - [Documentation](#documentation)
+- [License](#license)
 
 ---
 
@@ -381,3 +382,9 @@ This repository keeps its engineering knowledge as an
 [**OKF**](https://okf.md/) bundle under `okf/`: a directory of markdown concepts with YAML
 frontmatter. Agents **must consult it before any work and update it after every change** — see
 [`AGENTS.md`](AGENTS.md).
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

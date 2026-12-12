@@ -13,6 +13,7 @@ import type {
   CertificateInfo,
   ContainerMetricsResponse,
   ContainerNetworkHistory,
+  ContainerTopResult,
   ConvertResult,
   CustomRoleInfo,
   CveFinding,
@@ -296,12 +297,13 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return get<RecommendationItem[]>(`/api/system/recommendations${suffix}`);
   },
-  updateHistory: (params?: { targetKind?: string; targetName?: string; eventKind?: string; filter?: string; limit?: number }) => {
+  updateHistory: (params?: { targetKind?: string; targetName?: string; eventKind?: string; filter?: string; from?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.targetKind) qs.set('targetKind', params.targetKind);
     if (params?.targetName) qs.set('targetName', params.targetName);
     if (params?.eventKind) qs.set('eventKind', params.eventKind);
     if (params?.filter) qs.set('filter', params.filter);
+    if (params?.from) qs.set('from', params.from);
     if (params?.limit) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return get<UpdateHistoryEntry[]>(`/api/updates/history${suffix}`);
@@ -450,6 +452,8 @@ export const api = {
     get<ContainerMetricsResponse>(`/api/containers/${encodeURIComponent(id)}/metrics${hostId ? `?hostId=${hostId}` : ''}`),
   containerNetwork: (id: string, hostId?: number) =>
     get<ContainerNetworkHistory>(`/api/containers/${encodeURIComponent(id)}/network${hostId ? `?hostId=${hostId}` : ''}`),
+  containerTop: (id: string, hostId?: number) =>
+    get<ContainerTopResult>(`/api/containers/${encodeURIComponent(id)}/top${hostId ? `?hostId=${hostId}` : ''}`),
   execUrl: (id: string, cmd: string, hostId?: number) =>
     `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/exec/${encodeURIComponent(id)}?cmd=${encodeURIComponent(cmd)}${hostId ? `&hostId=${hostId}` : ''}`,
   archiveList: (id: string, path: string, hostId?: number) =>

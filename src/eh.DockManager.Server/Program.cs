@@ -2350,8 +2350,16 @@ updatesGroup.MapGet("/history", async (HttpContext ctx, CancellationToken ct) =>
     var targetName = ctx.Request.Query["targetName"].FirstOrDefault();
     var eventKind = ctx.Request.Query["eventKind"].FirstOrDefault();
     var filter = ctx.Request.Query["filter"].FirstOrDefault();
+    var fromRaw = ctx.Request.Query["from"].FirstOrDefault();
+    DateTimeOffset? fromUtc = DateTimeOffset.TryParse(
+        fromRaw,
+        System.Globalization.CultureInfo.InvariantCulture,
+        System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+        out var parsedFrom)
+        ? parsedFrom
+        : null;
     var limit = int.TryParse(ctx.Request.Query["limit"], out var l) ? Math.Clamp(l, 1, 500) : 150;
-    return Results.Json(await store.QueryUpdateHistoryAsync(targetKind, targetName, eventKind, limit, ct, filter));
+    return Results.Json(await store.QueryUpdateHistoryAsync(targetKind, targetName, eventKind, limit, ct, filter, fromUtc));
 });
 
 // ── Contextual AI / LLM Connections & Assistant ──────────────────────────────
@@ -4309,6 +4317,24 @@ containers.MapGet("/{id}/network", async (string id, HttpContext ctx, Cancellati
     var client = await ClientForAsync(ctx, ct);
     var key = await ResolveContainerKeyAsync(client, id, ct);
     return Results.Json(networkTracker.GetContainerNetworkHistory(key));
+});
+
+containers.MapGet("/{id}/top", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var client = await ClientForAsync(ctx, ct);
+    try
+    {
+        var (titles, processes) = await client.TopContainerAsync(id, ct);
+        return Results.Json(new { titles, processes, running = true });
+    }
+    catch (DockerApiException ex) when (ex.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.NotFound)
+    {
+        return Results.Json(new { titles = Array.Empty<string>(), processes = Array.Empty<string[]>(), running = false, note = "Container is not running." });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { titles = Array.Empty<string>(), processes = Array.Empty<string[]>(), running = false, note = ex.Message });
+    }
 });
 
 containers.MapGet("/{id}/stats", async (string id, HttpContext ctx, CancellationToken ct) =>
@@ -6369,6 +6395,7 @@ internal static class StreamingEndpoints
             containerId = metric.ContainerId,
             cpuPercent = metric.CpuPercent,
             cpuCores = metric.CpuCores,
+            perCorePercent = metric.PerCorePercent,
             memoryMb = metric.MemoryMb,
             memoryLimitMb = metric.MemoryLimitMb,
             memoryPeakMb = metric.MemoryPeakMb,
@@ -6796,29 +6823,36 @@ internal static class DashboardAggregator
         return total;
     }
 
-    /// <summary>Docker port list rendered as "8080->80/tcp" (published) or "80/tcp" (exposed),
-    /// ordered by the container port so the column never reshuffles between refreshes.</summary>
+    /// <summary>Docker port list rendered as "8080→80/tcp" (published) or "80/tcp" (exposed),
+    /// deduplicated across dual-stack (IPv4/IPv6) bindings and ordered by container port.</summary>
     private static (string[] Labels, int HostPorts) ReadPorts(JsonElement container)
     {
         if (!container.TryGetProperty("Ports", out var ports) || ports.ValueKind != JsonValueKind.Array)
             return (Array.Empty<string>(), 0);
-        var byContainerPort = new SortedDictionary<int, string>();
-        var hostPorts = 0;
+        var unique = new SortedSet<(int PrivatePort, int PublicPort, string Protocol)>();
         foreach (var port in ports.EnumerateArray())
         {
             var privatePort = GetInt(port, "PrivatePort");
             var publicPort = GetInt(port, "PublicPort");
             var type = GetString(port, "Type");
-            var protocol = type.Length > 0 ? type : "tcp";
-            var label = publicPort > 0
-                ? publicPort + "\u2192" + privatePort + "/" + protocol
-                : privatePort + "/" + protocol;
-            if (publicPort > 0) hostPorts++;
-            byContainerPort[privatePort] = byContainerPort.TryGetValue(privatePort, out var existing)
-                ? existing + ", " + label
-                : label;
+            var protocol = (type.Length > 0 ? type : "tcp").ToLowerInvariant();
+            unique.Add((privatePort, publicPort, protocol));
         }
-        return (byContainerPort.Values.ToArray(), hostPorts);
+        var labels = new List<string>(unique.Count);
+        var hostPorts = 0;
+        foreach (var (privatePort, publicPort, protocol) in unique)
+        {
+            if (publicPort > 0)
+            {
+                hostPorts++;
+                labels.Add($"{publicPort}\u2192{privatePort}/{protocol}");
+            }
+            else
+            {
+                labels.Add($"{privatePort}/{protocol}");
+            }
+        }
+        return (labels.ToArray(), hostPorts);
     }
 }
 

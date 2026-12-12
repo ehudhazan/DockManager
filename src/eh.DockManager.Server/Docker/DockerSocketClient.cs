@@ -331,6 +331,32 @@ public sealed class DockerSocketClient : IDisposable
         => await GetStreamAsync($"/containers/{Uri.EscapeDataString(id)}/stats?stream={(stream ? 1 : 0)}", ct)
             .ConfigureAwait(false);
 
+    /// <summary>Lists live processes inside a running container using the host PID namespace.</summary>
+    public async Task<(List<string> Titles, List<List<string>> Processes)> TopContainerAsync(string id, CancellationToken ct = default)
+    {
+        using var doc = await GetJsonAsync($"/containers/{Uri.EscapeDataString(id)}/top", ct).ConfigureAwait(false);
+        var root = doc.RootElement;
+        var titles = new List<string>();
+        var processes = new List<List<string>>();
+        if (root.TryGetProperty("Titles", out var tArr) && tArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var t in tArr.EnumerateArray())
+                titles.Add(t.GetString() ?? string.Empty);
+        }
+        if (root.TryGetProperty("Processes", out var pArr) && pArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var row in pArr.EnumerateArray())
+            {
+                if (row.ValueKind != JsonValueKind.Array) continue;
+                var cols = new List<string>();
+                foreach (var cell in row.EnumerateArray())
+                    cols.Add(cell.GetString() ?? string.Empty);
+                processes.Add(cols);
+            }
+        }
+        return (titles, processes);
+    }
+
     private async Task<Stream> GetStreamAsync(string path, CancellationToken ct)
     {
         var resp = await _http.GetAsync(Url(path), HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);

@@ -134,6 +134,7 @@ export function VaultView({
   // Operations state (Backup/Restore, Seal/KEK/PKI, Settings)
   const [unsealOpen, setUnsealOpen] = useState(false);
   const [unsealPass, setUnsealPass] = useState('');
+  const [sealBusy, setSealBusy] = useState(false);
   const [sealModePass, setSealModePass] = useState('');
   const [kekPass, setKekPass] = useState('');
   const [graceDays, setGraceDays] = useState(7);
@@ -232,7 +233,10 @@ export function VaultView({
       if (healthFilter === 'expiring' && !s.isExpired && !s.isExpiringSoon && !s.isRotationDue) return false;
       if (healthFilter === 'unused' && s.bindingCount > 0) return false;
       if (q) {
-        const hay = `${s.name} ${s.description ?? ''} ${s.stackName ?? ''} ${s.tags.join(' ')}`.toLowerCase();
+        const usedText = (s.usedBy ?? [])
+          .map((u) => `${u.stackName} ${u.serviceName} ${u.containerName}`)
+          .join(' ');
+        const hay = `${s.name} ${s.description ?? ''} ${s.stackName ?? ''} ${s.tags.join(' ')} ${usedText}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -312,6 +316,53 @@ export function VaultView({
     }
   };
 
+  const handleSeal = async () => {
+    setSealBusy(true);
+    try {
+      await api.vault.seal();
+      notify('Vault sealed in RAM', 'success');
+      await loadAll();
+    } catch (err) {
+      notify((err as Error).message, 'error');
+    } finally {
+      setSealBusy(false);
+    }
+  };
+
+  const handleUnsealTrigger = async () => {
+    if (status?.sealedMode) {
+      setUnsealPass('');
+      setUnsealOpen(true);
+      return;
+    }
+    setSealBusy(true);
+    try {
+      await api.vault.unseal('');
+      notify('Vault unsealed in RAM and active stacks re-synced', 'success');
+      await loadAll();
+    } catch (err) {
+      notify((err as Error).message, 'error');
+      setUnsealOpen(true);
+    } finally {
+      setSealBusy(false);
+    }
+  };
+
+  const handleUnsealSubmit = async () => {
+    setSealBusy(true);
+    try {
+      await api.vault.unseal(unsealPass);
+      setUnsealOpen(false);
+      setUnsealPass('');
+      notify('Vault unsealed in RAM and active stacks re-synced', 'success');
+      await loadAll();
+    } catch (err) {
+      notify((err as Error).message, 'error');
+    } finally {
+      setSealBusy(false);
+    }
+  };
+
   return (
     <div className="min-w-0 space-y-4">
       <PageHeader
@@ -324,10 +375,22 @@ export function VaultView({
             <button type="button" className="btn-ghost" onClick={() => void loadAll()}>
               <Icon name="refreshCw" className="h-4 w-4" /> Refresh
             </button>
-            {status?.sealed && canBackup && (
-              <button type="button" className="btn-danger" onClick={() => setUnsealOpen(true)}>
-                <Icon name="unlock" className="h-4 w-4" /> Unseal Vault
-              </button>
+            {status && canBackup && (
+              status.sealed ? (
+                <button type="button" className="btn-danger" disabled={sealBusy} onClick={() => void handleUnsealTrigger()}>
+                  <Icon name={sealBusy ? 'loader' : 'unlock'} className={classNames('h-4 w-4', sealBusy && 'animate-spin')} />{' '}
+                  {sealBusy ? 'Unsealing…' : 'Unseal Vault'}
+                </button>
+              ) : (
+                <ConfirmButton
+                  label="Seal Vault"
+                  confirmLabel="Confirm seal"
+                  busyLabel="Sealing…"
+                  icon="lockKeyhole"
+                  busy={sealBusy}
+                  onConfirm={handleSeal}
+                />
+              )
             )}
             {canEdit && (
               <button
@@ -347,13 +410,6 @@ export function VaultView({
         }
       />
 
-      {status?.sealed && (
-        <Callout tone="bad" icon="lockKeyhole" title="Vault is Sealed">
-          The active KEK was cleared from memory. Secret-bound containers cannot decrypt values until an authorized
-          operator unseals the Vault.
-        </Callout>
-      )}
-
       {status && status.secretsDirHostMapped === false && (
         <Callout tone="warn" icon="alertTriangle" title="Vault Secret Directory Not Host-Mapped">
           Active secrets directory <code className="font-mono">{status.secretsDir}</code> is inside container-local storage
@@ -364,15 +420,84 @@ export function VaultView({
         </Callout>
       )}
 
+      {/* Unified Vault Lock Status Banner (single clear Seal / Unseal control for desktop & mobile) */}
+      {status && (
+        <div
+          className={classNames(
+            'card flex flex-wrap items-center justify-between gap-3 p-3.5',
+            status.sealed
+              ? 'border-red-700/50 bg-red-950/20'
+              : 'border-ink-800'
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5 text-xs">
+            <span
+              className={classNames(
+                'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border',
+                status.sealed
+                  ? 'border-red-700/40 bg-red-500/15 text-red-300'
+                  : 'border-emerald-700/40 bg-emerald-500/10 text-emerald-300'
+              )}
+            >
+              <Icon name={status.sealed ? 'lockKeyhole' : 'unlock'} className="h-4 w-4" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={classNames('font-semibold', status.sealed ? 'text-red-200' : 'text-slate-100')}>
+                  Vault {status.sealed ? 'Sealed' : 'Unsealed'}
+                </span>
+                <span className="badge border border-ink-700 bg-ink-900 text-[10px] text-slate-300">
+                  {status.sealedMode ? 'Passphrase SealedMode' : 'AutoUnseal'}
+                </span>
+                <span className="hidden font-mono text-[11px] text-slate-400 sm:inline">
+                  KEK {status.kekId}
+                </span>
+              </div>
+              <div className={classNames('mt-0.5 text-[11px]', status.sealed ? 'text-red-200/80' : 'text-slate-400')}>
+                {status.sealed
+                  ? 'KEK cleared from memory. Secret creation, rotation, and reveal are locked until unsealed (already-materialized local stack containers can still start/stop).'
+                  : 'KEK active in RAM. Use Seal Vault to immediately clear the master wrapping key from memory.'}
+              </div>
+            </div>
+          </div>
+          {canBackup && (
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {status.sealed ? (
+                <button
+                  type="button"
+                  className="btn-danger px-3 py-1.5 text-xs"
+                  disabled={sealBusy}
+                  onClick={() => void handleUnsealTrigger()}
+                >
+                  <Icon name={sealBusy ? 'loader' : 'unlock'} className={classNames('h-3.5 w-3.5', sealBusy && 'animate-spin')} />{' '}
+                  {sealBusy ? 'Unsealing…' : 'Unseal Vault'}
+                </button>
+              ) : (
+                <ConfirmButton
+                  label="Seal Vault"
+                  confirmLabel="Confirm seal"
+                  busyLabel="Sealing…"
+                  icon="lockKeyhole"
+                  busy={sealBusy}
+                  onConfirm={handleSeal}
+                />
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Summary Bar */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile
+          compact
           label="Secrets"
           value={String(status?.totalSecrets ?? secrets.length)}
           hint={status ? `${status.globalSecrets} global · ${status.stackSecrets} stack` : undefined}
           icon="vault"
         />
         <StatTile
+          compact
           label="Active Bindings"
           value={String(status?.activeBindings ?? 0)}
           tone={status?.secretsDirHostMapped === false ? 'bad' : undefined}
@@ -386,6 +511,7 @@ export function VaultView({
           icon="link"
         />
         <StatTile
+          compact
           label="Drifted / Stale"
           value={String(status?.driftedBindings ?? 0)}
           tone={(status?.driftedBindings ?? 0) > 0 ? 'warn' : 'ok'}
@@ -396,6 +522,7 @@ export function VaultView({
           }}
         />
         <StatTile
+          compact
           label="Expiring / Expired"
           value={String((status?.expiredSecrets ?? 0) + (status?.expiringSoonSecrets ?? 0))}
           tone={(status?.expiredSecrets ?? 0) > 0 ? 'bad' : (status?.expiringSoonSecrets ?? 0) > 0 ? 'warn' : 'ok'}
@@ -404,13 +531,6 @@ export function VaultView({
             setTab('inventory');
             setHealthFilter('expiring');
           }}
-        />
-        <StatTile
-          label="Vault Lock State"
-          value={status?.sealed ? 'Sealed' : 'Unsealed'}
-          hint={status?.sealedMode ? 'Passphrase SealedMode' : 'AutoUnseal enabled'}
-          tone={status?.sealed ? 'bad' : 'ok'}
-          icon={status?.sealed ? 'lockKeyhole' : 'unlock'}
         />
       </div>
 
@@ -433,7 +553,7 @@ export function VaultView({
                 <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                 <input
                   className="input pl-8 text-xs"
-                  placeholder="Search secrets by name, stack, tag, description…"
+                  placeholder="Search secrets by name, stack, container, tag…"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -510,7 +630,7 @@ export function VaultView({
                       <th className="px-3 py-2.5">Scope</th>
                       <th className="px-3 py-2.5">Kind</th>
                       <th className="px-3 py-2.5">Version</th>
-                      <th className="px-3 py-2.5">Bindings / Sync</th>
+                      <th className="px-3 py-2.5">Used By / Sync</th>
                       <th className="px-3 py-2.5">Expiry</th>
                       <th className="px-3 py-2.5">Last Rotated</th>
                       <th className="px-3 py-2.5 text-right">Actions</th>
@@ -549,13 +669,58 @@ export function VaultView({
                             <span className="ml-1.5 text-[10px] text-slate-500">{formatBytes(sec.byteLength)}</span>
                           </td>
                           <td className="px-3 py-2.5">
-                            {sec.bindingCount === 0 ? (
-                              <span className="text-slate-500">0 bindings</span>
-                            ) : sec.driftedBindingCount > 0 ? (
-                              <StatusPill status={`Stale (${sec.driftedBindingCount}/${sec.bindingCount})`} dot={false} />
-                            ) : (
-                              <StatusPill status={`Synced (${sec.bindingCount})`} dot={false} />
-                            )}
+                            {(() => {
+                              const used = sec.usedBy ?? [];
+                              if (used.length === 0) {
+                                return sec.bindingCount === 0 ? (
+                                  <span className="text-slate-500">Unused</span>
+                                ) : sec.driftedBindingCount > 0 ? (
+                                  <StatusPill status={`Stale (${sec.driftedBindingCount}/${sec.bindingCount})`} dot={false} />
+                                ) : (
+                                  <StatusPill status={`Synced (${sec.bindingCount})`} dot={false} />
+                                );
+                              }
+                              const visible = used.slice(0, 2);
+                              const extra = used.length - visible.length;
+                              return (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {visible.map((u) => {
+                                    const label = u.containerName === u.stackName || u.containerName === `${u.stackName}-${u.serviceName}`
+                                      ? `${u.stackName} / ${u.containerName}`
+                                      : `${u.stackName} → ${u.containerName}`;
+                                    return onNavigateToStack ? (
+                                      <button
+                                        key={`${u.stackName}/${u.serviceName}`}
+                                        type="button"
+                                        onClick={() => onNavigateToStack(u.stackName)}
+                                        className="badge border border-ink-700 bg-ink-850 font-mono text-[10px] normal-case text-slate-200 hover:border-accent-soft/60 hover:text-accent"
+                                        title={`Stack ${u.stackName} · Service ${u.serviceName} · Container ${u.containerName}`}
+                                      >
+                                        {label}
+                                      </button>
+                                    ) : (
+                                      <span
+                                        key={`${u.stackName}/${u.serviceName}`}
+                                        className="badge border border-ink-700 bg-ink-850 font-mono text-[10px] normal-case text-slate-200"
+                                        title={`Stack ${u.stackName} · Service ${u.serviceName} · Container ${u.containerName}`}
+                                      >
+                                        {label}
+                                      </span>
+                                    );
+                                  })}
+                                  {extra > 0 && (
+                                    <span className="text-[10px] text-slate-400" title={used.map((u) => `${u.stackName}/${u.containerName}`).join(', ')}>
+                                      +{extra} more
+                                    </span>
+                                  )}
+                                  {sec.driftedBindingCount > 0 ? (
+                                    <StatusPill status={`Stale (${sec.driftedBindingCount})`} dot={false} />
+                                  ) : (
+                                    <StatusPill status="Synced" dot={false} />
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td className="px-3 py-2.5">
                             {exp ? (
@@ -592,15 +757,17 @@ export function VaultView({
               <div className="divide-y divide-ink-800/70 md:hidden">
                 {filteredSecrets.map((sec) => {
                   const exp = expiryCountdown(sec.expiresAt);
+                  const used = sec.usedBy ?? [];
                   return (
-                    <button
-                      key={sec.id}
-                      type="button"
-                      onClick={() => void openDetail(sec.id)}
-                      className="w-full space-y-1.5 p-3 text-left text-xs hover:bg-ink-800/40"
-                    >
+                    <div key={sec.id} className="space-y-1.5 p-3 text-xs hover:bg-ink-800/40">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="min-w-0 truncate font-mono font-semibold text-slate-100">{sec.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => void openDetail(sec.id)}
+                          className="min-w-0 flex-1 truncate text-left font-mono font-semibold text-slate-100 hover:text-accent hover:underline"
+                        >
+                          {sec.name}
+                        </button>
                         <span className="shrink-0 font-mono text-[11px] text-slate-400">v{sec.currentVersion}</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -615,7 +782,33 @@ export function VaultView({
                         ) : null}
                         {exp && <StatusPill status={exp} dot={false} />}
                       </div>
-                    </button>
+                      {used.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px] text-slate-400">
+                          <span>Used by:</span>
+                          {used.slice(0, 3).map((u) => {
+                            const label = `${u.stackName} → ${u.containerName}`;
+                            return onNavigateToStack ? (
+                              <button
+                                key={`${u.stackName}/${u.serviceName}`}
+                                type="button"
+                                onClick={() => onNavigateToStack(u.stackName)}
+                                className="badge border border-ink-700 bg-ink-850 font-mono text-[10px] normal-case text-slate-200 hover:text-accent"
+                              >
+                                {label}
+                              </button>
+                            ) : (
+                              <span
+                                key={`${u.stackName}/${u.serviceName}`}
+                                className="badge border border-ink-700 bg-ink-850 font-mono text-[10px] normal-case text-slate-200"
+                              >
+                                {label}
+                              </span>
+                            );
+                          })}
+                          {used.length > 3 && <span>+{used.length - 3}</span>}
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -913,21 +1106,24 @@ export function VaultView({
                         </button>
                       )}
                       <InfoTip label="Seal Mode">Auto-Unseal unlocks the Vault automatically on server startup. Seal Mode locks the Vault on startup and requires a passphrase to unseal the Master KEK.</InfoTip>
-                      {!status?.sealed && (
+                      {status?.sealed ? (
                         <button
                           type="button"
                           className="btn-danger px-2.5 py-1.5 text-xs"
-                          onClick={async () => {
-                            try {
-                              await api.vault.seal();
-                              notify('Vault sealed in RAM', 'success');
-                              await loadAll();
-                            } catch (err) {
-                              notify((err as Error).message, 'error');
-                            }
-                          }}
+                          disabled={sealBusy}
+                          onClick={() => void handleUnsealTrigger()}
                         >
-                          <Icon name="lockKeyhole" className="h-3.5 w-3.5" /> Seal Now
+                          <Icon name={sealBusy ? 'loader' : 'unlock'} className={classNames('h-3.5 w-3.5', sealBusy && 'animate-spin')} />{' '}
+                          {sealBusy ? 'Unsealing…' : 'Unseal Vault'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-danger px-2.5 py-1.5 text-xs"
+                          disabled={sealBusy}
+                          onClick={() => void handleSeal()}
+                        >
+                          <Icon name={sealBusy ? 'loader' : 'lockKeyhole'} className={classNames('h-3.5 w-3.5', sealBusy && 'animate-spin')} /> Seal Now
                         </button>
                       )}
                     </div>
@@ -1371,37 +1567,41 @@ export function VaultView({
       {/* Unseal Modal */}
       {unsealOpen && (
         <Modal title="Unseal Vault" onClose={() => setUnsealOpen(false)}>
-          <div className="space-y-3">
-            <Field label="Vault Passphrase">
-              <input
-                type="password"
-                className="input"
-                value={unsealPass}
-                onChange={(e) => setUnsealPass(e.target.value)}
-                placeholder="Enter SealedMode passphrase…"
-              />
-            </Field>
+          <form
+            className="space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleUnsealSubmit();
+            }}
+          >
+            {status?.sealedMode ? (
+              <Field label="Vault Passphrase">
+                <input
+                  type="password"
+                  className="input"
+                  value={unsealPass}
+                  onChange={(e) => setUnsealPass(e.target.value)}
+                  placeholder="Enter SealedMode passphrase…"
+                  autoFocus
+                />
+              </Field>
+            ) : (
+              <p className="text-xs text-slate-300">
+                AutoUnseal is enabled on this Vault. Click Unseal to unwrap the KEK from the host master key into RAM and re-sync active stacks.
+              </p>
+            )}
             <div className="flex justify-end gap-2">
               <button type="button" className="btn-ghost" onClick={() => setUnsealOpen(false)}>Cancel</button>
               <button
-                type="button"
+                type="submit"
                 className="btn-primary"
-                onClick={async () => {
-                  try {
-                    await api.vault.unseal(unsealPass);
-                    setUnsealOpen(false);
-                    setUnsealPass('');
-                    notify('Vault unsealed in RAM and active stacks re-synced', 'success');
-                    await loadAll();
-                  } catch (err) {
-                    notify((err as Error).message, 'error');
-                  }
-                }}
+                disabled={sealBusy || (!!status?.sealedMode && !unsealPass)}
               >
-                Unseal
+                <Icon name={sealBusy ? 'loader' : 'unlock'} className={classNames('h-3.5 w-3.5', sealBusy && 'animate-spin')} />{' '}
+                {sealBusy ? 'Unsealing…' : 'Unseal'}
               </button>
             </div>
-          </div>
+          </form>
         </Modal>
       )}
 

@@ -2259,7 +2259,10 @@ public sealed class ComposeStackService
     {
         if (_vaultService is null) return false;
 
-        await _vaultService.EnsureStackMaterializedAsync(name, hostId, actor, actorDetail, ct).ConfigureAwait(false);
+        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
+        var isAgentMtls = client.Host.Kind == DockerHostKind.AgentMtls;
+        await _vaultService.EnsureStackMaterializedAsync(
+            name, hostId, actor, actorDetail, ct, isRemoteAgent: isAgentMtls).ConfigureAwait(false);
 
         var vaultServices = doc.Services.Values
             .Where(s => !string.IsNullOrWhiteSpace(s.VaultEnvBridge)
@@ -2274,9 +2277,7 @@ public sealed class ComposeStackService
             .ToList();
         if (vaultServices.Count == 0) return false;
 
-        var client = await ResolveDockerAsync(hostId, ct).ConfigureAwait(false);
         var needsReconcile = false;
-        var isAgentMtls = client.Host.Kind == DockerHostKind.AgentMtls;
         var activeHostRoot = isAgentMtls ? null : _vaultService.Materializer.HostSecretsRoot;
 
         foreach (var service in vaultServices)

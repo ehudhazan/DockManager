@@ -3638,6 +3638,249 @@ try
         }
     });
 
+    // 58. Sealed Vault stack/container start reuse, Vault secret UsedBy resolution, PerCore history/stats & UpdateHistory fromUtc
+    await TestAsync("58. Sealed Vault start reuse, secret UsedBy container names, PerCore history/stats & UpdateHistory date filter", async () =>
+    {
+        var dir58 = Path.Combine(tempRoot, "t58");
+        Directory.CreateDirectory(dir58);
+        var secretsDir58 = Path.Combine(dir58, "secrets");
+        Directory.CreateDirectory(secretsDir58);
+        var prevSecretsDir = Environment.GetEnvironmentVariable("EHDM_SECRETS_DIR");
+        var prevHostSecretsDir = Environment.GetEnvironmentVariable("EHDM_HOST_SECRETS_DIR");
+        Environment.SetEnvironmentVariable("EHDM_SECRETS_DIR", secretsDir58);
+        Environment.SetEnvironmentVariable("EHDM_HOST_SECRETS_DIR", secretsDir58);
+
+        using var dockerListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        dockerListener.Start();
+        var dockerPort = ((System.Net.IPEndPoint)dockerListener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource();
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try { tcp = await dockerListener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    await using (var ns = tcp.GetStream())
+                    {
+                        using var reader = new StreamReader(ns, Encoding.ASCII, leaveOpen: true);
+                        var reqLine = await reader.ReadLineAsync().ConfigureAwait(false);
+                        if (string.IsNullOrEmpty(reqLine)) return;
+                        var pathOnly = (reqLine.Split(' ').ElementAtOrDefault(1) ?? "/").Split('?')[0];
+                        string? hdr;
+                        while (!string.IsNullOrEmpty(hdr = await reader.ReadLineAsync().ConfigureAwait(false))) { }
+
+                        string respJson = "{}";
+                        if (pathOnly.EndsWith("/containers/json", StringComparison.Ordinal))
+                        {
+                            respJson = """
+                                [
+                                  {
+                                    "Id": "cid-app-58",
+                                    "Names": ["/custom-t58-app"],
+                                    "Labels": { "com.docker.compose.project": "t58-stack", "com.docker.compose.service": "app" }
+                                  },
+                                  {
+                                    "Id": "cid-worker-58",
+                                    "Names": ["/t58-stack-worker"],
+                                    "Labels": { "com.docker.compose.project": "t58-stack", "com.docker.compose.service": "worker" }
+                                  }
+                                ]
+                                """;
+                        }
+                        else if (pathOnly.Contains("/containers/custom-t58-app/json", StringComparison.Ordinal))
+                        {
+                            respJson = """
+                                {
+                                  "Id": "cid-app-58",
+                                  "Config": { "Labels": { "com.docker.compose.project": "t58-stack", "com.docker.compose.service": "app" } },
+                                  "Mounts": []
+                                }
+                                """;
+                        }
+                        else if (pathOnly.Contains("/containers/t58-stack-worker/json", StringComparison.Ordinal))
+                        {
+                            respJson = """
+                                {
+                                  "Id": "cid-worker-58",
+                                  "Config": { "Labels": { "com.docker.compose.project": "t58-stack", "com.docker.compose.service": "worker" } },
+                                  "Mounts": []
+                                }
+                                """;
+                        }
+                        var bodyBytes = Encoding.UTF8.GetBytes(respJson);
+                        var header = Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+                        await ns.WriteAsync(header).ConfigureAwait(false);
+                        await ns.WriteAsync(bodyBytes).ConfigureAwait(false);
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var store58 = new SqliteWalStore(Path.Combine(dir58, "t58.db"));
+            await store58.InitializeAsync();
+            var crypto58 = new CryptoVault(Path.Combine(dir58, "t58.key"));
+            var vaultCrypto58 = new VaultCryptoService(crypto58);
+            var certs58 = new CertificateManager(loggerFactory.CreateLogger<CertificateManager>(), Path.Combine(dir58, "certs"), null, crypto58);
+            var mat58 = new VaultTmpfsMaterializer(loggerFactory.CreateLogger<VaultTmpfsMaterializer>());
+            mat58.SetHostMounts(Array.Empty<ContainerHostMount>(), inContainerOverride: false);
+            var docker58 = new DockerClientFactory(store58, crypto58, certs58, loggerFactory, loggerFactory.CreateLogger<DockerClientFactory>());
+            var notifier58 = new WebhookNotifier(store58, null!, crypto58, NullLogger<WebhookNotifier>.Instance);
+            var vaultSvc58 = new VaultService(store58, vaultCrypto58, certs58, mat58, docker58, notifier58, loggerFactory.CreateLogger<VaultService>());
+            await vaultSvc58.InitializeAsync();
+
+            foreach (var h in await store58.GetDockerHostsAsync())
+                await store58.DeleteDockerHostAsync(h.Id);
+            await store58.UpsertDockerHostAsync(new DockerHost
+            {
+                Name = "fake-docker-58",
+                Kind = DockerHostKind.HttpsMutualTls,
+                Endpoint = $"http://127.0.0.1:{dockerPort}",
+                Enabled = true
+            });
+
+            var sec58 = await vaultSvc58.CreateSecretAsync("stack", "t58-stack", "db_pass", VaultSecretKind.Text, "super-secret-58", actorDetail: "admin");
+            await vaultSvc58.UpsertBindingAsync(new VaultBinding
+            {
+                SecretId = sec58.Id,
+                StackName = "t58-stack",
+                ServiceName = "app",
+                DeliveryTier = VaultDeliveryTier.EnvBridge,
+                TargetPath = "/run/secrets/db_pass",
+                EnvVarName = "DB_PASS",
+                SyncedVersion = 1
+            });
+
+            var pullSec58 = await vaultSvc58.CreateSecretAsync("stack", "t58-pull", "api_tok", VaultSecretKind.Text, "tok-58", actorDetail: "admin");
+            await vaultSvc58.UpsertBindingAsync(new VaultBinding
+            {
+                SecretId = pullSec58.Id,
+                StackName = "t58-pull",
+                ServiceName = "api",
+                DeliveryTier = VaultDeliveryTier.PullApi,
+                TargetPath = "/run/secrets/api_tok",
+                SyncedVersion = 1
+            });
+
+            // Materialize local Tier 1 + Tier 3 files on disk before sealing
+            mat58.MaterializeService("t58-stack", "app",
+                new List<MaterializedSecretFile> { new("db_pass", "super-secret-58", "0444") },
+                new List<EnvBridgeMapping> { new("DB_PASS", "db_pass") });
+
+            // Check UsedBy container name resolution & search filter
+            var listed58 = await vaultSvc58.ListSecretsAsync();
+            var dto58 = listed58.FirstOrDefault(x => x.Id == sec58.Id);
+            Assert(dto58 is not null && dto58.UsedBy is { Count: 1 }, "Expected UsedBy list on VaultSecretSummaryDto");
+            Assert(dto58!.UsedBy![0].StackName == "t58-stack" && dto58.UsedBy[0].ContainerName == "custom-t58-app",
+                $"Expected custom-t58-app container name, got {dto58.UsedBy[0].ContainerName}");
+
+            var filtered58 = await vaultSvc58.ListSecretsAsync(query: "custom-t58-app");
+            Assert(filtered58.Any(x => x.Id == sec58.Id), "ListSecretsAsync query must match containerName");
+
+            // Seal Vault in RAM and verify start reuse behavior
+            vaultCrypto58.Seal();
+            var client58 = await docker58.GetDefaultAsync();
+
+            // Local materialized Tier 1/3 stack & bound container can start while sealed
+            await vaultSvc58.EnsureStackMaterializedAsync("t58-stack", null, ActorKind.WebUi, "admin");
+            await vaultSvc58.EnsureContainerMaterializedAsync(client58, "custom-t58-app", null, ActorKind.WebUi, "admin");
+
+            // Tier-2 PullApi stack stays blocked while sealed
+            var pullThrew = false;
+            try { await vaultSvc58.EnsureStackMaterializedAsync("t58-pull", null, ActorKind.WebUi, "admin"); }
+            catch (VaultSealedException) { pullThrew = true; }
+            Assert(pullThrew, "Tier-2 PullApi stack must throw VaultSealedException when Vault is sealed");
+
+            // Wiping tmpfs (simulating reboot) blocks t58-stack & custom-t58-app, while unbound sibling worker still starts
+            mat58.WipeService("t58-stack", "app");
+            var wipedThrew = false;
+            try { await vaultSvc58.EnsureStackMaterializedAsync("t58-stack", null, ActorKind.WebUi, "admin"); }
+            catch (VaultSealedException) { wipedThrew = true; }
+            Assert(wipedThrew, "Missing tmpfs materialization while sealed must throw VaultSealedException");
+
+            await vaultSvc58.EnsureContainerMaterializedAsync(client58, "t58-stack-worker", null, ActorKind.WebUi, "admin");
+
+            // Check PerCoreAvg in HostMetricsCollector.Downsample
+            var caps58 = new HostCapabilities("HostRoot",
+                CapabilityField.Create(true, null), CapabilityField.Create(true, null), CapabilityField.Create(false, "n/a"),
+                CapabilityField.Create(true, null), CapabilityField.Create(false, "n/a"), CapabilityField.Create(false, "n/a"),
+                CapabilityField.Create(false, "n/a"), CapabilityField.Create(false, "n/a"), CapabilityField.Create(false, "n/a"),
+                CapabilityField.Create(false, "n/a"));
+            var s1 = new HostMetricsSample(0, DateTimeOffset.UtcNow.AddSeconds(-20), caps58,
+                new HostCpuSample(20, 15, 5, 0, 0, 0, 0, 0, 0,
+                    new[] { new HostCpuCoreSample(0, 10, 8, 2, 0, 0), new HostCpuCoreSample(1, 30, 22, 8, 0, 0) }, 2, 2, "test", 2000),
+                null, null, null, null, null, null, null, null, null);
+            var s2 = new HostMetricsSample(0, DateTimeOffset.UtcNow.AddSeconds(-10), caps58,
+                new HostCpuSample(40, 30, 10, 0, 0, 0, 0, 0, 0,
+                    new[] { new HostCpuCoreSample(0, 30, 20, 10, 0, 0), new HostCpuCoreSample(1, 50, 40, 10, 0, 0) }, 2, 2, "test", 2000),
+                null, null, null, null, null, null, null, null, null);
+            var ds = HostMetricsCollector.Downsample(new[] { s1, s2 }, maxPoints: 1);
+            Assert(ds.Count == 1 && ds[0].PerCoreAvg is { Count: 2 } && Math.Abs(ds[0].PerCoreAvg![0] - 20.0) < 0.1 && Math.Abs(ds[0].PerCoreAvg![1] - 40.0) < 0.1,
+                "HostMetricsCollector.Downsample must aggregate PerCoreAvg");
+
+            // Check PerCorePercent in NetworkMetricsTracker.ParseExtendedMetric
+            var statsPayload = """
+                {
+                  "cpu_stats": {
+                    "cpu_usage": { "total_usage": 300000000, "percpu_usage": [200000000, 100000000] },
+                    "system_cpu_usage": 2000000000,
+                    "online_cpus": 2
+                  },
+                  "precpu_stats": {
+                    "cpu_usage": { "total_usage": 100000000, "percpu_usage": [100000000, 0] },
+                    "system_cpu_usage": 1000000000
+                  },
+                  "memory_stats": { "usage": 10485760, "limit": 104857600 }
+                }
+                """;
+            var parsedMetric = NetworkMetricsTracker.ParseExtendedMetric("cid-1", statsPayload);
+            Assert(parsedMetric?.PerCorePercent is { Count: 2 }
+                && Math.Abs(parsedMetric.PerCorePercent![0] - 20.0) < 0.1
+                && Math.Abs(parsedMetric.PerCorePercent![1] - 20.0) < 0.1,
+                "ParseExtendedMetric must compute PerCorePercent when percpu_usage is present");
+
+            // Check SqliteWalStore.QueryUpdateHistoryAsync fromUtc filter
+            await store58.AddUpdateHistoryAsync(new UpdateHistoryEntry
+            {
+                TargetKind = "stack",
+                TargetName = "old-stack",
+                EventKind = "check",
+                Success = true,
+                Outcome = "no_update",
+                Actor = ActorKind.Updater,
+                CreatedAt = DateTimeOffset.UtcNow.AddHours(-48)
+            });
+            await store58.AddUpdateHistoryAsync(new UpdateHistoryEntry
+            {
+                TargetKind = "stack",
+                TargetName = "recent-stack",
+                EventKind = "check",
+                Success = true,
+                Outcome = "no_update",
+                Actor = ActorKind.Updater,
+                CreatedAt = DateTimeOffset.UtcNow.AddHours(-1)
+            });
+            var last24 = await store58.QueryUpdateHistoryAsync(limit: 50, fromUtc: DateTimeOffset.UtcNow.AddHours(-24));
+            Assert(last24.Count == 1 && last24[0].TargetName == "recent-stack",
+                $"Expected only recent-stack in 24h update history query, got {last24.Count}");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("EHDM_SECRETS_DIR", prevSecretsDir);
+            Environment.SetEnvironmentVariable("EHDM_HOST_SECRETS_DIR", prevHostSecretsDir);
+            serverCts.Cancel();
+            dockerListener.Stop();
+            try { await serverTask.ConfigureAwait(false); } catch { }
+        }
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

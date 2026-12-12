@@ -4,7 +4,7 @@ title: Dashboard metrics & aggregation
 description: What the Dashboard shows, where each metric comes from, and how the server keeps the per-container stats fan-out cheap for the host and the browser.
 tags: [dashboard, metrics, docker, stats, api, performance]
 status: stable
-generated: { by: opencode/gemini-4-hydrogen, at: 2026-11-28T10:04:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-12T16:57:44Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -41,15 +41,17 @@ needs:[^program-cs]
 
 * The whole aggregate is cached server-side for 1 second, keyed by `hostId`; `fresh=1` bypasses
   the cache (used by the Refresh button and by `DashboardView` when the refresh interval is ≤ 5 s,
-  with an in-flight guard so slow hosts never stack overlapping requests). A poll or a second viewer
-  within the same second does not multiply the Docker work.
+  with an in-flight guard so slow hosts never stack overlapping requests). Alongside the dashboard call,
+  `DashboardView` fetches `GET /api/hosts/{id}/metrics` and `GET /api/hosts/{id}/metrics/history?range=15m`
+  to power the always-visible `HostCpuChartCard` (user-persisted `1 Chart | Per CPU` toggle using
+  `perCoreAvg` and live `perCore`).
 * The stats calls fan out through a `SemaphoreSlim` capped at **8 concurrent** requests, so a
   busy or remote host is never flooded; a single container's failure is skipped, not fatal.
-* Ports and sizes come from the single list call, not per-container requests; the port list is ordered by
-  **container port** so the column never reshuffles between refreshes.
-* The client polls on the interval chosen in the **Refresh** dropdown (Off / 1s / 5s / 10s / 30s / 1m / 5m / 10m / 30m; the default is persisted per view), and renders the charts
-  with the inline-SVG `Sparkline` and `TrafficChart` components (no charting library, no canvas).
-* Container rows link straight into `ContainerInspector` (and an inline Exec button for running containers); the **Vulnerability summary** lets admins pick a specific running container or run **Scan all** against `activeHost`; and the **Provenance event feed** supports actor filter pills (`All`/`WebUI`/`MCP`/`Updater`/`CLI`) plus free-text search.
+* Ports and sizes come from the single list call, not per-container requests; `DashboardAggregator.ReadPorts`
+  deduplicates `(PrivatePort, PublicPort, Protocol)` pairs (eliminating dual-stack IPv4/IPv6 duplicates) and
+  orders by **container port** so columns never reshuffle between refreshes.
+* The client polls on the interval chosen in the **Refresh** dropdown (Off / 1s / 5s / 10s / 30s / 1m / 5m / 10m / 30m; the default is persisted per view), organizes KPIs into a compact 6-tile grid plus a 1-line clickable platform summary strip, provides container search/state filtering and deduplicated ports, and renders `HostCpuChartCard` and container stats (`Charts | Counters | Processes` via `GET /api/containers/{id}/top`, with sticky mobile headers and `onLiveSample` header sync) using inline SVGs (`InteractiveChart` / `Sparkline` / `TrafficChart`).
+* Container rows link straight into `ContainerInspector` (and an inline Exec button for running containers); the **Vulnerability summary** lets admins pick a specific running container or run **Scan all** against `activeHost`.
 
 # Related
 

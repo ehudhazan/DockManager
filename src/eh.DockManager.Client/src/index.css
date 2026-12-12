@@ -269,6 +269,14 @@ kbd {
   }
 }
 
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 @layer components {
   .card {
     @apply rounded-xl border border-ink-700/75 bg-ink-850 transition-colors duration-150;

@@ -247,6 +247,28 @@ export function getPortalOpenMeta(app: {
   return { openHref, disabledTitle };
 }
 
+/** Computes maximum non-overlapping X-axis tick count from the plot container width in px. */
+export function computeResponsiveMaxTicks(widthPx: number): number {
+  if (!Number.isFinite(widthPx) || widthPx <= 0) return 3;
+  if (widthPx < 210) return 2;
+  if (widthPx < 340) return 3;
+  if (widthPx < 480) return 4;
+  return 5;
+}
+
+/** Deduplicates formatted port strings while preserving order. */
+export function dedupeStrings(items: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 /** Returns true when pointer movement exceeds the drag threshold (~4 px). */
 export function exceededDragThreshold(
   start: { x: number; y: number } | null,

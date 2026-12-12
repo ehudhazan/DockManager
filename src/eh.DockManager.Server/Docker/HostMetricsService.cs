@@ -137,7 +137,8 @@ public sealed record HostHistoryPoint(
     double? Load1Avg,
     double? NetRxBpsAvg, double? NetTxBpsAvg,
     double? DiskReadBpsAvg, double? DiskWriteBpsAvg,
-    double? PressureCpu10Avg, double? MaxTempAvg);
+    double? PressureCpu10Avg, double? MaxTempAvg,
+    IReadOnlyList<double>? PerCoreAvg = null);
 
 public interface IHostMetricsSource
 {
@@ -2038,6 +2039,31 @@ public sealed class HostMetricsCollector : BackgroundService
         var psis = slice.Where(s => s.Pressure?.CpuSome10 is not null).Select(s => s.Pressure!.CpuSome10!.Value).ToList();
         var temps = slice.Where(s => s.Sensors is { Count: > 0 }).Select(s => s.Sensors!.Max(x => x.ValueCelsius)).ToList();
 
+        double[]? perCoreAvg = null;
+        var perCoreSets = cpus.Where(c => c.PerCore is { Count: > 0 }).Select(c => c.PerCore).ToList();
+        if (perCoreSets.Count > 0)
+        {
+            var maxCores = perCoreSets.Max(pc => pc.Count);
+            if (maxCores > 0)
+            {
+                perCoreAvg = new double[maxCores];
+                for (var coreIdx = 0; coreIdx < maxCores; coreIdx++)
+                {
+                    double sum = 0;
+                    var count = 0;
+                    foreach (var pc in perCoreSets)
+                    {
+                        if (coreIdx < pc.Count)
+                        {
+                            sum += pc[coreIdx].Total;
+                            count++;
+                        }
+                    }
+                    perCoreAvg[coreIdx] = count > 0 ? Math.Round(sum / count, 1) : 0;
+                }
+            }
+        }
+
         return new HostHistoryPoint(
             ts,
             cpus.Count > 0 ? cpus.Min(c => c.Total) : null,
@@ -2055,7 +2081,8 @@ public sealed class HostMetricsCollector : BackgroundService
             disks.Count > 0 ? Math.Round(disks.Average(d => d.Sum(x => x.ReadBps)), 1) : null,
             disks.Count > 0 ? Math.Round(disks.Average(d => d.Sum(x => x.WriteBps)), 1) : null,
             psis.Count > 0 ? Math.Round(psis.Average(), 2) : null,
-            temps.Count > 0 ? Math.Round(temps.Average(), 1) : null);
+            temps.Count > 0 ? Math.Round(temps.Average(), 1) : null,
+            perCoreAvg);
     }
 
     private static (double Rx, double Tx) PrimaryNetRates(IReadOnlyList<HostNetworkSample> list)

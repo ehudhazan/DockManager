@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import {
   chartHoverIndex,
+  computeResponsiveMaxTicks,
   computeXAxisIndices,
   computeYAxisTicks,
+  dedupeStrings,
   formatAxisTimestamp,
   formatChartTimestamp,
   formatPullEvent,
@@ -113,6 +115,21 @@ test('formatAxisTimestamp formats short and multi-day spans', () => {
   const iso = '2026-12-01T12:34:56.000Z';
   assert.ok(formatAxisTimestamp(iso, 5 * 60 * 1000).length > 0);
   assert.ok(formatAxisTimestamp(iso, 3 * 24 * 3600 * 1000).includes(' '));
+});
+
+test('computeResponsiveMaxTicks scales tick count by plot width to avoid mobile collisions', () => {
+  assert.equal(computeResponsiveMaxTicks(160), 2);
+  assert.equal(computeResponsiveMaxTicks(240), 3);
+  assert.equal(computeResponsiveMaxTicks(400), 4);
+  assert.equal(computeResponsiveMaxTicks(600), 5);
+  assert.equal(computeResponsiveMaxTicks(0), 3);
+});
+
+test('dedupeStrings deduplicates dual-stack port labels preserving order', () => {
+  assert.deepEqual(
+    dedupeStrings(['80→80/tcp', '80→80/tcp', '443→443/tcp', '443→443/tcp', '8443→8443/tcp']),
+    ['80→80/tcp', '443→443/tcp', '8443→8443/tcp']
+  );
 });
 
 console.log(`utils.test.mjs: ${passed} checks passed`);

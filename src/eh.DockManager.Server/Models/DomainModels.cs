@@ -909,6 +909,13 @@ public sealed record VaultBindingSummaryDto(
     DateTimeOffset? LastSyncedAt,
     long? LastHostId);
 
+public sealed record VaultSecretUsageDto(
+    string StackName,
+    string ServiceName,
+    string ContainerName,
+    VaultDeliveryTier DeliveryTier,
+    bool Drifted);
+
 public sealed record VaultSecretSummaryDto(
     long Id,
     string Scope,
@@ -931,7 +938,8 @@ public sealed record VaultSecretSummaryDto(
     int DriftedBindingCount,
     bool IsExpired,
     bool IsExpiringSoon,
-    bool IsRotationDue);
+    bool IsRotationDue,
+    List<VaultSecretUsageDto>? UsedBy = null);
 
 public sealed record VaultSecretVersionDto(
     long Id,

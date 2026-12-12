@@ -246,6 +246,7 @@
     "GET /api/stacks/{name}/yaml-history": "Interactive browser Stack YAML change history timeline and diff inspector (excluded from MCP).",
     "POST /api/stacks/{name}/yaml-history/{id:long}/restore": "Interactive browser Stack YAML revision restore in Stacks editor (excluded from MCP; MCP uses save_stack).",
     "DELETE /api/stacks/{name}/yaml-history/{id:long}": "Stack YAML history item deletion is intentionally excluded from MCP by security policy (browser admin UI only).",
-    "DELETE /api/stacks/{name}/yaml-history": "Stack YAML history purge is intentionally excluded from MCP by security policy (browser admin UI with TOTP step-up)."
+    "DELETE /api/stacks/{name}/yaml-history": "Stack YAML history purge is intentionally excluded from MCP by security policy (browser admin UI with TOTP step-up).",
+    "GET /api/containers/{id}/top": "Read-only running container process snapshot for UI Processes panel (MCP agents use exec_command or get_container_stats)."
   }
 }

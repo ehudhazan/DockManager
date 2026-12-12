@@ -1213,7 +1213,7 @@ public sealed class SqliteWalStore
 
     public async Task<List<UpdateHistoryEntry>> QueryUpdateHistoryAsync(
         string? targetKind = null, string? targetName = null, string? eventKind = null,
-        int limit = 100, CancellationToken ct = default, string? filter = null)
+        int limit = 100, CancellationToken ct = default, string? filter = null, DateTimeOffset? fromUtc = null)
     {
         var clauses = new List<string>();
         var args = new List<(string, object?)>();
@@ -1231,6 +1231,11 @@ public sealed class SqliteWalStore
         {
             clauses.Add("LOWER(EventKind) = $ek");
             args.Add(("$ek", eventKind.Trim().ToLowerInvariant()));
+        }
+        if (fromUtc.HasValue)
+        {
+            clauses.Add("CreatedAt >= $from");
+            args.Add(("$from", Iso(fromUtc.Value)));
         }
         if (!string.IsNullOrWhiteSpace(filter))
         {

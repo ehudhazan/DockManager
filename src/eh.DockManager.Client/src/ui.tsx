@@ -5,6 +5,7 @@ import type { ReactElement, ReactNode, RefObject } from 'react';
 import { Icon, type IconName } from './icons';
 import {
   chartHoverIndex,
+  computeResponsiveMaxTicks,
   computeXAxisIndices,
   computeYAxisTicks,
   formatAxisTimestamp,
@@ -479,8 +480,23 @@ export function InteractiveChart({
 }) {
   const length = Math.max(0, ...series.map((s) => s.data.length));
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [plotWidth, setPlotWidth] = useState(300);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const tipRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      const w = el.clientWidth;
+      if (w > 0) setPlotWidth(w);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [length]);
 
   const activeIndex = hoverIndex !== null && length >= 2 ? Math.min(hoverIndex, length - 1) : null;
 
@@ -543,7 +559,7 @@ export function InteractiveChart({
   const fmtY = series[0]?.formatValue ?? ((v: number) => v.toFixed(1));
   const yTickCount = height >= 100 ? 5 : 3;
   const yTicks = axes ? computeYAxisTicks(min, max, yTickCount) : [];
-  const xIndices = axes ? computeXAxisIndices(length, 5) : [];
+  const xIndices = axes ? computeXAxisIndices(length, computeResponsiveMaxTicks(plotWidth)) : [];
   const firstMs = timestamps?.[0] ? new Date(timestamps[0]).getTime() : Number.NaN;
   const lastMs = timestamps?.[length - 1] ? new Date(timestamps[length - 1]).getTime() : Number.NaN;
   const spanMs = Number.isFinite(firstMs) && Number.isFinite(lastMs) ? Math.max(0, lastMs - firstMs) : 0;
@@ -876,7 +892,7 @@ export function Tabs<T extends string>({
       role="tablist"
       aria-orientation="horizontal"
       aria-label={ariaLabel}
-      className="flex max-w-full flex-wrap gap-1 rounded-xl border border-ink-700/80 bg-ink-900/75 p-1 shadow-inner sm:inline-flex"
+      className="flex max-w-full flex-nowrap gap-1 overflow-x-auto rounded-xl border border-ink-700/80 bg-ink-900/75 p-1 shadow-inner sm:inline-flex sm:flex-wrap"
     >
       {tabs.map((tab, index) => {
         const active = value === tab.key;
@@ -909,7 +925,7 @@ export function Tabs<T extends string>({
             onClick={() => onChange(tab.key)}
             onKeyDown={(event) => handleKeyDown(index, event)}
             className={classNames(
-              'inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 sm:px-3',
+              'inline-flex shrink-0 max-w-full items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 sm:px-3',
               active
                 ? 'bg-ink-800 text-fg-primary shadow-sm ring-1 ring-accent-soft/40'
                 : 'text-fg-muted hover:bg-ink-800/60 hover:text-fg-secondary'
@@ -1352,6 +1368,7 @@ export function RefreshControl({
   label?: string;
   presets?: readonly number[];
 }) {
+  const effectivePresets = presets.includes(value) ? presets : [...presets, value].sort((a, b) => a - b);
   const handleImmediateChange = (raw: string) => {
     const next = Number(raw);
     if (!Number.isNaN(next) && next !== value) onChange(next);
@@ -1367,7 +1384,7 @@ export function RefreshControl({
         onInput={(event) => handleImmediateChange(event.currentTarget.value)}
         onChange={(event) => handleImmediateChange(event.currentTarget.value)}
       >
-        {presets.map((seconds) => (
+        {effectivePresets.map((seconds) => (
           <option key={seconds} value={seconds}>{intervalLabel(seconds)}</option>
         ))}
       </select>

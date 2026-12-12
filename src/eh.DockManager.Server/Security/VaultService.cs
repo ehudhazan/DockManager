@@ -1095,6 +1095,69 @@ public sealed class VaultService
             SecretsDirHostMapped: _materializer.IsHostMapped);
     }
 
+    private async Task<Dictionary<(string Stack, string Service), string>> ResolveComposeContainerNamesAsync(CancellationToken ct)
+    {
+        var map = new Dictionary<(string Stack, string Service), string>();
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(2));
+            var client = await _docker.GetDefaultAsync(cts.Token).ConfigureAwait(false);
+            using var doc = await client.ListContainersAsync(all: true, cts.Token).ConfigureAwait(false);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return map;
+            foreach (var c in doc.RootElement.EnumerateArray())
+            {
+                if (!c.TryGetProperty("Labels", out var labels) || labels.ValueKind != JsonValueKind.Object) continue;
+                var stack = labels.TryGetProperty(EhConstants.ComposeProjectLabel, out var pEl) ? pEl.GetString() : null;
+                var svc = labels.TryGetProperty(EhConstants.ComposeServiceLabel, out var sEl) ? sEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(stack) || string.IsNullOrWhiteSpace(svc)) continue;
+
+                string? cname = null;
+                if (c.TryGetProperty("Names", out var names) && names.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var n in names.EnumerateArray())
+                    {
+                        var s = n.GetString()?.TrimStart('/');
+                        if (!string.IsNullOrWhiteSpace(s)) { cname = s; break; }
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(cname))
+                    map[(stack.Trim().ToLowerInvariant(), svc.Trim().ToLowerInvariant())] = cname;
+            }
+        }
+        catch
+        {
+            // Docker socket unavailable or offline during test/startup: fall back to default compose naming.
+        }
+        return map;
+    }
+
+    private static List<VaultSecretUsageDto> BuildUsageList(
+        IReadOnlyList<VaultBinding>? bindings,
+        int currentVersion,
+        IReadOnlyDictionary<(string Stack, string Service), string> containerMap)
+    {
+        if (bindings is null || bindings.Count == 0) return new List<VaultSecretUsageDto>();
+        return bindings
+            .GroupBy(b => (Stack: b.StackName.Trim().ToLowerInvariant(), Service: b.ServiceName.Trim().ToLowerInvariant()))
+            .Select(g =>
+            {
+                var first = g.First();
+                var containerName = containerMap.TryGetValue(g.Key, out var actual)
+                    ? actual
+                    : $"{first.StackName}-{first.ServiceName}";
+                return new VaultSecretUsageDto(
+                    first.StackName,
+                    first.ServiceName,
+                    containerName,
+                    first.DeliveryTier,
+                    g.Any(b => b.SyncedVersion < currentVersion));
+            })
+            .OrderBy(u => u.StackName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(u => u.ServiceName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     public async Task<List<VaultSecretSummaryDto>> ListSecretsAsync(
         string? scope = null,
         string? stackName = null,
@@ -1106,6 +1169,9 @@ public sealed class VaultService
         var secrets = await _store.GetVaultSecretsAsync(scope, stackName, ct).ConfigureAwait(false);
         var bindings = await _store.GetVaultBindingsAsync(ct: ct).ConfigureAwait(false);
         var allVersions = await _store.GetAllVaultSecretVersionsAsync(ct).ConfigureAwait(false);
+        var containerMap = bindings.Count > 0
+            ? await ResolveComposeContainerNamesAsync(ct).ConfigureAwait(false)
+            : new Dictionary<(string Stack, string Service), string>();
 
         var bindingsBySecret = bindings.GroupBy(b => b.SecretId).ToDictionary(g => g.Key, g => g.ToList());
         var currentVerBySecret = allVersions
@@ -1118,17 +1184,21 @@ public sealed class VaultService
         {
             if (kind.HasValue && s.Kind != kind.Value) continue;
             var tags = ParseTags(s.TagsJson);
+            bindingsBySecret.TryGetValue(s.Id, out var sb);
+            var usedBy = BuildUsageList(sb, s.CurrentVersion, containerMap);
             if (!string.IsNullOrWhiteSpace(query))
             {
                 var q = query.Trim();
                 var hit = s.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
                     || (s.Description?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)
                     || (s.StackName?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)
-                    || tags.Any(t => t.Contains(q, StringComparison.OrdinalIgnoreCase));
+                    || tags.Any(t => t.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    || usedBy.Any(u => u.StackName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        || u.ServiceName.Contains(q, StringComparison.OrdinalIgnoreCase)
+                        || u.ContainerName.Contains(q, StringComparison.OrdinalIgnoreCase));
                 if (!hit) continue;
             }
 
-            bindingsBySecret.TryGetValue(s.Id, out var sb);
             var bCount = sb?.Count ?? 0;
             var driftedCount = sb?.Count(b => b.SyncedVersion < s.CurrentVersion) ?? 0;
             var isExpired = s.ExpiresAt.HasValue && s.ExpiresAt.Value <= now;
@@ -1160,7 +1230,8 @@ public sealed class VaultService
                 s.CurrentVersion, shaPrefix, curVer?.ByteLength ?? 0,
                 s.ExpiresAt, s.RotationIntervalDays, s.LastRotatedAt, s.DefaultHook,
                 s.CreatedBy, s.CreatedAt, s.UpdatedAt,
-                bCount, driftedCount, isExpired, isExpiringSoon, isRotationDue));
+                bCount, driftedCount, isExpired, isExpiringSoon, isRotationDue,
+                usedBy));
         }
         return list;
     }
@@ -1172,6 +1243,10 @@ public sealed class VaultService
 
         var versions = await _store.GetVaultSecretVersionsAsync(id, ct).ConfigureAwait(false);
         var bindings = await _store.GetVaultBindingsAsync(secretId: id, ct: ct).ConfigureAwait(false);
+        var containerMap = bindings.Count > 0
+            ? await ResolveComposeContainerNamesAsync(ct).ConfigureAwait(false)
+            : new Dictionary<(string Stack, string Service), string>();
+        var usedBy = BuildUsageList(bindings, s.CurrentVersion, containerMap);
 
         var now = DateTimeOffset.UtcNow;
         var isExpired = s.ExpiresAt.HasValue && s.ExpiresAt.Value <= now;
@@ -1189,7 +1264,8 @@ public sealed class VaultService
             s.ExpiresAt, s.RotationIntervalDays, s.LastRotatedAt, s.DefaultHook,
             s.CreatedBy, s.CreatedAt, s.UpdatedAt,
             bindings.Count, bindings.Count(b => b.SyncedVersion < s.CurrentVersion),
-            isExpired, isExpiringSoon, isRotationDue);
+            isExpired, isExpiringSoon, isRotationDue,
+            usedBy);
 
         var verDtos = versions.Select(v => new VaultSecretVersionDto(
             v.Id, v.Version,
@@ -1886,15 +1962,90 @@ public sealed class VaultService
         return new VaultSyncResult(true, stackName, byService.Count, syncedBindings, hooksExecuted, warnings);
     }
 
+    private async Task<(bool CanReuse, string? BlockReason)> TryVerifySealedReuseAsync(
+        string stackName,
+        IReadOnlyList<VaultBinding> bindings,
+        bool isRemoteAgent,
+        CancellationToken ct)
+    {
+        if (isRemoteAgent)
+        {
+            return (false,
+                $"Vault is sealed. Remote agent secrets for stack '{stackName}' cannot be verified while sealed. Unseal the Vault first.");
+        }
+
+        if (!_hostMountsDiscovered)
+            await DiscoverHostMountMappingsAsync(ct).ConfigureAwait(false);
+
+        foreach (var group in bindings.GroupBy(b => b.ServiceName, StringComparer.OrdinalIgnoreCase))
+        {
+            var expectedFiles = new List<(string TargetFileName, string? CustomContainerPath)>();
+            var envBridge = new List<EnvBridgeMapping>();
+
+            foreach (var b in group)
+            {
+                if (b.DeliveryTier == VaultDeliveryTier.PullApi)
+                {
+                    return (false,
+                        $"Vault is sealed. Service '{stackName}/{group.Key}' uses Tier-2 pull API secrets and requires an unsealed Vault to start.");
+                }
+
+                var tp = b.TargetPath ?? string.Empty;
+                string fileName;
+                string? customPath = null;
+                if (tp.StartsWith("/run/secrets/", StringComparison.Ordinal))
+                {
+                    fileName = tp["/run/secrets/".Length..];
+                }
+                else if (tp.StartsWith('/'))
+                {
+                    fileName = Path.GetFileName(tp);
+                    if (string.IsNullOrWhiteSpace(fileName)) fileName = $"secret_{b.SecretId}";
+                    customPath = tp;
+                }
+                else
+                {
+                    fileName = tp;
+                }
+
+                expectedFiles.Add((fileName, customPath));
+                if (!string.IsNullOrWhiteSpace(b.EnvVarName))
+                    envBridge.Add(new EnvBridgeMapping(b.EnvVarName!, fileName));
+            }
+
+            if (_materializer.TryReuseExistingServiceMaterialization(stackName, group.Key, expectedFiles, envBridge) is null)
+            {
+                return (false,
+                    $"Vault is sealed and materialized secret files for '{stackName}/{group.Key}' are missing on disk (e.g. after reboot). Unseal the Vault to rematerialize secrets before starting.");
+            }
+        }
+
+        return (true, null);
+    }
+
     /// <summary>Ensures bound secrets for <paramref name="stackName"/> are materialized before container start/restart.</summary>
     public async Task EnsureStackMaterializedAsync(
-        string stackName, long? hostId, ActorKind actor, string? actorDetail, CancellationToken ct = default)
+        string stackName, long? hostId, ActorKind actor, string? actorDetail, CancellationToken ct = default,
+        string? serviceName = null, bool isRemoteAgent = false)
     {
         if (string.IsNullOrWhiteSpace(stackName)) return;
         var bindings = await _store.GetVaultBindingsAsync(stackName: stackName, ct: ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(serviceName))
+            bindings = bindings.Where(b => string.Equals(b.ServiceName, serviceName, StringComparison.OrdinalIgnoreCase)).ToList();
         if (bindings.Count == 0) return;
+
         if (_crypto.IsSealed)
-            throw new VaultSealedException($"Vault is sealed. Unseal the Vault before starting stack '{stackName}'.");
+        {
+            var (canReuse, reason) = await TryVerifySealedReuseAsync(stackName, bindings, isRemoteAgent, ct).ConfigureAwait(false);
+            if (canReuse)
+            {
+                _log.LogInformation(
+                    "Vault is sealed; reusing already-materialized local secrets for stack {Stack} ({Service}).",
+                    stackName, serviceName ?? "all-services");
+                return;
+            }
+            throw new VaultSealedException(reason ?? $"Vault is sealed. Unseal the Vault before starting stack '{stackName}'.");
+        }
 
         await SyncStackAsync(stackName, actor, actorDetail ?? "start-sync", hostId, runHooks: false, ct).ConfigureAwait(false);
     }
@@ -1945,7 +2096,10 @@ public sealed class VaultService
 
         if (string.IsNullOrWhiteSpace(stackName)) return;
 
-        await EnsureStackMaterializedAsync(stackName, hostId, actor, actorDetail ?? "container-start", ct).ConfigureAwait(false);
+        var isRemoteAgent = client.Host.Kind == DockerHostKind.AgentMtls;
+        await EnsureStackMaterializedAsync(
+            stackName, hostId, actor, actorDetail ?? "container-start", ct,
+            serviceName: serviceName, isRemoteAgent: isRemoteAgent).ConfigureAwait(false);
 
         if (!string.IsNullOrWhiteSpace(serviceName)
             && !string.IsNullOrWhiteSpace(mountedSecretsSource)

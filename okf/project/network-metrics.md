@@ -4,7 +4,7 @@ title: Network metrics & traffic history
 description: How DockManager samples container and host network traffic into a 24-hour ring buffer, the 1h/24h totals, drops, errors and TCP connection-reset counters it exposes, and the endpoints that serve them.
 tags: [network, metrics, docker, api, charts, monitoring]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-13T21:05:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-12T16:57:44Z }
 sources:
   - id: tracker
     resource: ../../src/eh.DockManager.Server/Docker/NetworkMetricsTracker.cs
@@ -45,7 +45,8 @@ shared by the dashboard aggregate, the per-container metrics endpoint and the tr
 
 | Group | Fields |
 |-------|--------|
-| CPU | `cpuPercent`, `cpuCores`, `cpuThrottledPeriods`, `cpuThrottledMs` |
+| CPU | `cpuPercent`, `cpuCores`, `perCorePercent` (populated when cgroup `percpu_usage` is exposed), `cpuThrottledPeriods`, `cpuThrottledMs` |
+| Host history (`HostHistoryPoint`) | `cpuMin`/`cpuAvg`/`cpuMax`, `cpuUserAvg`/`cpuSystemAvg`/`cpuIowaitAvg`/`cpuStealAvg`, `perCoreAvg` (aggregated per logical core across downsampled buckets), `memAvg`/`swapAvg`, `load1Avg`, `netRxBpsAvg`/`netTxBpsAvg`, `diskReadBpsAvg`/`diskWriteBpsAvg`, `pressureCpu10Avg`, `maxTempAvg` |
 | Memory | `memoryMb` (cgroup usage minus inactive file/cache), `memoryLimitMb`, `memoryPeakMb`, `memoryFailCount` |
 | Processes | `pidsCurrent`, `pidsLimit` |
 | Disk | `blockReadBytes`, `blockWriteBytes` (blkio `io_service_bytes_recursive`) |
@@ -71,9 +72,11 @@ restricted sandbox simply yields `null`/empty and the UI explains the absence ra
 | Method | Path | Returns |
 |--------|------|---------|
 | `GET` | `/api/system/network?hostId=` | `NetworkSummaryResponse`: 1h/24h in+out totals, packet/error/drop counters, `hostTcp`, `hostInterfaces`, `system` (host load/process/memory) and the sampled `history` |
-| `GET` | `/api/containers/{id}/metrics` | one-shot `ExtendedContainerMetric` (`stats`) plus the container's `ContainerNetworkHistory` (`network`) |
+| `GET` | `/api/containers/{id}/metrics` | one-shot `ExtendedContainerMetric` (`stats`, including optional `perCorePercent`) plus the container's `ContainerNetworkHistory` (`network`) |
 | `GET` | `/api/containers/{id}/network` | the container's network timeline only |
-| `GET` | `/api/containers/{id}/stats` (SSE) | every 2 s, the full `ParseExtendedMetric` sample (CPU %, cores, memory + peak, PIDs, block read/written, network bytes and packets), which the portal cards and the inspector turn into live rates |
+| `GET` | `/api/containers/{id}/top` | live `ContainerTopResult` (`titles`, `processes`, `running`, `note`) proxied from Docker `docker top` (`DockerSocketClient.TopContainerAsync`) |
+| `GET` | `/api/containers/{id}/stats` (SSE) | every 2 s, the full `ParseExtendedMetric` sample (CPU %, cores, optional `perCorePercent`, memory + peak, PIDs, block read/written, network bytes and packets), which portal cards, `ContainersView`, and the inspector turn into live rates |
+| `GET` | `/api/updates/history` | stack/container/self update history with optional `targetKind`, `targetName`, `eventKind`, `filter`, and `?from=<ISO8601>` date-window filtering (`SqliteWalStore.QueryUpdateHistoryAsync`) |
 
 The dashboard's `GET /api/system/dashboard` payload includes the same `network` summary for the selected
 host, so a single poll feeds the tiles, the container table and the traffic chart. See

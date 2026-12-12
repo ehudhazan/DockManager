@@ -402,6 +402,7 @@ export interface MetricSample {
   containerId: string;
   cpuPercent: number;
   cpuCores: number;
+  perCorePercent?: number[] | null;
   memoryMb: number;
   memoryLimitMb: number;
   memoryPeakMb: number | null;
@@ -663,6 +664,14 @@ export interface ExtendedContainerMetric {
   networkRxDropped: number;
   networkTxDropped: number;
   interfaces: NetworkInterfaceMetric[];
+  perCorePercent?: number[] | null;
+}
+
+export interface ContainerTopResult {
+  titles: string[];
+  processes: string[][];
+  running: boolean;
+  note?: string | null;
 }
 
 export interface ContainerMetricsResponse {
@@ -857,6 +866,7 @@ export interface HostHistoryPoint {
   netRxBpsAvg?: number | null; netTxBpsAvg?: number | null;
   diskReadBpsAvg?: number | null; diskWriteBpsAvg?: number | null;
   pressureCpu10Avg?: number | null; maxTempAvg?: number | null;
+  perCoreAvg?: number[] | null;
 }
 
 export interface HostAlertRules {
@@ -1290,6 +1300,14 @@ export interface VaultBindingSummary {
   lastHostId?: number | null;
 }
 
+export interface VaultSecretUsage {
+  stackName: string;
+  serviceName: string;
+  containerName: string;
+  deliveryTier: VaultDeliveryTier | string;
+  drifted: boolean;
+}
+
 export interface VaultSecretSummary {
   id: number;
   scope: 'global' | 'stack' | string;
@@ -1313,6 +1331,7 @@ export interface VaultSecretSummary {
   isExpired: boolean;
   isExpiringSoon: boolean;
   isRotationDue: boolean;
+  usedBy?: VaultSecretUsage[];
 }
 
 export interface VaultSecretVersion {

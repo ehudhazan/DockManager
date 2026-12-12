@@ -41,7 +41,8 @@ public sealed record ExtendedContainerMetric(
     long NetworkTxErrors,
     long NetworkRxDropped,
     long NetworkTxDropped,
-    IReadOnlyList<NetworkInterfaceMetric> Interfaces);
+    IReadOnlyList<NetworkInterfaceMetric> Interfaces,
+    IReadOnlyList<double>? PerCorePercent = null);
 
 /// <summary>One point on the traffic timeline.</summary>
 public sealed record NetworkHistoryPoint(
@@ -535,6 +536,7 @@ public sealed class NetworkMetricsTracker : BackgroundService
             int cores = 1;
             long throttledPeriods = 0;
             double throttledMs = 0;
+            double[]? perCorePercent = null;
             if (root.TryGetProperty("cpu_stats", out var cpu) && root.TryGetProperty("precpu_stats", out var pre)
                 && cpu.TryGetProperty("cpu_usage", out var cpuUsage)
                 && pre.TryGetProperty("cpu_usage", out var preUsage))
@@ -548,6 +550,24 @@ public sealed class NetworkMetricsTracker : BackgroundService
                     : (cpuUsage.TryGetProperty("percpu_usage", out var per) && per.ValueKind == JsonValueKind.Array
                         ? Math.Max(1, per.GetArrayLength()) : 1);
                 if (systemDelta > 0 && cpuDelta >= 0) cpuPercent = cpuDelta / systemDelta * cores * 100.0;
+                if (systemDelta > 0
+                    && cpuUsage.TryGetProperty("percpu_usage", out var curPer) && curPer.ValueKind == JsonValueKind.Array
+                    && preUsage.TryGetProperty("percpu_usage", out var prevPer) && prevPer.ValueKind == JsonValueKind.Array
+                    && curPer.GetArrayLength() > 0 && curPer.GetArrayLength() == prevPer.GetArrayLength())
+                {
+                    var n = curPer.GetArrayLength();
+                    perCorePercent = new double[n];
+                    var i = 0;
+                    var curEnum = curPer.EnumerateArray();
+                    var prevEnum = prevPer.EnumerateArray();
+                    while (curEnum.MoveNext() && prevEnum.MoveNext() && i < n)
+                    {
+                        var cv = curEnum.Current.ValueKind == JsonValueKind.Number ? curEnum.Current.GetDouble() : 0;
+                        var pv = prevEnum.Current.ValueKind == JsonValueKind.Number ? prevEnum.Current.GetDouble() : 0;
+                        var delta = Math.Max(0, cv - pv);
+                        perCorePercent[i++] = Math.Round(delta / systemDelta * n * 100.0, 2);
+                    }
+                }
                 if (cpu.TryGetProperty("throttling_data", out var td) && td.ValueKind == JsonValueKind.Object)
                 {
                     if (td.TryGetProperty("throttled_periods", out var tp) && tp.ValueKind == JsonValueKind.Number)
@@ -642,7 +662,8 @@ public sealed class NetworkMetricsTracker : BackgroundService
                 blkRead,
                 blkWrite,
                 rx, tx, rxPkt, txPkt, rxErr, txErr, rxDrop, txDrop,
-                interfaces);
+                interfaces,
+                perCorePercent);
         }
         catch
         {

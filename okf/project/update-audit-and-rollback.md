@@ -4,7 +4,7 @@ title: Update lifecycle, rollback retention, and self-explained audit logging
 description: How DockManager tracks exact update check, apply, rollback, and old-image deletion timestamps across Compose stacks and self-updates, retains rollback snapshots, and records self-explained searchable audit logs.
 tags: [updates, rollback, audit, logging, stacks, self-update, compliance]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-11T15:05:30Z }
+generated: { by: opencode/antigravity, at: 2026-12-25T13:46:00Z }
 sources:
   - id: domain-models
     resource: ../../src/eh.DockManager.Server/Models/DomainModels.cs
@@ -30,7 +30,11 @@ exact lifecycle metadata and append structured `UpdateHistoryEntry` records to S
 
 * **Check timestamp & finding:** `LastUpdateCheckAt` / `LastCheckedAt` (`CheckedAt` on each
   history row) and `LastUpdateFound` (`UpdateAvailable`) capture when a registry digest/version
-  check ran and whether a newer image existed.
+  check ran and whether a newer image existed. Stack image pulls parse OCI references via
+  `ComposeStackService.ParseImageReference` (supporting multi-segment registry paths such as
+  `lscr.io/linuxserver/duckdns:latest`, port-qualified registries, and `@sha256:` digests), and
+  `DockerSocketClient.PullImageAsync` retries transient `429 TooManyRequests` responses up to 3
+  attempts using `Retry-After` / body `retry-after:` backoff (clamped `250ms..10s`).
 * **Update & rollback timestamps:** `LastUpdatedAt` (`AppliedAt`) and `LastRollbackAt`
   (`RolledBackAt`) record exact UTC timestamps for image updates and 1-click rollbacks.
 * **Previous image identity & deletion audit:** `PreviousImageRef`, `PreviousImageId`,

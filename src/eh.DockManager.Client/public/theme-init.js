@@ -10,6 +10,6 @@
     root.classList.remove('dark', 'light');
     root.classList.add(eff);
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', eff === 'light' ? '#f8fafc' : '#090b10');
+    if (meta) meta.setAttribute('content', eff === 'light' ? '#f4f7fc' : '#060914');
   } catch (e) {}
 })();

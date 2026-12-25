@@ -1404,18 +1404,25 @@ public sealed class ComposeStackService
         return first.Contains('.') || first.Contains(':') ? first : "docker.io";
     }
 
+    /// <summary>Splits an OCI/Docker image reference into (fromImage, tag), handling registry ports, multi-segment paths, and @digest refs.</summary>
+    public static (string FromImage, string Tag) ParseImageReference(string image)
+    {
+        var trimmed = image.Trim();
+        if (trimmed.Contains('@', StringComparison.Ordinal))
+            return (trimmed, string.Empty);
+
+        var lastSlash = trimmed.LastIndexOf('/');
+        var lastColon = trimmed.LastIndexOf(':');
+        if (lastColon > lastSlash && lastColon < trimmed.Length - 1)
+            return (trimmed[..lastColon], trimmed[(lastColon + 1)..]);
+
+        return (trimmed, "latest");
+    }
+
     private async Task PullImageAsync(DockerSocketClient client, string image, Registry? registry,
         CancellationToken ct)
     {
-        var parts = image.Split('/', 2);
-        var last = parts[^1];
-        var tagIndex = last.LastIndexOf(':');
-        string fromImage = image, tag = "latest";
-        if (tagIndex > 0 && !last.Contains('/'))
-        {
-            tag = last[(tagIndex + 1)..];
-            fromImage = image[..image.LastIndexOf(':')];
-        }
+        var (fromImage, tag) = ParseImageReference(image);
         await using var stream = await client.PullImageAsync(fromImage, tag, registry, ct).ConfigureAwait(false);
         using var reader = new StreamReader(stream);
         while (!reader.EndOfStream)

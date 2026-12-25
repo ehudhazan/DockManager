@@ -50,7 +50,7 @@ test('PortalAppIcon renders an accessible link when openHref is present', () => 
   assert.ok(html.includes('rel="noopener noreferrer"'));
   assert.ok(html.includes('aria-label="Open Grafana"'));
   assert.ok(html.includes('focus-visible:ring-2'));
-  assert.ok(html.includes('h-9 w-9'));
+  assert.ok(html.includes('h-10 w-10'));
   assert.ok(html.includes('alt=""'));
 });
 

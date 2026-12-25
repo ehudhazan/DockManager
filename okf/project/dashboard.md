@@ -4,7 +4,7 @@ title: Dashboard metrics & aggregation
 description: What the Dashboard shows, where each metric comes from, and how the server keeps the per-container stats fan-out cheap for the host and the browser.
 tags: [dashboard, metrics, docker, stats, api, performance]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-12T16:57:44Z }
+generated: { by: opencode/antigravity, at: 2026-12-25T13:46:00Z }
 sources:
   - id: program-cs
     resource: ../../src/eh.DockManager.Server/Program.cs
@@ -41,10 +41,14 @@ needs:[^program-cs]
 
 * The whole aggregate is cached server-side for 1 second, keyed by `hostId`; `fresh=1` bypasses
   the cache (used by the Refresh button and by `DashboardView` when the refresh interval is ≤ 5 s,
-  with an in-flight guard so slow hosts never stack overlapping requests). Alongside the dashboard call,
-  `DashboardView` fetches `GET /api/hosts/{id}/metrics` and `GET /api/hosts/{id}/metrics/history?range=15m`
-  to power the always-visible `HostCpuChartCard` (user-persisted `1 Chart | Per CPU` toggle using
-  `perCoreAvg` and live `perCore`).
+  with an in-flight guard so slow hosts never stack overlapping requests). Inside `DashboardAggregator`,
+  `/info`, `/containers/json?all=1&size=1`, and a 30-second-cached `/system/df` run in parallel, and
+  when `fresh=false` warm per-container metrics (< 20 s old) are reused directly from
+  `NetworkMetricsTracker` (falling back to Docker `/stats` only for missing/stale containers and
+  feeding fetched metrics back into the tracker). On the client, both `DashboardView` and
+  `MonitorView` fetch `GET /api/hosts/{id}/metrics` and `GET /api/hosts/{id}/metrics/history`
+  independently of `GET /api/system/dashboard` so host CPU/memory/network charts render immediately
+  without waiting for the container aggregate.
 * The stats calls fan out through a `SemaphoreSlim` capped at **8 concurrent** requests, so a
   busy or remote host is never flooded; a single container's failure is skipped, not fatal.
 * Ports and sizes come from the single list call, not per-container requests; `DashboardAggregator.ReadPorts`

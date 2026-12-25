@@ -29,7 +29,7 @@ export function applyThemeToDom(mode: ThemeMode): EffectiveTheme {
     root.classList.remove('dark', 'light');
     root.classList.add(effective);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', effective === 'light' ? '#f8fafc' : '#090b10');
+    if (meta) meta.setAttribute('content', effective === 'light' ? '#f4f7fc' : '#060914');
   }
   return effective;
 }

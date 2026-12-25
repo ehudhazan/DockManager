@@ -1005,12 +1005,12 @@ function Sidebar({
   return (
     <aside
       className={classNames(
-        'dm-sidebar sticky top-0 hidden h-[100dvh] shrink-0 flex-col border-r border-ink-800 bg-ink-900/90 p-3 transition-[width] duration-150 md:flex',
+        'dm-sidebar glass-chrome sticky top-0 hidden h-[100dvh] shrink-0 flex-col border-r p-3 transition-[width] duration-150 md:flex',
         collapsed ? 'w-16 items-center px-2' : 'w-60'
       )}
     >
-      <div className={classNames('mb-4 flex items-center gap-2', collapsed ? 'flex-col' : 'px-1')}>
-        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-ink-700/80 bg-ink-850 text-accent shadow-sm">
+      <div className={classNames('mb-4 flex items-center gap-2.5', collapsed ? 'flex-col' : 'px-1')}>
+        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-sky-400/30 bg-gradient-to-br from-sky-500/25 via-indigo-500/20 to-violet-500/25 text-accent shadow-[0_0_16px_rgba(56,189,248,0.2)]">
           <Icon name="box" className="h-5 w-5" />
         </span>
         {!collapsed && (
@@ -1047,9 +1047,9 @@ function Sidebar({
                   aria-current={view === item.key ? 'page' : undefined}
                   title={collapsed ? item.label : undefined}
                   className={classNames(
-                    'flex items-center rounded-lg py-2 text-sm transition-colors duration-150',
+                    'flex items-center rounded-xl border border-transparent py-2 text-sm transition-all duration-150',
                     collapsed ? 'justify-center px-2' : 'gap-3 px-3',
-                    view === item.key ? 'dm-nav-active font-medium text-fg-primary' : 'text-fg-muted hover:bg-ink-800/70 hover:text-fg-primary'
+                    view === item.key ? 'dm-nav-active font-medium text-fg-primary' : 'text-fg-muted hover:bg-ink-800/55 hover:text-fg-primary'
                   )}
                 >
                   <Icon name={item.icon} className="h-4 w-4 shrink-0" />
@@ -1176,8 +1176,8 @@ function TopBar({
   }, [menuOpen]);
 
   return (
-    <header className="sticky top-0 z-30 flex h-[52px] items-center gap-2 border-b border-ink-800 bg-ink-900/95 px-3 backdrop-blur sm:px-5">
-      <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-ink-700 bg-ink-850 text-accent md:hidden">
+    <header className="glass-chrome sticky top-0 z-30 flex h-[54px] items-center gap-2 border-b px-3 sm:px-5">
+      <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-400/30 bg-gradient-to-br from-sky-500/25 to-violet-500/25 text-accent shadow-[0_0_12px_rgba(56,189,248,0.18)] md:hidden">
         <Icon name="box" className="h-4 w-4" />
       </span>
       <div className="min-w-0 flex-1 md:hidden">
@@ -1244,12 +1244,12 @@ function TopBar({
 
         <button
           type="button"
-          className="btn-ghost border-accent-soft/35 bg-accent-muted/20 px-2 py-1 text-xs text-accent lg:px-2.5"
+          className="btn-ghost border-violet-400/30 bg-gradient-to-r from-sky-500/15 to-violet-500/15 px-2.5 py-1 text-xs text-sky-200 hover:border-sky-400/50 lg:px-3"
           onClick={onOpenAi}
           title="Contextual AI Assistant (Ctrl/⌘+J)"
           aria-label="Open AI Assistant"
         >
-          <Icon name="bot" className="h-4 w-4" />
+          <Icon name="bot" className="h-4 w-4 text-accent" />
           <span className="hidden lg:inline">Ask AI</span>
         </button>
 
@@ -1410,24 +1410,37 @@ function BottomNav({
   const primary = PRIMARY_MOBILE.map((key) => nav.find((item) => item.key === key)).filter(Boolean) as NavItem[];
   return (
     <>
-      <nav aria-label="Mobile navigation" className="fixed inset-x-0 bottom-0 z-40 flex border-t border-ink-800 bg-ink-900/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
-        {primary.map((item) => (
-          <button
-            key={item.key}
-            type="button"
-            onClick={() => setView(item.key)}
-            aria-current={view === item.key ? 'page' : undefined}
-            className={classNames('flex min-h-[56px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[10px]', view === item.key ? 'text-accent' : 'text-fg-muted')}
-          >
-            <Icon name={item.icon} className="h-5 w-5" />
-            <span className="max-w-full truncate">{item.key === 'portal' ? 'Portal' : item.label}</span>
-          </button>
-        ))}
+      <nav aria-label="Mobile navigation" className="glass-chrome fixed inset-x-2.5 bottom-2 z-40 flex items-center gap-1 rounded-2xl border p-1 shadow-[0_12px_32px_rgba(2,6,23,0.55)] pb-[calc(0.25rem+env(safe-area-inset-bottom))] md:hidden">
+        {primary.map((item) => {
+          const active = view === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setView(item.key)}
+              aria-current={active ? 'page' : undefined}
+              className={classNames(
+                'flex min-h-[48px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[10px] font-medium transition-all',
+                active
+                  ? 'bg-gradient-to-b from-sky-500/20 to-violet-500/15 text-accent shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+                  : 'text-fg-muted hover:text-fg-primary'
+              )}
+            >
+              <Icon name={item.icon} className="h-5 w-5" />
+              <span className="max-w-full truncate">{item.key === 'portal' ? 'Portal' : item.label}</span>
+            </button>
+          );
+        })}
         <button
           type="button"
           onClick={() => setMoreOpen(true)}
           aria-expanded={moreOpen}
-          className={classNames('flex min-h-[56px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[10px]', primary.some((p) => p.key === view) ? 'text-fg-muted' : 'text-accent')}
+          className={classNames(
+            'flex min-h-[48px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[10px] font-medium transition-all',
+            primary.some((p) => p.key === view)
+              ? 'text-fg-muted hover:text-fg-primary'
+              : 'bg-gradient-to-b from-sky-500/20 to-violet-500/15 text-accent shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+          )}
         >
           <Icon name="moreHorizontal" className="h-5 w-5" />
           More
@@ -1892,7 +1905,7 @@ function LoginView({ onAuthenticated, notify }: { onAuthenticated: () => void; n
   };
 
   return (
-    <div className="flex min-h-[100dvh] items-center justify-center bg-ink-950 p-4">
+    <div className="flex min-h-[100dvh] items-center justify-center p-4">
       <div className="grid w-full max-w-4xl gap-6 lg:grid-cols-2">
         <form onSubmit={submit} className="card w-full space-y-4 p-6">
           <div className="flex items-center gap-2.5">
@@ -2051,6 +2064,7 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   const [logsApp, setLogsApp] = useState<PortalApp | null>(null);
   const [collapsedGroups, setCollapsedGroups] = usePersistentState<string[]>('ehdm.portal.collapsedGroups', []);
   const [controlsOpen, setControlsOpen] = usePersistentState<boolean>('ehdm.portal.controlsOpen', false);
+  const [portalLayout, setPortalLayout] = usePersistentState<'bento' | 'list'>('ehdm.portal.layout', 'bento');
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.portal', 30);
 
   const load = useCallback(() => {
@@ -2180,6 +2194,32 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
                   Filtered
                 </span>
               )}
+              <div className="ml-auto inline-flex rounded-xl border border-ink-700/75 bg-ink-900/60 p-0.5 text-[11px]" role="group" aria-label="Portal layout">
+                <button
+                  type="button"
+                  aria-pressed={portalLayout === 'bento'}
+                  onClick={() => setPortalLayout('bento')}
+                  className={classNames(
+                    'rounded-lg px-2 py-1 font-medium transition-colors',
+                    portalLayout === 'bento' ? 'bg-accent/20 text-accent' : 'text-fg-muted hover:text-fg-primary'
+                  )}
+                  title="Bento grid view"
+                >
+                  Grid
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={portalLayout === 'list'}
+                  onClick={() => setPortalLayout('list')}
+                  className={classNames(
+                    'rounded-lg px-2 py-1 font-medium transition-colors',
+                    portalLayout === 'list' ? 'bg-accent/20 text-accent' : 'text-fg-muted hover:text-fg-primary'
+                  )}
+                  title="Horizontal list view"
+                >
+                  List
+                </button>
+              </div>
             </div>
             {controlsOpen && (
               <p className="mt-1 text-xs text-slate-400 sm:text-sm">
@@ -2285,11 +2325,12 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
               </span>
             </button>
             {!isCollapsed && (
-              <div className="flex flex-col gap-2.5">
+              <div className={portalLayout === 'bento' ? 'grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3' : 'flex flex-col gap-2.5'}>
                 {apps.map((app, index) => (
                   <PortalCard
                     key={app.id}
                     app={app}
+                    layout={portalLayout}
                     live={liveMetrics}
                     refreshSeconds={refresh}
                     canEdit={isAdmin}
@@ -2392,10 +2433,11 @@ function useStatsStream(
       source.onmessage = (event) => {
         if (disposed) return;
         try {
-          const sample = JSON.parse(event.data) as MetricSample & { error?: string };
+          const sample = JSON.parse(event.data) as MetricSample & { error?: string; cached?: boolean };
           if (sample.error) return;
           onSampleRef.current(sample);
-          closeActive();
+          // Accept all cached history burst frames first, then close after the first live frame.
+          if (!sample.cached) closeActive();
         } catch {
           /* ignore malformed frames */
         }
@@ -2410,8 +2452,12 @@ function useStatsStream(
       source.onmessage = (event) => {
         if (disposed) return;
         try {
-          const sample = JSON.parse(event.data) as MetricSample & { error?: string };
+          const sample = JSON.parse(event.data) as MetricSample & { error?: string; cached?: boolean };
           if (sample.error) return;
+          if (sample.cached) {
+            onSampleRef.current(sample);
+            return;
+          }
           const now = Date.now();
           if (lastEmitAt === 0 || now - lastEmitAt >= refreshSeconds * 1000) {
             lastEmitAt = now;
@@ -2444,10 +2490,16 @@ function ContainerLiveMiniCharts({ id, hostId, refreshSeconds = 5 }: { id: strin
 
   useEffect(() => {
     prevSampleRef.current = null;
+    setCpu([]);
+    setRam([]);
+    setNetIn([]);
+    setNetOut([]);
+    setTimestamps([]);
   }, [id, hostId]);
 
   useStatsStream(id, hostId, refreshSeconds, (sample) => {
     const prev = prevSampleRef.current;
+    if (prev && prev.timestamp === sample.timestamp) return;
     prevSampleRef.current = sample;
     const seconds = prev
       ? Math.max(1, (new Date(sample.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 1000)
@@ -2642,6 +2694,7 @@ function PortalProxyLogsModal({
 
 function PortalCard({
   app,
+  layout = 'bento',
   live,
   refreshSeconds = 30,
   canEdit,
@@ -2661,6 +2714,7 @@ function PortalCard({
   onMoveDown
 }: {
   app: PortalApp;
+  layout?: 'bento' | 'list';
   live: boolean;
   refreshSeconds?: number;
   canEdit: boolean;
@@ -2721,19 +2775,23 @@ function PortalCard({
       onDragLeave={canEdit ? () => setDragOver(false) : undefined}
       onDrop={canEdit ? (e) => { e.preventDefault(); setDragOver(false); onDropOn?.(); } : undefined}
       className={classNames(
-        'card group flex flex-col gap-3 p-3.5 outline outline-1 transition-colors',
-        dragOver ? 'outline-accent' : 'outline-transparent hover:outline-accent-soft/40',
+        'card group flex flex-col gap-3 p-4 outline outline-1 transition-all',
+        dragOver ? 'outline-accent shadow-[0_0_24px_rgba(56,189,248,0.22)]' : 'outline-transparent hover:border-accent/40 hover:outline-accent/30',
         app.hidden && 'opacity-60',
         dragging && 'opacity-40'
       )}
     >
       <div className={classNames(
-        'flex flex-wrap items-center gap-3 xl:grid xl:items-center xl:gap-3',
-        canEdit
-          ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_18.5rem]'
-          : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_5rem]'
+        layout === 'bento'
+          ? 'flex flex-col gap-3'
+          : classNames(
+              'flex flex-wrap items-center gap-3 xl:grid xl:items-center xl:gap-3',
+              canEdit
+                ? 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_18.5rem]'
+                : 'xl:grid-cols-[minmax(10rem,1fr)_8.5rem_16.5rem_5rem]'
+            )
       )}>
-        <div className="flex min-w-0 flex-1 basis-[10rem] items-center gap-3 xl:basis-auto">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
           <PortalAppIcon
             name={app.name}
             iconSrc={iconSrc}
@@ -2761,32 +2819,43 @@ function PortalCard({
                 name="chevronDown"
                 className={classNames('h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform', moreOpen && 'rotate-180')}
               />
-              <span className="truncate text-sm font-semibold group-hover:text-accent">{app.name}</span>
+              <span className="truncate text-sm font-semibold text-fg-primary group-hover:text-accent">{app.name}</span>
             </div>
-            <div className="truncate text-[11px] text-slate-400">{app.url ?? app.subdomain}</div>
+            <div className="truncate text-[11px] text-fg-muted">{app.url ?? app.subdomain}</div>
           </button>
         </div>
 
         <div className="flex flex-wrap items-center justify-start gap-1.5">
           {stateBadge && <StatusPill status={stateBadge} />}
           {app.autoscale !== 'None' && (
-            <span className="badge border border-cyan-800/60 bg-cyan-950/60 text-cyan-300" title="Stops when idle and wakes on first request">
+            <span className="badge border border-cyan-400/30 bg-cyan-500/15 text-cyan-200" title="Stops when idle and wakes on first request">
               <Icon name="power" className="h-3 w-3" /> scale-0
             </span>
           )}
           {app.hidden && (
-            <span className="badge border border-ink-700 bg-ink-800 text-slate-400" title="Hidden from the portal list (still reachable by URL)">
+            <span className="badge border border-ink-700 bg-ink-800/70 text-fg-muted" title="Hidden from the portal list (still reachable by URL)">
               hidden
             </span>
           )}
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
         </div>
 
-        <div className="order-last w-full xl:order-none xl:w-[16.5rem] xl:shrink-0 xl:justify-self-center">
-          {live && app.containerName && <ContainerLiveMiniCharts id={app.containerName} refreshSeconds={refreshSeconds} />}
-        </div>
+        {live && app.containerName && (
+          <div className={classNames(
+            layout === 'bento'
+              ? 'w-full rounded-xl border border-ink-700/50 bg-ink-950/40 px-2.5 py-2'
+              : 'order-last w-full xl:order-none xl:w-[16.5rem] xl:shrink-0 xl:justify-self-center'
+          )}>
+            <ContainerLiveMiniCharts id={app.containerName} refreshSeconds={refreshSeconds} />
+          </div>
+        )}
 
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-1 xl:ml-0 xl:w-full xl:flex-wrap xl:justify-start">
+        <div className={classNames(
+          'flex flex-wrap items-center gap-1',
+          layout === 'bento'
+            ? 'mt-auto border-t border-ink-700/45 pt-2.5'
+            : 'ml-auto justify-end xl:ml-0 xl:w-full xl:flex-wrap xl:justify-start'
+        )}>
           {openHref ? (
             <a
               href={openHref}
@@ -3498,21 +3567,27 @@ function HostCpuChartCard({
         </div>
       }
     >
-      {!compact && cpu && (
-        <div className="mb-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <DonutGauge
-            value={cpu.total}
-            label="Total CPU"
-            sublabel={`${cpu.logicalCores} logical · ${cpu.physicalCores} physical`}
-            color={warnPercent && cpu.total >= warnPercent ? '#fbbf24' : '#38bdf8'}
-          />
-          {mem && (
+      {cpu && (
+        <div className={classNames('mb-3 grid gap-3 sm:grid-cols-2', !compact && 'lg:grid-cols-3')}>
+          <div className="rounded-xl border border-ink-700/50 bg-ink-950/35 p-3">
             <DonutGauge
-              value={mem.usedPercent}
-              label="Memory Used"
-              sublabel={`${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}`}
-              color="#34d399"
+              value={cpu.total}
+              label="Total CPU"
+              sublabel={`${cpu.logicalCores} logical · ${cpu.physicalCores} physical`}
+              color={warnPercent && cpu.total >= warnPercent ? '#fbbf24' : '#38bdf8'}
+              size={compact ? 64 : 76}
             />
+          </div>
+          {mem && (
+            <div className="rounded-xl border border-ink-700/50 bg-ink-950/35 p-3">
+              <DonutGauge
+                value={mem.usedPercent}
+                label="Memory Used"
+                sublabel={`${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}`}
+                color="#34d399"
+                size={compact ? 64 : 76}
+              />
+            </div>
           )}
         </div>
       )}
@@ -3660,19 +3735,14 @@ function DashboardView({
     (fresh = false, force = false) => {
       api.systemInfo().then(setInfo).catch(() => undefined);
       if (!isAdmin) return;
+      // Load host metrics & 15m CPU history immediately without waiting for the heavier dashboard aggregate.
+      api.hostMetrics(hostId).then((m) => setHostSample(m.sample)).catch(() => undefined);
+      api.hostHistory(hostId, '15m').then((h) => setHostHistory(h.points ?? [])).catch(() => undefined);
       if (!force && inFlight.current) return;
       inFlight.current = true;
-      Promise.allSettled([
-        api.dashboard(activeHost, fresh),
-        api.hostMetrics(hostId),
-        api.hostHistory(hostId, '15m')
-      ])
-        .then(([dashRes, metricsRes, histRes]) => {
-          if (dashRes.status === 'fulfilled') setData(dashRes.value);
-          else notify((dashRes.reason as Error).message, 'error');
-          if (metricsRes.status === 'fulfilled') setHostSample(metricsRes.value.sample);
-          if (histRes.status === 'fulfilled') setHostHistory(histRes.value.points ?? []);
-        })
+      api.dashboard(activeHost, fresh)
+        .then(setData)
+        .catch((err) => notify((err as Error).message, 'error'))
         .finally(() => { inFlight.current = false; });
     },
     [activeHost, hostId, isAdmin, notify]
@@ -4555,17 +4625,22 @@ function MonitorView({
   const [error, setError] = useState<string | null>(null);
 
   const loadSnapshot = useCallback(async () => {
+    // Hydrate host metrics, chart history, and network summary immediately without blocking on api.dashboard().
+    api.network(activeHost).then(setNetSummary).catch(() => undefined);
+    api.dashboard(activeHost, false)
+      .then((dash) => {
+        if (dash?.containers) setContainers(dash.containers);
+        if (dash?.network) setNetSummary(dash.network);
+      })
+      .catch(() => undefined);
     try {
-      const [m, h, dash] = await Promise.all([
+      const [m, h] = await Promise.all([
         api.hostMetrics(hostId),
-        api.hostHistory(hostId, range),
-        api.dashboard(activeHost, false).catch(() => null)
+        api.hostHistory(hostId, range)
       ]);
       setSample(m.sample);
       setAlerts(m.alerts ?? []);
       setHistory(h.points ?? []);
-      if (dash?.containers) setContainers(dash.containers);
-      if (dash?.network) setNetSummary(dash.network);
       setError(null);
     } catch (e) {
       setError((e as Error).message);
@@ -6169,16 +6244,22 @@ function StacksView({
         }
       />
 
-      <div className="grid gap-4 lg:h-[calc(100dvh-11.5rem)] lg:grid-cols-[280px_1fr]">
-        <div className={classNames('card divide-y divide-ink-800/70 p-0 lg:h-full lg:overflow-y-auto', selected && 'hidden lg:block')}>
+      <div className="grid gap-4 lg:h-[calc(100dvh-11.5rem)] lg:grid-cols-[290px_1fr]">
+        <div className={classNames('card space-y-2 p-2.5 lg:h-full lg:overflow-y-auto', selected && 'hidden lg:block')}>
           {stacks.map((stack) => {
             const stateMeta = stackStateMeta(stack.state);
+            const active = selected === stack.name;
             return (
               <button
                 key={stack.name}
                 type="button"
                 onClick={() => requestOpen(stack.name)}
-                className={classNames('w-full px-3 py-2.5 text-left text-sm transition-colors', selected === stack.name ? 'bg-accent-muted/40' : 'hover:bg-ink-800/60')}
+                className={classNames(
+                  'w-full rounded-xl border px-3 py-2.5 text-left text-sm transition-all',
+                  active
+                    ? 'border-accent/45 bg-gradient-to-r from-sky-500/18 to-violet-500/12 shadow-[0_0_16px_rgba(56,189,248,0.12)]'
+                    : 'border-ink-700/45 bg-ink-950/30 hover:border-ink-600/80 hover:bg-ink-800/45'
+                )}
               >
                 <div className="flex items-center gap-2">
                   <Icon name="layers" className="h-4 w-4 shrink-0 text-slate-400" />
@@ -6243,7 +6324,7 @@ function StacksView({
 
         <div className={classNames('min-w-0 space-y-4 lg:h-full lg:overflow-y-auto lg:pr-1', !selected && 'hidden lg:block')}>
           {selected && (
-            <div className="sticky top-[52px] z-20 flex items-center gap-2 rounded-xl border border-ink-800 bg-ink-900/95 px-2.5 py-2 backdrop-blur lg:hidden">
+            <div className="glass-chrome sticky top-[54px] z-20 flex items-center gap-2 rounded-2xl border px-2.5 py-2 shadow-lg lg:hidden">
               <button
                 type="button"
                 className="btn-ghost shrink-0 px-2.5 py-1 text-xs"
@@ -7381,7 +7462,9 @@ function StackStatsPanel({
       <div className="mt-3 text-[11px] text-slate-400">
         Auto-update {stats.autoUpdate.enabled ? 'enabled' : 'disabled'} · {intervalHuman(stats.autoUpdate.intervalMinutes)} ·
         {' '}{formatNumber(stats.autoUpdate.updateCount)} updates · {formatNumber(stats.autoUpdate.rollbackCount)} rollbacks
-        {stats.autoUpdate.lastError && <span className="ml-1 text-amber-300">last error: {stats.autoUpdate.lastError}</span>}
+        {stats.autoUpdate.lastError && (
+          <div className="mt-1 break-words text-amber-300">Last error: {stats.autoUpdate.lastError}</div>
+        )}
       </div>
     </div>
   );
@@ -8646,6 +8729,7 @@ function ContainerStatsPanel({
 
   useStatsStream(id, hostId, refreshSeconds, (sample) => {
     const prev = previous.current;
+    if (prev && prev.timestamp === sample.timestamp) return;
     previous.current = sample;
     onLiveSampleRef.current?.(sample);
     setLatestSample(sample);

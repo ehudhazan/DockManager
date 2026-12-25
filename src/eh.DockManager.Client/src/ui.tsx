@@ -81,7 +81,7 @@ function statusTone(status: string): string {
 export function StatusPill({ status, dot = true }: { status: string; dot?: boolean }) {
   return (
     <span className={classNames('badge shrink-0 whitespace-nowrap border normal-case tracking-normal', statusTone(status))}>
-      {dot && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />}
+      {dot && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current shadow-[0_0_6px_currentColor]" />}
       {status}
     </span>
   );
@@ -279,9 +279,9 @@ export function PageHeader({
   actions?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-start gap-3 border-b border-ink-800/80 pb-3.5">
+    <div className="flex flex-wrap items-start gap-3 border-b border-ink-800/60 pb-3.5">
       {icon && (
-        <span className="mt-0.5 hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-ink-700/80 bg-ink-900 text-accent sm:inline-flex">
+        <span className="mt-0.5 hidden h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-accent/25 bg-gradient-to-br from-sky-500/20 via-indigo-500/15 to-violet-500/20 text-accent shadow-[0_4px_16px_rgba(56,189,248,0.16)] sm:inline-flex">
           <Icon name={icon} className="h-4 w-4" />
         </span>
       )}
@@ -362,11 +362,11 @@ export function StatTile({
   compact?: boolean;
 }) {
   const tones: Record<string, string> = {
-    accent: 'text-accent border-accent-soft/25 bg-accent/10',
-    ok: 'text-emerald-300 border-emerald-700/35 bg-emerald-500/10',
-    warn: 'text-amber-300 border-amber-700/35 bg-amber-500/10',
-    bad: 'text-red-300 border-red-700/35 bg-red-500/10',
-    violet: 'text-violet-300 border-violet-700/35 bg-violet-500/10'
+    accent: 'text-sky-300 border-sky-400/30 bg-gradient-to-br from-sky-500/20 to-indigo-500/20 shadow-[0_0_12px_rgba(56,189,248,0.18)]',
+    ok: 'text-emerald-300 border-emerald-400/30 bg-gradient-to-br from-emerald-500/20 to-teal-500/20 shadow-[0_0_12px_rgba(16,185,129,0.18)]',
+    warn: 'text-amber-300 border-amber-400/30 bg-gradient-to-br from-amber-500/20 to-orange-500/20 shadow-[0_0_12px_rgba(245,158,11,0.18)]',
+    bad: 'text-red-300 border-red-400/30 bg-gradient-to-br from-red-500/20 to-rose-500/20 shadow-[0_0_12px_rgba(239,68,68,0.18)]',
+    violet: 'text-violet-300 border-violet-400/30 bg-gradient-to-br from-violet-500/20 to-indigo-500/20 shadow-[0_0_12px_rgba(139,92,246,0.2)]'
   };
   const interactive = Boolean(onClick);
   const hintTitle = typeof hint === 'string' ? hint : undefined;
@@ -413,8 +413,8 @@ export function StatTile({
           onClick={onClick}
           aria-pressed={active}
           className={classNames(
-            'card dense-stat group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-colors hover:border-ink-600 hover:bg-ink-850 hover:outline-accent-soft/45 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
-            active && 'border-accent-soft/75 bg-accent-muted/20 ring-1 ring-accent/50'
+            'card dense-stat group flex h-full w-full min-w-0 flex-col justify-between text-left outline outline-1 outline-transparent transition-all hover:border-accent/40 hover:outline-accent/35 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/70',
+            active && 'border-accent/60 bg-accent-muted/25 ring-1 ring-accent/50 shadow-[0_0_20px_rgba(56,189,248,0.18)]'
           )}
         >
           {body}
@@ -794,8 +794,8 @@ export function DonutGauge({
   return (
     <div className="flex items-center gap-3">
       <div className="relative shrink-0" style={{ width: size, height: size }}>
-        <svg viewBox="0 0 76 76" className="h-full w-full -rotate-90">
-          <circle cx="38" cy="38" r={radius} fill="none" stroke="rgb(var(--ink-700))" strokeWidth="7" />
+        <svg viewBox="0 0 76 76" className="h-full w-full -rotate-90 overflow-visible">
+          <circle cx="38" cy="38" r={radius} fill="none" stroke="rgb(var(--ink-700) / 0.55)" strokeWidth="7" />
           <circle
             cx="38"
             cy="38"
@@ -806,10 +806,11 @@ export function DonutGauge({
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={offset}
+            style={{ filter: `drop-shadow(0 0 6px ${color})` }}
             className="transition-[stroke-dashoffset] duration-300"
           />
         </svg>
-        <div className="absolute inset-0 flex items-center justify-center text-xs font-semibold tabular-nums">
+        <div className="absolute inset-0 flex items-center justify-center text-xs font-bold tabular-nums text-fg-primary">
           {Math.round(pct)}%
         </div>
       </div>
@@ -1798,6 +1799,21 @@ export function NetworkPair({ rx, tx, separator = ' · ' }: { rx: string; tx: st
   );
 }
 
+const APP_ICON_GRADIENTS = [
+  'from-sky-500/25 to-cyan-500/15 border-sky-400/30 text-sky-200',
+  'from-violet-500/25 to-indigo-500/15 border-violet-400/30 text-violet-200',
+  'from-emerald-500/25 to-teal-500/15 border-emerald-400/30 text-emerald-200',
+  'from-amber-500/25 to-orange-500/15 border-amber-400/30 text-amber-200',
+  'from-rose-500/25 to-pink-500/15 border-rose-400/30 text-rose-200',
+  'from-indigo-500/25 to-blue-500/15 border-indigo-400/30 text-indigo-200'
+] as const;
+
+function appIconTone(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  return APP_ICON_GRADIENTS[hash % APP_ICON_GRADIENTS.length];
+}
+
 /** Portal card app icon: renders as an accessible link when openHref is present, or a non-interactive box otherwise. */
 export function PortalAppIcon({
   name,
@@ -1816,9 +1832,10 @@ export function PortalAppIcon({
   disabledTitle: string;
   shouldSuppressClick?: () => boolean;
 }) {
+  const tone = appIconTone(name);
   const content = !iconFailed
     ? <img src={iconSrc} alt="" className="h-5 w-5 object-contain" onError={onIconError} />
-    : name.slice(0, 1).toUpperCase();
+    : <span className="font-bold">{name.slice(0, 1).toUpperCase()}</span>;
 
   if (openHref) {
     return (
@@ -1835,7 +1852,10 @@ export function PortalAppIcon({
             e.preventDefault();
           }
         }}
-        className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base transition-colors hover:border-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-ink-900"
+        className={classNames(
+          'flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-gradient-to-br text-base shadow-[inset_0_1px_0_rgba(255,255,255,0.15)] transition-all hover:scale-[1.03] hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-ink-900',
+          tone
+        )}
       >
         {content}
       </a>
@@ -1845,7 +1865,10 @@ export function PortalAppIcon({
   return (
     <div
       title={disabledTitle}
-      className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-ink-700 bg-ink-800 text-base"
+      className={classNames(
+        'flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-gradient-to-br text-base shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]',
+        tone
+      )}
     >
       {content}
     </div>

@@ -6,69 +6,83 @@
 :root,
 html.dark {
   color-scheme: dark;
-  --ink-950: 9 11 16;
-  --ink-900: 14 17 24;
-  --ink-850: 20 24 33;
-  --ink-800: 28 34 46;
-  --ink-700: 42 50 66;
-  --ink-600: 66 77 98;
-  --fg-primary: 241 245 249;
-  --fg-secondary: 203 213 225;
-  --fg-muted: 148 163 184;
-  --fg-subtle: 100 116 139;
+  --ink-950: 6 9 20;
+  --ink-900: 11 16 32;
+  --ink-850: 16 23 44;
+  --ink-800: 25 35 62;
+  --ink-700: 46 61 98;
+  --ink-600: 74 93 138;
+  --fg-primary: 244 247 254;
+  --fg-secondary: 207 217 238;
+  --fg-muted: 148 163 194;
+  --fg-subtle: 104 120 154;
   --accent: 56 189 248;
-  --accent-soft: 14 165 233;
-  --accent-muted: 20 45 72;
-  --body-bg: #090b10;
-  --body-fg: #f1f5f9;
-  --scroll-thumb: #2a3242;
-  --scroll-thumb-hover: #424d62;
+  --accent-soft: 99 102 241;
+  --accent-muted: 28 45 84;
+  --body-bg: #060914;
+  --body-fg: #f4f7fe;
+  --scroll-thumb: #2c3b62;
+  --scroll-thumb-hover: #465a8e;
+
+  /* Luminous Glass surface tokens (Dark) */
+  --glass-card-bg: rgba(16, 23, 44, 0.68);
+  --glass-card-border: rgba(139, 158, 224, 0.16);
+  --glass-card-highlight: rgba(255, 255, 255, 0.08);
+  --glass-chrome-bg: rgba(11, 16, 32, 0.72);
+  --glass-chrome-border: rgba(148, 163, 224, 0.13);
 
   /* Semantic status tokens (Dark) */
-  --tone-ok-bg: rgba(16, 185, 129, 0.12);
+  --tone-ok-bg: rgba(16, 185, 129, 0.14);
   --tone-ok-fg: #6ee7b7;
-  --tone-ok-border: rgba(16, 185, 129, 0.32);
+  --tone-ok-border: rgba(16, 185, 129, 0.36);
 
-  --tone-warn-bg: rgba(245, 158, 11, 0.12);
+  --tone-warn-bg: rgba(245, 158, 11, 0.14);
   --tone-warn-fg: #fcd34d;
-  --tone-warn-border: rgba(245, 158, 11, 0.34);
+  --tone-warn-border: rgba(245, 158, 11, 0.38);
 
-  --tone-bad-bg: rgba(239, 68, 68, 0.13);
+  --tone-bad-bg: rgba(239, 68, 68, 0.15);
   --tone-bad-fg: #fca5a5;
-  --tone-bad-border: rgba(239, 68, 68, 0.35);
+  --tone-bad-border: rgba(239, 68, 68, 0.38);
 
-  --tone-info-bg: rgba(56, 189, 248, 0.12);
+  --tone-info-bg: rgba(56, 189, 248, 0.14);
   --tone-info-fg: #7dd3fc;
-  --tone-info-border: rgba(56, 189, 248, 0.32);
+  --tone-info-border: rgba(56, 189, 248, 0.36);
 
-  --tone-violet-bg: rgba(139, 92, 246, 0.14);
+  --tone-violet-bg: rgba(139, 92, 246, 0.16);
   --tone-violet-fg: #c4b5fd;
-  --tone-violet-border: rgba(139, 92, 246, 0.34);
+  --tone-violet-border: rgba(139, 92, 246, 0.4);
 
-  --tone-neutral-bg: rgba(148, 163, 184, 0.1);
+  --tone-neutral-bg: rgba(148, 163, 194, 0.12);
   --tone-neutral-fg: #cbd5e1;
-  --tone-neutral-border: rgba(148, 163, 184, 0.22);
+  --tone-neutral-border: rgba(148, 163, 194, 0.24);
 }
 
 html.light {
   color-scheme: light;
-  --ink-950: 248 250 252;
-  --ink-900: 241 245 249;
+  --ink-950: 244 247 252;
+  --ink-900: 236 241 250;
   --ink-850: 255 255 255;
-  --ink-800: 226 232 240;
-  --ink-700: 203 213 225;
-  --ink-600: 148 163 184;
+  --ink-800: 224 232 245;
+  --ink-700: 201 213 232;
+  --ink-600: 148 163 190;
   --fg-primary: 15 23 42;
   --fg-secondary: 51 65 85;
-  --fg-muted: 100 116 139;
-  --fg-subtle: 148 163 184;
+  --fg-muted: 94 109 135;
+  --fg-subtle: 136 151 176;
   --accent: 2 132 199;
-  --accent-soft: 3 105 161;
+  --accent-soft: 79 70 229;
   --accent-muted: 224 242 254;
-  --body-bg: #f8fafc;
+  --body-bg: #f4f7fc;
   --body-fg: #0f172a;
-  --scroll-thumb: #cbd5e1;
+  --scroll-thumb: #c4d0e4;
   --scroll-thumb-hover: #94a3b8;
+
+  /* Luminous Glass surface tokens (Light) */
+  --glass-card-bg: rgba(255, 255, 255, 0.82);
+  --glass-card-border: rgba(99, 102, 241, 0.14);
+  --glass-card-highlight: rgba(255, 255, 255, 0.9);
+  --glass-chrome-bg: rgba(244, 247, 252, 0.8);
+  --glass-chrome-border: rgba(99, 102, 241, 0.12);
 
   /* Semantic status tokens (Light) */
   --tone-ok-bg: #ecfdf5;
@@ -145,14 +159,19 @@ body {
 
 html.dark body {
   background:
-    radial-gradient(900px 420px at 50% -12%, rgba(56, 189, 248, 0.035), transparent 65%),
-    #090b10;
+    radial-gradient(820px 460px at 14% -8%, rgba(56, 189, 248, 0.13), transparent 62%),
+    radial-gradient(760px 480px at 88% -6%, rgba(139, 92, 246, 0.14), transparent 64%),
+    radial-gradient(640px 420px at 50% 108%, rgba(16, 185, 129, 0.06), transparent 66%),
+    #060914;
+  background-attachment: fixed;
 }
 
 html.light body {
   background:
-    radial-gradient(900px 420px at 50% -12%, rgba(2, 132, 199, 0.03), transparent 65%),
-    #f8fafc;
+    radial-gradient(820px 460px at 14% -8%, rgba(56, 189, 248, 0.10), transparent 62%),
+    radial-gradient(760px 480px at 88% -6%, rgba(99, 102, 241, 0.09), transparent 64%),
+    #f4f7fc;
+  background-attachment: fixed;
 }
 
 /* Light-mode contrast fallbacks for dark-first Tailwind utility shades across views. */
@@ -218,11 +237,11 @@ html.light .text-violet-200 { color: #5b21b6; }
 html.light .border-violet-800\/60 { border-color: #c4b5fd; }
 
 html.light .card {
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.04);
+  box-shadow: inset 0 1px 0 var(--glass-card-highlight), 0 4px 20px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 html.dark .card {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 4px 16px rgba(0, 0, 0, 0.28);
+  box-shadow: inset 0 1px 0 var(--glass-card-highlight), 0 10px 30px rgba(2, 6, 23, 0.42);
 }
 
 /* Terminal always renders as a readable dark console surface regardless of light/dark UI chrome. */
@@ -279,7 +298,17 @@ kbd {
 
 @layer components {
   .card {
-    @apply rounded-xl border border-ink-700/75 bg-ink-850 transition-colors duration-150;
+    background: var(--glass-card-bg);
+    border-color: var(--glass-card-border);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    @apply rounded-2xl border transition-all duration-200;
+  }
+  .glass-chrome {
+    background: var(--glass-chrome-bg);
+    border-color: var(--glass-chrome-border);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
   }
   .dense-card {
     padding: var(--card-pad);
@@ -322,9 +351,10 @@ kbd {
   }
   .dm-nav-active {
     position: relative;
-    background: rgba(var(--accent) / 0.1);
+    background: linear-gradient(90deg, rgba(56, 189, 248, 0.18) 0%, rgba(139, 92, 246, 0.12) 100%);
     color: rgb(var(--fg-primary));
-    box-shadow: inset 2px 0 0 rgb(var(--accent));
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 2px 12px rgba(56, 189, 248, 0.12);
   }
 
   /* Semantic tone badges & callouts */
@@ -362,23 +392,23 @@ kbd {
   .btn {
     min-height: var(--control-h);
     padding: var(--control-py) var(--control-px);
-    @apply inline-flex max-w-full items-center justify-center gap-1.5 rounded-lg text-sm font-medium leading-snug
-      transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex max-w-full items-center justify-center gap-1.5 rounded-xl text-sm font-medium leading-snug
+      transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-50;
   }
   .btn > svg {
     flex-shrink: 0;
   }
   .btn-primary {
-    background: linear-gradient(180deg, rgb(var(--accent)) 0%, rgb(var(--accent-soft)) 100%);
+    background: linear-gradient(135deg, #38bdf8 0%, #6366f1 100%);
     color: #ffffff;
-    box-shadow: 0 1px 2px rgba(2, 132, 199, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    box-shadow: 0 4px 14px rgba(56, 189, 248, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.24);
     @apply btn font-semibold hover:brightness-110 active:translate-y-[0.5px];
   }
   html.dark .btn-primary {
-    color: #090b10;
+    color: #ffffff;
   }
   .btn-ghost {
-    @apply btn border border-ink-700/80 bg-ink-800/60 text-fg-secondary hover:border-ink-600 hover:bg-ink-800 hover:text-fg-primary;
+    @apply btn border border-ink-700/75 bg-ink-800/50 text-fg-secondary hover:border-accent/40 hover:bg-ink-800/85 hover:text-fg-primary;
   }
   .btn-danger {
     border-color: var(--tone-bad-border);
@@ -389,8 +419,8 @@ kbd {
   .input {
     min-height: var(--control-h);
     padding: var(--control-py) var(--control-px);
-    @apply w-full rounded-lg border border-ink-700/85 bg-ink-900/75 text-sm text-fg-primary
-      placeholder-fg-subtle outline-none transition-colors focus:border-accent-soft focus:ring-2 focus:ring-accent/20;
+    @apply w-full rounded-xl border border-ink-700/80 bg-ink-900/65 text-sm text-fg-primary
+      placeholder-fg-subtle outline-none transition-colors focus:border-accent focus:ring-2 focus:ring-accent/25;
   }
   .label {
     @apply mb-1 block text-xs font-medium uppercase tracking-wide text-fg-muted;

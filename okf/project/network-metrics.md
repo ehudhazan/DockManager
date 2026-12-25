@@ -4,7 +4,7 @@ title: Network metrics & traffic history
 description: How DockManager samples container and host network traffic into a 24-hour ring buffer, the 1h/24h totals, drops, errors and TCP connection-reset counters it exposes, and the endpoints that serve them.
 tags: [network, metrics, docker, api, charts, monitoring]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-12T16:57:44Z }
+generated: { by: opencode/antigravity, at: 2026-12-25T13:46:00Z }
 sources:
   - id: tracker
     resource: ../../src/eh.DockManager.Server/Docker/NetworkMetricsTracker.cs
@@ -75,7 +75,7 @@ restricted sandbox simply yields `null`/empty and the UI explains the absence ra
 | `GET` | `/api/containers/{id}/metrics` | one-shot `ExtendedContainerMetric` (`stats`, including optional `perCorePercent`) plus the container's `ContainerNetworkHistory` (`network`) |
 | `GET` | `/api/containers/{id}/network` | the container's network timeline only |
 | `GET` | `/api/containers/{id}/top` | live `ContainerTopResult` (`titles`, `processes`, `running`, `note`) proxied from Docker `docker top` (`DockerSocketClient.TopContainerAsync`) |
-| `GET` | `/api/containers/{id}/stats` (SSE) | every 2 s, the full `ParseExtendedMetric` sample (CPU %, cores, optional `perCorePercent`, memory + peak, PIDs, block read/written, network bytes and packets), which portal cards, `ContainersView`, and the inspector turn into live rates |
+| `GET` | `/api/containers/{id}/stats` (SSE) | immediately bursts up to 15 cached `ContainerMetricSample` frames (`cached: true`) from `NetworkMetricsTracker` (indexed by full ID, short ID, or container name alias) for instant first-paint charts, then streams live `ParseExtendedMetric` frames from a persistent Docker `/stats?stream=true` connection (throttled ≥ 1.5 s) and records them back into the tracker |
 | `GET` | `/api/updates/history` | stack/container/self update history with optional `targetKind`, `targetName`, `eventKind`, `filter`, and `?from=<ISO8601>` date-window filtering (`SqliteWalStore.QueryUpdateHistoryAsync`) |
 
 The dashboard's `GET /api/system/dashboard` payload includes the same `network` summary for the selected

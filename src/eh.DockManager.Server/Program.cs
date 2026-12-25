@@ -4340,7 +4340,7 @@ containers.MapGet("/{id}/top", async (string id, HttpContext ctx, CancellationTo
 containers.MapGet("/{id}/stats", async (string id, HttpContext ctx, CancellationToken ct) =>
 {
     var client = await ClientForAsync(ctx, ct);
-    return TypedResults.ServerSentEvents(StreamingEndpoints.StatsSamplesAsync(client, id, ct));
+    return TypedResults.ServerSentEvents(StreamingEndpoints.StatsSamplesAsync(client, id, networkTracker, ct));
 });
 
 containers.MapGet("/{id}/archive", async (string id, HttpContext ctx, CancellationToken ct) =>
@@ -6310,32 +6310,81 @@ internal static class StreamingEndpoints
     }
 
     public static async IAsyncEnumerable<string> StatsSamplesAsync(DockerSocketClient client, string id,
+        NetworkMetricsTracker? tracker,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        // Emit cached in-memory history immediately so sparklines & charts render on first paint (0ms wait).
+        if (tracker is not null)
         {
-            string payload = "";
-            string? error = null;
-            try
+            var recent = tracker.GetRecentContainerMetrics(id, 15);
+            foreach (var item in recent)
             {
-                await using var stream = await client.GetStatsStreamAsync(id, stream: false, ct).ConfigureAwait(false);
-                using var reader = new StreamReader(stream);
-                payload = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) yield break;
+                yield return SerializeMetricSample(item.Metric, item.Timestamp, cached: true);
             }
-            catch (Exception ex) { error = ex.Message; }
+        }
 
-            if (error is not null)
+        // Stream live stats from a single persistent Docker /stats?stream=true connection.
+        Stream? stream = null;
+        string? openError = null;
+        try
+        {
+            stream = await client.GetStatsStreamAsync(id, stream: true, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            openError = ex.Message;
+        }
+
+        if (openError is not null || stream is null)
+        {
+            yield return JsonSerializer.Serialize(new { error = openError ?? "Unable to open container stats stream." }, Json);
+            yield break;
+        }
+
+        await using (stream)
+        {
+            using var reader = new StreamReader(stream);
+            var lastEmit = DateTimeOffset.MinValue;
+            while (!ct.IsCancellationRequested)
             {
-                yield return JsonSerializer.Serialize(new { error }, Json);
-                yield break;
+                string? line = null;
+                string? readError = null;
+                bool canceled = false;
+                try
+                {
+                    line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    canceled = true;
+                }
+                catch (Exception ex)
+                {
+                    readError = ex.Message;
+                }
+
+                if (canceled) yield break;
+                if (readError is not null)
+                {
+                    yield return JsonSerializer.Serialize(new { error = readError }, Json);
+                    yield break;
+                }
+
+                if (line is null) yield break;
+                if (line.Length == 0) continue;
+
+                var now = DateTimeOffset.UtcNow;
+                if (lastEmit != DateTimeOffset.MinValue && (now - lastEmit).TotalMilliseconds < 1500)
+                    continue;
+
+                if (NetworkMetricsTracker.ParseExtendedMetric(id, line) is not { } metric)
+                    continue;
+
+                lastEmit = now;
+                tracker?.RecordContainerMetric(id, metric);
+                yield return SerializeMetricSample(metric, now, cached: false);
             }
-
-            yield return ComputeMetricJson(id, payload);
-
-            bool canceled = false;
-            try { await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { canceled = true; }
-            if (canceled) yield break;
         }
     }
 
@@ -6386,11 +6435,8 @@ internal static class StreamingEndpoints
         }
     }
 
-    private static string ComputeMetricJson(string id, string payload)
-    {
-        if (NetworkMetricsTracker.ParseExtendedMetric(id, payload) is not { } metric)
-            return JsonSerializer.Serialize(new { error = "Unable to parse container stats." }, Json);
-        return JsonSerializer.Serialize(new
+    private static string SerializeMetricSample(ExtendedContainerMetric metric, DateTimeOffset timestamp, bool cached)
+        => JsonSerializer.Serialize(new
         {
             containerId = metric.ContainerId,
             cpuPercent = metric.CpuPercent,
@@ -6407,8 +6453,15 @@ internal static class StreamingEndpoints
             networkTxBytes = metric.NetworkTxBytes,
             networkRxPackets = metric.NetworkRxPackets,
             networkTxPackets = metric.NetworkTxPackets,
-            timestamp = DateTimeOffset.UtcNow
+            timestamp,
+            cached
         }, Json);
+
+    private static string ComputeMetricJson(string id, string payload)
+    {
+        if (NetworkMetricsTracker.ParseExtendedMetric(id, payload) is not { } metric)
+            return JsonSerializer.Serialize(new { error = "Unable to parse container stats." }, Json);
+        return SerializeMetricSample(metric, DateTimeOffset.UtcNow, cached: false);
     }
 
     public static async IAsyncEnumerable<string> StreamDockerJsonLinesAsync(Stream stream, Stream? extraToDispose,
@@ -6567,7 +6620,10 @@ internal static class DashboardAggregator
     private static readonly SemaphoreSlim Gate = new(8, 8);
     private static readonly object CacheLock = new();
     private static readonly Dictionary<string, (DateTimeOffset At, string Payload)> Cache = new();
+    private static readonly Dictionary<string, (DateTimeOffset At, long Images, long Containers, long Volumes, long Build)> DfCache = new();
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan DfTtl = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan WarmMetricTtl = TimeSpan.FromSeconds(20);
     private static readonly DashboardOverall EmptyOverall =
         new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
@@ -6584,7 +6640,7 @@ internal static class DashboardAggregator
             }
         }
 
-        var payload = await BuildUncachedAsync(factory, store, tracker, hostId, ct).ConfigureAwait(false);
+        var payload = await BuildUncachedAsync(factory, store, tracker, hostId, fresh, ct).ConfigureAwait(false);
         lock (CacheLock)
         {
             Cache[key] = (DateTimeOffset.UtcNow, payload);
@@ -6593,7 +6649,7 @@ internal static class DashboardAggregator
     }
 
     private static async Task<string> BuildUncachedAsync(DockerClientFactory factory, SqliteWalStore store,
-        NetworkMetricsTracker tracker, long? hostId, CancellationToken ct)
+        NetworkMetricsTracker tracker, long? hostId, bool fresh, CancellationToken ct)
     {
         var hosts = await store.GetDockerHostsAsync(ct).ConfigureAwait(false);
         var snapshots = new List<(DockerHost Host, DashboardHost Panel, DashboardOverall Overall,
@@ -6601,7 +6657,7 @@ internal static class DashboardAggregator
 
         if (hosts.Count == 0)
         {
-            var only = await SnapshotAsync(factory, null, null, ct).ConfigureAwait(false);
+            var only = await SnapshotAsync(factory, tracker, null, null, fresh, ct).ConfigureAwait(false);
             snapshots.Add((new DockerHost { Name = "local", Kind = DockerHostKind.UnixSocket, Enabled = true },
                 only.Panel, only.Overall, only.Containers));
         }
@@ -6611,7 +6667,7 @@ internal static class DashboardAggregator
             {
                 try
                 {
-                    var snapshot = await SnapshotAsync(factory, host.Id, host, ct).ConfigureAwait(false);
+                    var snapshot = await SnapshotAsync(factory, tracker, host.Id, host, fresh, ct).ConfigureAwait(false);
                     snapshots.Add((host, snapshot.Panel, snapshot.Overall, snapshot.Containers));
                 }
                 catch (Exception ex)
@@ -6643,32 +6699,36 @@ internal static class DashboardAggregator
     }
 
     private static async Task<(DashboardOverall Overall, List<DashboardContainer> Containers, DashboardHost Panel)>
-        SnapshotAsync(DockerClientFactory factory, long? hostId, DockerHost? host, CancellationToken ct)
+        SnapshotAsync(DockerClientFactory factory, NetworkMetricsTracker tracker, long? hostId, DockerHost? host, bool fresh, CancellationToken ct)
     {
         var client = hostId is null
             ? await factory.GetDefaultAsync(ct).ConfigureAwait(false)
             : await factory.GetAsync(hostId.Value, ct).ConfigureAwait(false);
 
-        using var info = await client.GetJsonAsync("/info", ct).ConfigureAwait(false);
+        var dfKey = hostId?.ToString() ?? "default";
+        (long Images, long Containers, long Volumes, long Build)? cachedDf = null;
+        lock (CacheLock)
+        {
+            if (DfCache.TryGetValue(dfKey, out var dfEntry) && DateTimeOffset.UtcNow - dfEntry.At < DfTtl)
+                cachedDf = (dfEntry.Images, dfEntry.Containers, dfEntry.Volumes, dfEntry.Build);
+        }
+
+        // Run /info, /containers/json, and (when stale) /system/df in parallel.
+        var infoTask = client.GetJsonAsync("/info", ct);
+        var listTask = client.GetJsonAsync("/containers/json?all=1&size=1", ct);
+        Task<(long Images, long Containers, long Volumes, long Build)> dfTask = cachedDf.HasValue
+            ? Task.FromResult(cachedDf.Value)
+            : FetchDfAsync(client, dfKey, ct);
+
+        await Task.WhenAll(infoTask, listTask, dfTask).ConfigureAwait(false);
+        using var info = await infoTask.ConfigureAwait(false);
+        using var list = await listTask.ConfigureAwait(false);
+        var (diskImages, diskContainers, diskVolumes, diskBuild) = await dfTask.ConfigureAwait(false);
+
         var cpuCores = GetInt(info.RootElement, "NCPU");
         var memTotalBytes = GetLong(info.RootElement, "MemTotal");
         var imageCount = GetInt(info.RootElement, "Images");
 
-        long diskImages = 0, diskContainers = 0, diskVolumes = 0, diskBuild = 0;
-        try
-        {
-            using var df = await client.SystemDfAsync(ct).ConfigureAwait(false);
-            diskImages = SumArray(df.RootElement, "Images", "Size");
-            diskContainers = SumArray(df.RootElement, "Containers", "SizeRw");
-            diskVolumes = SumNested(df.RootElement, "Volumes", "UsageData", "Size");
-            diskBuild = SumArray(df.RootElement, "BuildCache", "Size");
-        }
-        catch
-        {
-            // /system/df is best-effort; the rest of the dashboard still renders.
-        }
-
-        using var list = await client.GetJsonAsync("/containers/json?all=1&size=1", ct).ConfigureAwait(false);
         var rows = new List<DashboardContainer>();
         var running = new List<string>();
         var publishedPorts = 0;
@@ -6677,6 +6737,7 @@ internal static class DashboardAggregator
         {
             var id = GetString(container, "Id");
             var name = FirstName(container) ?? (id.Length > 12 ? id[..12] : id);
+            tracker.RegisterContainerAlias(name, id);
             var state = GetString(container, "State");
             var (ports, hostPorts) = ReadPorts(container);
             var created = GetLong(container, "Created");
@@ -6697,29 +6758,50 @@ internal static class DashboardAggregator
             }
         }
 
-        // Fan out one /stats call per running container, bounded by Gate, so a busy host cannot
-        // overwhelm the Docker socket (or a remote daemon) with parallel requests.
+        // Reuse fresh in-memory tracker metrics when available (!fresh) so dashboard loads stay sub-second;
+        // fetch only stale/missing containers with bounded concurrency and feed them back into the tracker.
         var metrics = new System.Collections.Concurrent.ConcurrentDictionary<string, ExtendedContainerMetric>();
-        var tasks = running.Select(async id =>
+        var toFetch = new List<string>();
+        foreach (var id in running)
         {
-            await Gate.WaitAsync(ct).ConfigureAwait(false);
-            try
+            if (!fresh && tracker.TryGetLatestContainerMetric(id, WarmMetricTtl, out var cachedMetric))
+                metrics[id] = cachedMetric;
+            else
+                toFetch.Add(id);
+        }
+
+        if (toFetch.Count > 0)
+        {
+            var fetched = new System.Collections.Concurrent.ConcurrentBag<ExtendedContainerMetric>();
+            var tasks = toFetch.Select(async id =>
             {
-                await using var stream = await client.GetStatsStreamAsync(id, stream: false, ct).ConfigureAwait(false);
-                using var reader = new StreamReader(stream);
-                var payload = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
-                if (NetworkMetricsTracker.ParseExtendedMetric(id, payload) is { } metric) metrics[id] = metric;
-            }
-            catch
+                await Gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await using var stream = await client.GetStatsStreamAsync(id, stream: false, ct).ConfigureAwait(false);
+                    using var reader = new StreamReader(stream);
+                    var payload = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                    if (NetworkMetricsTracker.ParseExtendedMetric(id, payload) is { } metric)
+                    {
+                        metrics[id] = metric;
+                        fetched.Add(metric);
+                    }
+                }
+                catch
+                {
+                    // A single container's stats failing must not fail the whole dashboard.
+                }
+                finally
+                {
+                    Gate.Release();
+                }
+            }).ToArray();
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+            if (!fetched.IsEmpty)
             {
-                // A single container's stats failing must not fail the whole dashboard.
+                foreach (var m in fetched) tracker.RecordContainerMetric(m.ContainerId, m);
             }
-            finally
-            {
-                Gate.Release();
-            }
-        }).ToArray();
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
 
         double cpuTotal = 0, memUsed = 0;
         long rxTotal = 0, txTotal = 0, rxPktTotal = 0, txPktTotal = 0,
@@ -6782,6 +6864,30 @@ internal static class DashboardAggregator
             host?.Enabled ?? true, true, detailed.Count, running.Count, imageCount,
             Math.Round(cpuTotal, 2), cpuCores, Math.Round(memUsed, 1), memTotalMb, diskTotal, null);
         return (overall, detailed, panel);
+    }
+
+    private static async Task<(long Images, long Containers, long Volumes, long Build)> FetchDfAsync(
+        DockerSocketClient client, string dfKey, CancellationToken ct)
+    {
+        try
+        {
+            using var df = await client.SystemDfAsync(ct).ConfigureAwait(false);
+            var result = (
+                SumArray(df.RootElement, "Images", "Size"),
+                SumArray(df.RootElement, "Containers", "SizeRw"),
+                SumNested(df.RootElement, "Volumes", "UsageData", "Size"),
+                SumArray(df.RootElement, "BuildCache", "Size"));
+            lock (CacheLock)
+            {
+                DfCache[dfKey] = (DateTimeOffset.UtcNow, result.Item1, result.Item2, result.Item3, result.Item4);
+            }
+            return result;
+        }
+        catch
+        {
+            // /system/df is best-effort; the rest of the dashboard still renders.
+            return (0, 0, 0, 0);
+        }
     }
 
     private static string GetString(JsonElement element, string name)

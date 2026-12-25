@@ -112,6 +112,9 @@ public sealed record ContainerNetworkHistoryResponse(
     DateTimeOffset? TrackingSince,
     IReadOnlyList<NetworkHistoryPoint> History);
 
+/// <summary>One timestamped container extended-metric snapshot cached in memory for instant chart hydration.</summary>
+public sealed record ContainerMetricSample(DateTimeOffset Timestamp, ExtendedContainerMetric Metric);
+
 /// <summary>
 /// Periodically samples running container network stats (plus <c>/proc/net/*</c> host counters when
 /// accessible) and retains a 24-hour rolling ring buffer so the UI can chart In/Out traffic rates,
@@ -124,8 +127,11 @@ public sealed class NetworkMetricsTracker : BackgroundService
     private readonly ILogger<NetworkMetricsTracker> _log;
     private readonly ConcurrentDictionary<string, LinkedList<Sample>> _hostHistory = new();
     private readonly ConcurrentDictionary<string, LinkedList<Sample>> _containerHistory = new();
+    private readonly ConcurrentDictionary<string, LinkedList<ContainerMetricSample>> _containerMetricHistory = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _containerNameToId = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lock = new();
     private static readonly TimeSpan Retention = TimeSpan.FromHours(24);
+    private const int MaxContainerMetricSamples = 30;
     private static readonly SemaphoreSlim Gate = new(6, 6);
 
     private readonly record struct Sample(
@@ -193,7 +199,18 @@ public sealed class NetworkMetricsTracker : BackgroundService
                 foreach (var item in list.RootElement.EnumerateArray())
                 {
                     if (item.TryGetProperty("Id", out var idProp) && idProp.GetString() is { Length: > 0 } id)
+                    {
                         ids.Add(id);
+                        if (item.TryGetProperty("Names", out var namesProp) && namesProp.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var n in namesProp.EnumerateArray())
+                            {
+                                var name = n.GetString()?.TrimStart('/');
+                                if (!string.IsNullOrWhiteSpace(name))
+                                    _containerNameToId[name] = id;
+                            }
+                        }
+                    }
                 }
 
                 var metrics = new ConcurrentBag<ExtendedContainerMetric>();
@@ -249,10 +266,94 @@ public sealed class NetworkMetricsTracker : BackgroundService
                 m.NetworkRxPackets, m.NetworkTxPackets,
                 m.NetworkRxErrors, m.NetworkTxErrors,
                 m.NetworkRxDropped, m.NetworkTxDropped));
+
+            AppendContainerMetric(m.ContainerId, new ContainerMetricSample(now, m));
         }
 
         AppendSample(_hostHistory, hostKey, new Sample(
             now, rx, tx, rxPkt, txPkt, rxErr, txErr, rxDrop, txDrop));
+    }
+
+    /// <summary>Registers a container name-to-id alias so charts addressed by container name hit the cache immediately.</summary>
+    public void RegisterContainerAlias(string? name, string containerId)
+    {
+        if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(containerId))
+            _containerNameToId[name.TrimStart('/')] = containerId;
+    }
+
+    /// <summary>Records one live container metric sample so subsequent chart opens hydrate instantaneously.</summary>
+    public void RecordContainerMetric(string idOrName, ExtendedContainerMetric metric)
+    {
+        var key = ResolveMetricKey(idOrName) ?? metric.ContainerId;
+        var now = DateTimeOffset.UtcNow;
+        AppendContainerMetric(key, new ContainerMetricSample(now, metric));
+        AppendSample(_containerHistory, key, new Sample(
+            now, metric.NetworkRxBytes, metric.NetworkTxBytes,
+            metric.NetworkRxPackets, metric.NetworkTxPackets,
+            metric.NetworkRxErrors, metric.NetworkTxErrors,
+            metric.NetworkRxDropped, metric.NetworkTxDropped));
+    }
+
+    /// <summary>Returns recent cached extended metrics for a container (by full ID, short ID, or name).</summary>
+    public IReadOnlyList<ContainerMetricSample> GetRecentContainerMetrics(string idOrName, int maxCount = 15)
+    {
+        if (string.IsNullOrWhiteSpace(idOrName)) return Array.Empty<ContainerMetricSample>();
+        var key = ResolveMetricKey(idOrName);
+        if (key is null) return Array.Empty<ContainerMetricSample>();
+        lock (_lock)
+        {
+            if (!_containerMetricHistory.TryGetValue(key, out var list) || list.Count == 0)
+                return Array.Empty<ContainerMetricSample>();
+            var skip = Math.Max(0, list.Count - maxCount);
+            return list.Skip(skip).ToList();
+        }
+    }
+
+    /// <summary>Returns the latest cached extended metric for a container if it is younger than <paramref name="maxAge"/>.</summary>
+    public bool TryGetLatestContainerMetric(string idOrName, TimeSpan maxAge, out ExtendedContainerMetric metric)
+    {
+        metric = default!;
+        var key = ResolveMetricKey(idOrName);
+        if (key is null) return false;
+        lock (_lock)
+        {
+            if (_containerMetricHistory.TryGetValue(key, out var list) && list.Last is { Value: var last }
+                && DateTimeOffset.UtcNow - last.Timestamp <= maxAge)
+            {
+                metric = last.Metric;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private string? ResolveMetricKey(string idOrName)
+    {
+        var trimmed = idOrName.Trim().TrimStart('/');
+        if (_containerMetricHistory.ContainsKey(trimmed)) return trimmed;
+        if (_containerNameToId.TryGetValue(trimmed, out var mapped) && _containerMetricHistory.ContainsKey(mapped))
+            return mapped;
+        if (trimmed.Length >= 6)
+        {
+            var match = _containerMetricHistory.Keys.FirstOrDefault(k =>
+                k.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith(k, StringComparison.OrdinalIgnoreCase));
+            if (match is not null) return match;
+        }
+        return null;
+    }
+
+    private void AppendContainerMetric(string key, ContainerMetricSample sample)
+    {
+        var list = _containerMetricHistory.GetOrAdd(key, _ => new LinkedList<ContainerMetricSample>());
+        lock (_lock)
+        {
+            if (list.Last is { Value: var last } && (sample.Timestamp - last.Timestamp).TotalSeconds < 1.2)
+                return;
+            list.AddLast(sample);
+            while (list.Count > MaxContainerMetricSamples)
+                list.RemoveFirst();
+        }
     }
 
     private void AppendSample(ConcurrentDictionary<string, LinkedList<Sample>> dict, string key, Sample sample)

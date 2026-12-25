@@ -3881,6 +3881,45 @@ try
         }
     });
 
+    await TestAsync("59. OCI image reference parsing (multi-segment/port/digest) & NetworkMetricsTracker container metric cache", async () =>
+    {
+        var cases = new (string Input, string ExpectedRepo, string ExpectedTag)[]
+        {
+            ("lscr.io/linuxserver/duckdns:latest", "lscr.io/linuxserver/duckdns", "latest"),
+            ("lscr.io/linuxserver/duckdns", "lscr.io/linuxserver/duckdns", "latest"),
+            ("ghcr.io/org/sub/app:1.2.3", "ghcr.io/org/sub/app", "1.2.3"),
+            ("localhost:5000/org/app", "localhost:5000/org/app", "latest"),
+            ("localhost:5000/org/app:v2", "localhost:5000/org/app", "v2"),
+            ("nginx", "nginx", "latest"),
+            ("nginx:alpine", "nginx", "alpine"),
+            ("ghcr.io/org/app@sha256:abcdef0123456789", "ghcr.io/org/app@sha256:abcdef0123456789", "")
+        };
+        foreach (var (input, expRepo, expTag) in cases)
+        {
+            var (repo, tag) = ComposeStackService.ParseImageReference(input);
+            Assert(repo == expRepo && tag == expTag,
+                $"ParseImageReference('{input}') expected ({expRepo}, {expTag}), got ({repo}, {tag})");
+        }
+
+        // Verify NetworkMetricsTracker caches container metrics by ID, prefix, and container name alias
+        var tracker59 = new NetworkMetricsTracker(null!, null!, NullLogger<NetworkMetricsTracker>.Instance);
+        var fullId = "abcdef1234567890abcdef1234567890";
+        tracker59.RegisterContainerAlias("/duckdns", fullId);
+        var sampleMetric = new ExtendedContainerMetric(
+            fullId, 4.2, 4, 0, 0, 128.5, 4096, 150.0, 0, 12, 1024, 1000, 2000, 3000, 4000, 10, 20, 0, 0, 0, 0,
+            Array.Empty<NetworkInterfaceMetric>());
+        tracker59.RecordContainerMetric(fullId, sampleMetric);
+
+        var byId = tracker59.GetRecentContainerMetrics(fullId);
+        var byShort = tracker59.GetRecentContainerMetrics("abcdef123456");
+        var byName = tracker59.GetRecentContainerMetrics("duckdns");
+        Assert(byId.Count == 1 && byShort.Count == 1 && byName.Count == 1,
+            $"Expected 1 cached metric by id/short/name, got {byId.Count}/{byShort.Count}/{byName.Count}");
+        Assert(tracker59.TryGetLatestContainerMetric("duckdns", TimeSpan.FromSeconds(10), out var latest) && Math.Abs(latest.CpuPercent - 4.2) < 0.01,
+            "Expected TryGetLatestContainerMetric to return cached sample by container name");
+        await Task.CompletedTask;
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

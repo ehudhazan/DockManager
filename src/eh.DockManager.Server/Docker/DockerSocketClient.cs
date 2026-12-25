@@ -377,24 +377,67 @@ public sealed class DockerSocketClient : IDisposable
     public async Task<JsonDocument> SystemDfAsync(CancellationToken ct = default)
         => await GetJsonAsync("/system/df", ct).ConfigureAwait(false);
 
-    /// <summary>Pulls an image, streaming progress frames from the daemon.</summary>
+    /// <summary>Pulls an image, streaming progress frames from the daemon. Retries transient 429 rate-limit responses.</summary>
     public async Task<Stream> PullImageAsync(string fromImage, string tag, Registry? registry,
         CancellationToken ct = default)
     {
         var reference = string.IsNullOrEmpty(tag) ? fromImage : fromImage + ":" + tag;
         var auth = EncodeRegistryAuth(registry);
-        var request = new HttpRequestMessage(HttpMethod.Post,
-            Url($"/images/create?fromImage={Uri.EscapeDataString(fromImage)}&tag={Uri.EscapeDataString(tag)}"));
-        request.Content = new StringContent(string.Empty);
-        if (auth is not null) request.Headers.TryAddWithoutValidation("X-Registry-Auth", auth);
-        var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
+        var query = string.IsNullOrEmpty(tag)
+            ? $"/images/create?fromImage={Uri.EscapeDataString(fromImage)}"
+            : $"/images/create?fromImage={Uri.EscapeDataString(fromImage)}&tag={Uri.EscapeDataString(tag)}";
+
+        const int maxAttempts = 3;
+        for (int attempt = 1; ; attempt++)
         {
+            var request = new HttpRequestMessage(HttpMethod.Post, Url(query));
+            request.Content = new StringContent(string.Empty);
+            if (auth is not null) request.Headers.TryAddWithoutValidation("X-Registry-Auth", auth);
+            var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+                return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var status = resp.StatusCode;
+            var retryAfter = resp.Headers.RetryAfter?.Delta;
             resp.Dispose();
-            throw new DockerApiException(resp.StatusCode, $"images/create:{reference}", body);
+
+            if (status == HttpStatusCode.TooManyRequests && attempt < maxAttempts)
+            {
+                var delay = ComputeRateLimitDelay(retryAfter, body, attempt);
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            throw new DockerApiException(status, $"images/create:{reference}", body);
         }
-        return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+    }
+
+    private static TimeSpan ComputeRateLimitDelay(TimeSpan? headerDelta, string body, int attempt)
+    {
+        var fallback = TimeSpan.FromSeconds(attempt);
+        if (headerDelta is { } d && d > TimeSpan.Zero)
+            return TimeSpan.FromMilliseconds(Math.Clamp(d.TotalMilliseconds, 250, 10_000));
+
+        // Parse registry messages like "retry-after: 888.824µs" or "retry-after: 1.5s".
+        var idx = body.IndexOf("retry-after:", StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            var slice = body[(idx + "retry-after:".Length)..].TrimStart();
+            int end = 0;
+            while (end < slice.Length && (char.IsDigit(slice[end]) || slice[end] == '.')) end++;
+            if (end > 0 && double.TryParse(slice[..end], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var val))
+            {
+                var unit = slice[end..];
+                double ms = unit.StartsWith("ms", StringComparison.OrdinalIgnoreCase) ? val
+                    : (unit.StartsWith("µs", StringComparison.OrdinalIgnoreCase) || unit.StartsWith("us", StringComparison.OrdinalIgnoreCase)) ? val / 1000.0
+                    : unit.StartsWith("s", StringComparison.OrdinalIgnoreCase) ? val * 1000.0
+                    : fallback.TotalMilliseconds;
+                return TimeSpan.FromMilliseconds(Math.Clamp(ms + 150, 250, 10_000));
+            }
+        }
+        return fallback;
     }
 
     public async Task<JsonDocument> PruneImagesAsync(bool danglingOnly, CancellationToken ct = default)

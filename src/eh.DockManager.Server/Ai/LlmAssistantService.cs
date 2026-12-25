@@ -38,6 +38,19 @@ public sealed record AiToolTraceItem(
     bool ApprovedByUser,
     string OutputPreview);
 
+public sealed record AiPendingChangeFieldDto(
+    string Label,
+    string? Before,
+    string? After,
+    bool IsSecret = false);
+
+public sealed record AiPendingChangePreviewDto(
+    string? Target = null,
+    string? ContentLabel = null,
+    string? BeforeContent = null,
+    string? AfterContent = null,
+    List<AiPendingChangeFieldDto>? Fields = null);
+
 public sealed record AiPendingToolCallDto(
     string Token,
     string ToolName,
@@ -45,7 +58,8 @@ public sealed record AiPendingToolCallDto(
     string Action,
     bool IsDestructive,
     string ArgumentsJson,
-    string Summary);
+    string Summary,
+    AiPendingChangePreviewDto? ChangePreview = null);
 
 public sealed record AiTurnUsageDto(
     int PromptTokens,
@@ -1659,13 +1673,14 @@ public sealed class LlmAssistantService
                         DateTimeOffset.UtcNow.AddMinutes(5));
                     _pending[token] = pending;
 
-                    var summary = $"{call.Name} ({resource}:{action}) with {Truncate(call.Arguments.ToJsonString(), 180)}";
+                    var (summary, changePreview) = await BuildPendingPreviewAsync(
+                        call.Name, resource, action, call.Arguments, ct).ConfigureAwait(false);
                     var replyText = string.IsNullOrWhiteSpace(cleanText) || cleanText.TrimEnd().EndsWith(':')
-                        ? $"I'd like to run `{call.Name}` ({resource}:{action}). Review the arguments and confirm to proceed."
+                        ? $"I'd like to run `{call.Name}` ({resource}:{action}). Review the proposed changes and confirm to proceed."
                         : cleanText;
                     var usageDto = await PersistUsageAsync(true, null).ConfigureAwait(false);
                     return new AiChatResponse(true, replyText, provider.Name, provider.Model, trace,
-                        new AiPendingToolCallDto(token, call.Name, resource, action, isDestructive, call.Arguments.ToJsonString(), summary),
+                        new AiPendingToolCallDto(token, call.Name, resource, action, isDestructive, call.Arguments.ToJsonString(), summary, changePreview),
                         Usage: usageDto);
                 }
 
@@ -2762,6 +2777,250 @@ public sealed class LlmAssistantService
 
     private static string Truncate(string s, int max)
         => s.Length <= max ? s : s[..max] + "…";
+
+    internal async Task<(string Summary, AiPendingChangePreviewDto? Preview)> BuildPendingPreviewAsync(
+        string toolName,
+        string resource,
+        string action,
+        JsonObject args,
+        CancellationToken ct)
+    {
+        static string? ReadStr(JsonObject o, params string[] keys)
+        {
+            foreach (var k in keys)
+            {
+                if (o.TryGetPropertyValue(k, out var n) && n is not null)
+                {
+                    var v = n is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : n.ToJsonString();
+                    if (!string.IsNullOrWhiteSpace(v)) return v;
+                }
+            }
+            return null;
+        }
+
+        static bool? ReadBool(JsonObject o, string key)
+        {
+            if (o.TryGetPropertyValue(key, out var n) && n is JsonValue jv)
+            {
+                if (jv.TryGetValue<bool>(out var b)) return b;
+                if (jv.TryGetValue<string>(out var s) && bool.TryParse(s, out var pb)) return pb;
+            }
+            return null;
+        }
+
+        static int? ReadInt(JsonObject o, string key)
+        {
+            if (o.TryGetPropertyValue(key, out var n) && n is JsonValue jv)
+            {
+                if (jv.TryGetValue<int>(out var i)) return i;
+                if (jv.TryGetValue<long>(out var l) && l is >= int.MinValue and <= int.MaxValue) return (int)l;
+                if (jv.TryGetValue<string>(out var s) && int.TryParse(s, out var pi)) return pi;
+            }
+            return null;
+        }
+
+        static string HumanizeToolName(string name)
+        {
+            var parts = name.Split('_', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return name;
+            parts[0] = char.ToUpperInvariant(parts[0][0]) + parts[0][1..];
+            return string.Join(' ', parts);
+        }
+
+        var target = ReadStr(args, "name", "subdomain", "stack", "id", "cluster", "image", "username", "networkId");
+        var defaultSummary = target is not null
+            ? $"{HumanizeToolName(toolName)} \"{Truncate(target, 60)}\""
+            : $"{HumanizeToolName(toolName)} ({resource}:{action})";
+
+        try
+        {
+            switch (toolName)
+            {
+                case "save_stack":
+                case "import_stack":
+                {
+                    var stackName = ReadStr(args, "name");
+                    var newYaml = ReadStr(args, "yaml", "composeYaml");
+                    string? currentYaml = null;
+                    if (!string.IsNullOrWhiteSpace(stackName))
+                    {
+                        try
+                        {
+                            var doc = await _compose.LoadAsync(stackName, ct).ConfigureAwait(false);
+                            currentYaml = doc.RawYaml;
+                        }
+                        catch
+                        {
+                            currentYaml = "";
+                        }
+                    }
+
+                    var fields = new List<AiPendingChangeFieldDto>();
+                    var hostId = ReadStr(args, "hostId");
+                    if (hostId is not null) fields.Add(new AiPendingChangeFieldDto("Host ID", null, hostId));
+                    var url = ReadStr(args, "url");
+                    if (url is not null) fields.Add(new AiPendingChangeFieldDto("Import URL", null, url));
+
+                    var summary = currentYaml is { Length: > 0 }
+                        ? $"Update compose.yaml for stack \"{stackName}\""
+                        : $"Create compose.yaml for stack \"{stackName}\"";
+                    return (summary, new AiPendingChangePreviewDto(
+                        Target: stackName,
+                        ContentLabel: "compose.yaml",
+                        BeforeContent: currentYaml,
+                        AfterContent: newYaml,
+                        Fields: fields.Count > 0 ? fields : null));
+                }
+
+                case "set_stack_autoupdate":
+                {
+                    var stackName = ReadStr(args, "name") ?? "";
+                    var cur = !string.IsNullOrWhiteSpace(stackName)
+                        ? await _store.GetStackAsync(stackName, ct).ConfigureAwait(false)
+                        : null;
+                    var fields = new List<AiPendingChangeFieldDto>();
+                    if (ReadBool(args, "enabled") is { } en)
+                        fields.Add(new("Auto-update", cur is null ? null : (cur.AutoUpdateEnabled ? "Enabled" : "Disabled"), en ? "Enabled" : "Disabled"));
+                    if (ReadInt(args, "intervalMinutes") is { } iv)
+                        fields.Add(new("Interval (minutes)", cur?.AutoUpdateIntervalMinutes.ToString(), iv.ToString()));
+                    if (ReadBool(args, "pruneOldImages") is { } prune)
+                        fields.Add(new("Prune old images", cur is null ? null : (cur.PruneOldImages ? "Yes" : "No"), prune ? "Yes" : "No"));
+                    if (ReadBool(args, "rollbackOnFailure") is { } rb)
+                        fields.Add(new("Rollback on failure", cur is null ? null : (cur.RollbackOnFailure ? "Yes" : "No"), rb ? "Yes" : "No"));
+                    if (ReadInt(args, "keepRollbackImages") is { } keep)
+                        fields.Add(new("Keep rollback images", cur?.KeepRollbackImages.ToString(), keep.ToString()));
+                    return ($"Update auto-update policy for stack \"{stackName}\"",
+                        new AiPendingChangePreviewDto(Target: stackName, Fields: fields.Count > 0 ? fields : null));
+                }
+
+                case "set_stack_settings":
+                {
+                    var stackName = ReadStr(args, "name") ?? "";
+                    var cur = !string.IsNullOrWhiteSpace(stackName)
+                        ? await _store.GetStackAsync(stackName, ct).ConfigureAwait(false)
+                        : null;
+                    var fields = new List<AiPendingChangeFieldDto>();
+                    if (ReadInt(args, "startDelayAfterRebootSeconds") is { } delay)
+                        fields.Add(new("Start delay after reboot (s)", cur?.StartDelayAfterRebootSeconds.ToString(), delay.ToString()));
+                    return ($"Update settings for stack \"{stackName}\"",
+                        new AiPendingChangePreviewDto(Target: stackName, Fields: fields.Count > 0 ? fields : null));
+                }
+
+                case "save_portal_app":
+                {
+                    var sub = ReadStr(args, "subdomain") ?? "";
+                    var cur = !string.IsNullOrWhiteSpace(sub)
+                        ? await _store.GetPortalAppBySubdomainAsync(sub, ct).ConfigureAwait(false)
+                        : null;
+                    var fields = new List<AiPendingChangeFieldDto>();
+                    void AddDiff(string label, string? beforeVal, string? afterVal)
+                    {
+                        if (afterVal is not null)
+                            fields.Add(new(label, beforeVal, afterVal));
+                    }
+                    AddDiff("Name", cur?.Name, ReadStr(args, "name"));
+                    AddDiff("Category", cur?.Category, ReadStr(args, "category"));
+                    AddDiff("Auth mode", cur?.Auth.ToString(), ReadStr(args, "auth"));
+                    AddDiff("Autoscale", cur?.Autoscale.ToString(), ReadStr(args, "autoscale"));
+                    if (ReadBool(args, "hidden") is { } hid)
+                        AddDiff("Hidden", cur is null ? null : (cur.Hidden ? "Yes" : "No"), hid ? "Yes" : "No");
+                    if (ReadBool(args, "disableOpen") is { } dis)
+                        AddDiff("Disable open", cur is null ? null : (cur.DisableOpen ? "Yes" : "No"), dis ? "Yes" : "No");
+                    AddDiff("Target port", cur?.TargetPort?.ToString(), ReadStr(args, "targetPort"));
+                    AddDiff("External URL", cur?.ExternalUrl, ReadStr(args, "externalUrl"));
+                    AddDiff("Notes", cur?.Notes, ReadStr(args, "notes"));
+
+                    var summary = cur is null
+                        ? $"Create portal app \"/{sub}\""
+                        : $"Update portal app \"/{sub}\"";
+                    return (summary, new AiPendingChangePreviewDto(Target: $"/{sub}", Fields: fields.Count > 0 ? fields : null));
+                }
+
+                case "update_settings":
+                case "update_system_settings":
+                {
+                    var fields = new List<AiPendingChangeFieldDto>();
+                    foreach (var kv in args)
+                    {
+                        var curVal = await _store.GetConfigAsync(kv.Key, ct).ConfigureAwait(false);
+                        var nextVal = kv.Value is JsonValue jv && jv.TryGetValue<string>(out var s)
+                            ? s
+                            : kv.Value?.ToJsonString() ?? "";
+                        var isSec = kv.Key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+                            || kv.Key.Contains("password", StringComparison.OrdinalIgnoreCase)
+                            || kv.Key.Contains("token", StringComparison.OrdinalIgnoreCase)
+                            || kv.Key.Contains("key", StringComparison.OrdinalIgnoreCase);
+                        fields.Add(new(kv.Key, isSec && curVal is not null ? "••••••••" : curVal, isSec ? "••••••••" : nextVal, isSec));
+                    }
+                    return ("Update system settings",
+                        new AiPendingChangePreviewDto(Target: "System settings", Fields: fields.Count > 0 ? fields : null));
+                }
+
+                case "write_container_file":
+                {
+                    var id = ReadStr(args, "id") ?? "";
+                    var path = ReadStr(args, "path") ?? "file";
+                    var content = ReadStr(args, "content");
+                    return ($"Write file {path} in container \"{Truncate(id, 24)}\"",
+                        new AiPendingChangePreviewDto(Target: id, ContentLabel: path, AfterContent: content));
+                }
+
+                case "apply_k8s_manifest":
+                {
+                    var cluster = ReadStr(args, "cluster") ?? "";
+                    var yaml = ReadStr(args, "yaml", "manifest");
+                    return ($"Apply Kubernetes manifest on cluster \"{cluster}\"",
+                        new AiPendingChangePreviewDto(Target: cluster, ContentLabel: "manifest.yaml", AfterContent: yaml));
+                }
+
+                case "save_stack_secret":
+                {
+                    var stackName = ReadStr(args, "name") ?? "";
+                    var secretName = ReadStr(args, "secretName") ?? "";
+                    var fields = new List<AiPendingChangeFieldDto>
+                    {
+                        new("Stack", null, stackName),
+                        new("Secret name", null, secretName),
+                        new("Value", null, "••••••••", IsSecret: true)
+                    };
+                    return ($"Save secret \"{secretName}\" on stack \"{stackName}\"",
+                        new AiPendingChangePreviewDto(Target: $"{stackName}/{secretName}", Fields: fields));
+                }
+
+                case "container_action":
+                {
+                    var id = ReadStr(args, "id") ?? "";
+                    var act = ReadStr(args, "action") ?? action;
+                    var fields = new List<AiPendingChangeFieldDto>
+                    {
+                        new("Container", null, id),
+                        new("Action", null, act)
+                    };
+                    return ($"{HumanizeToolName(act)} container \"{Truncate(id, 32)}\"",
+                        new AiPendingChangePreviewDto(Target: id, Fields: fields));
+                }
+
+                case "stack_action":
+                {
+                    var stackName = ReadStr(args, "name") ?? "";
+                    var act = ReadStr(args, "action") ?? action;
+                    var fields = new List<AiPendingChangeFieldDto>
+                    {
+                        new("Stack", null, stackName),
+                        new("Action", null, act)
+                    };
+                    return ($"{HumanizeToolName(act)} stack \"{stackName}\"",
+                        new AiPendingChangePreviewDto(Target: stackName, Fields: fields));
+                }
+            }
+        }
+        catch
+        {
+            // Never let preview enrichment block the confirmation workflow.
+        }
+
+        return (defaultSummary, target is not null ? new AiPendingChangePreviewDto(Target: target) : null);
+    }
 
     private void PrunePending()
     {

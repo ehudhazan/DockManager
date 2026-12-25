@@ -306,3 +306,184 @@ export function parseMarkdownBlocks(raw: string): MdBlock[] {
 
   return blocks;
 }
+
+export interface ParsedToolScalarField {
+  key: string;
+  label: string;
+  value: string;
+  isSecret: boolean;
+}
+
+export interface ParsedToolMultilineBlock {
+  key: string;
+  label: string;
+  lang: string;
+  content: string;
+}
+
+export interface ParsedToolArguments {
+  scalarFields: ParsedToolScalarField[];
+  multilineBlocks: ParsedToolMultilineBlock[];
+  prettyJson: string;
+}
+
+export type DiffDisplayRow =
+  | { type: 'same' | 'add' | 'del'; text: string; oldLine: number | null; newLine: number | null }
+  | { type: 'skip'; count: number };
+
+const SECRET_ARG_KEY_RE = /(password|passwd|secret|token|apikey|api_key|privatekey|private_key|passphrase|credential)/i;
+const MULTILINE_ARG_KEY_RE = /^(yaml|composeyaml|manifest|content|script|dockerfile|compose|env|body|command)$/i;
+
+export function formatToolTitle(toolName: string): string {
+  return (toolName || '')
+    .split(/[_\-]+/)
+    .filter(Boolean)
+    .map((part) => {
+      if (part.toLowerCase() === 'k8s') return 'K8s';
+      if (part.toLowerCase() === 'mcp') return 'MCP';
+      if (part.toLowerCase() === 'oidc') return 'OIDC';
+      if (part.toLowerCase() === 'saml') return 'SAML';
+      if (part.toLowerCase() === 'acme') return 'ACME';
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
+}
+
+function humanizeArgKey(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_\-]+/g, ' ')
+    .trim()
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
+function inferArgLang(key: string, content: string): string {
+  const k = key.toLowerCase();
+  if (k.includes('yaml') || k.includes('compose') || k.includes('manifest')) return 'yaml';
+  if (k.includes('json')) return 'json';
+  if (k.includes('script') || k.includes('command') || k === 'cmd') return 'sh';
+  if (k === 'env') return 'env';
+  const trimmed = content.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
+  return 'text';
+}
+
+export function prettyPrintJson(raw: string): string {
+  if (!raw || !raw.trim()) return '{}';
+  try {
+    const parsed = JSON.parse(raw);
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+export function parseToolArgumentsForDisplay(argumentsJson: string, toolName = ''): ParsedToolArguments {
+  const prettyJson = prettyPrintJson(argumentsJson);
+  const scalarFields: ParsedToolScalarField[] = [];
+  const multilineBlocks: ParsedToolMultilineBlock[] = [];
+
+  try {
+    const parsed = JSON.parse(argumentsJson);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const isSecretTool = /secret|password|credential/i.test(toolName);
+      for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+        if (val === undefined || val === null) continue;
+        const isSecret = SECRET_ARG_KEY_RE.test(key) || (isSecretTool && key.toLowerCase() === 'value');
+        const label = humanizeArgKey(key);
+
+        if (isSecret) {
+          scalarFields.push({ key, label, value: '••••••••', isSecret: true });
+          continue;
+        }
+
+        if (typeof val === 'string') {
+          if (val.includes('\n') || val.length > 96 || MULTILINE_ARG_KEY_RE.test(key)) {
+            multilineBlocks.push({
+              key,
+              label,
+              lang: inferArgLang(key, val),
+              content: val
+            });
+          } else {
+            scalarFields.push({ key, label, value: val, isSecret: false });
+          }
+        } else if (typeof val === 'number' || typeof val === 'boolean') {
+          scalarFields.push({ key, label, value: String(val), isSecret: false });
+        } else {
+          multilineBlocks.push({
+            key,
+            label,
+            lang: 'json',
+            content: JSON.stringify(val, null, 2)
+          });
+        }
+      }
+    }
+  } catch {
+    if (argumentsJson.trim()) {
+      multilineBlocks.push({
+        key: 'arguments',
+        label: 'Arguments',
+        lang: 'text',
+        content: argumentsJson
+      });
+    }
+  }
+
+  return { scalarFields, multilineBlocks, prettyJson };
+}
+
+/**
+ * Collapses long unchanged spans of a line diff into `{ type: 'skip', count }` separators
+ * while retaining `contextLines` lines around every added/removed line.
+ */
+export function buildDiffHunks(
+  lines: ReadonlyArray<{ type: 'same' | 'add' | 'del'; text: string }>,
+  contextLines = 3
+): DiffDisplayRow[] {
+  if (lines.length === 0) return [];
+
+  const numbered: Array<{ type: 'same' | 'add' | 'del'; text: string; oldLine: number | null; newLine: number | null }> = [];
+  let oldNum = 1;
+  let newNum = 1;
+  for (const l of lines) {
+    if (l.type === 'same') {
+      numbered.push({ type: 'same', text: l.text, oldLine: oldNum++, newLine: newNum++ });
+    } else if (l.type === 'del') {
+      numbered.push({ type: 'del', text: l.text, oldLine: oldNum++, newLine: null });
+    } else {
+      numbered.push({ type: 'add', text: l.text, oldLine: null, newLine: newNum++ });
+    }
+  }
+
+  const changedIndices: number[] = [];
+  for (let i = 0; i < numbered.length; i += 1) {
+    if (numbered[i].type !== 'same') changedIndices.push(i);
+  }
+  if (changedIndices.length === 0) return [];
+
+  const keep = new Uint8Array(numbered.length);
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(numbered.length - 1, idx + contextLines);
+    for (let k = start; k <= end; k += 1) keep[k] = 1;
+  }
+
+  const out: DiffDisplayRow[] = [];
+  let i = 0;
+  while (i < numbered.length) {
+    if (keep[i]) {
+      out.push(numbered[i]);
+      i += 1;
+    } else {
+      let skipCount = 0;
+      while (i < numbered.length && !keep[i]) {
+        skipCount += 1;
+        i += 1;
+      }
+      out.push({ type: 'skip', count: skipCount });
+    }
+  }
+  return out;
+}

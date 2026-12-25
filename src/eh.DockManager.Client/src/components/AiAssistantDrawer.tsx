@@ -2,7 +2,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
-import { parseMarkdownBlocks, sanitizeAiDisplayText, type MdBlock, type MdInline } from './aiMessageFormat';
+import {
+  buildDiffHunks,
+  formatToolTitle,
+  parseMarkdownBlocks,
+  parseToolArgumentsForDisplay,
+  sanitizeAiDisplayText,
+  type MdBlock,
+  type MdInline
+} from './aiMessageFormat';
+import { computeLineDiff } from './stackHistoryUtils';
 import type {
   AiGuardrailsConfig,
   AiInputMessage,
@@ -13,7 +22,7 @@ import type {
   LlmProviderInfo,
   ViewKey
 } from '../types';
-import { classNames, useDialogA11y, type Notify } from '../ui';
+import { Modal, classNames, useDialogA11y, type Notify } from '../ui';
 
 interface ChatTurn {
   id: string;
@@ -37,7 +46,7 @@ function InlineList({ inlines }: { inlines: MdInline[] }) {
             return (
               <code
                 key={idx}
-                className="rounded bg-ink-950/85 px-1 py-0.5 font-mono text-[11px] text-accent break-all"
+                className="rounded bg-ink-950/85 px-1 py-0.5 font-mono text-[11px] text-accent break-words"
               >
                 {node.text}
               </code>
@@ -61,7 +70,7 @@ function InlineList({ inlines }: { inlines: MdInline[] }) {
                 href={node.href}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-accent underline underline-offset-2 hover:brightness-110 break-all"
+                className="text-accent underline underline-offset-2 hover:brightness-110 break-words"
               >
                 {node.label}
               </a>
@@ -208,6 +217,542 @@ function AiMessageContent({ content }: { content: string }) {
     return <span className="text-slate-400">(empty reply)</span>;
   }
   return <div className="min-w-0 space-y-1.5">{blocks.map((b, i) => renderMdBlock(b, i))}</div>;
+}
+
+function PendingToolCallCard({
+  pending,
+  busy,
+  onConfirm
+}: {
+  pending: AiPendingToolCall;
+  busy: boolean;
+  onConfirm: (approved: boolean) => void;
+}) {
+  const [tab, setTab] = useState<'changes' | 'full' | 'json'>('changes');
+  const [expanded, setExpanded] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const preview = pending.changePreview ?? null;
+  const hasContentDiff =
+    typeof preview?.beforeContent === 'string' && typeof preview?.afterContent === 'string';
+  const hasNewContent =
+    !hasContentDiff && typeof preview?.afterContent === 'string' && preview.afterContent.length > 0;
+  const fields = preview?.fields ?? [];
+
+  const parsedArgs = useMemo(
+    () => parseToolArgumentsForDisplay(pending.argumentsJson, pending.toolName),
+    [pending.argumentsJson, pending.toolName]
+  );
+
+  const lineDiff = useMemo(() => {
+    if (!hasContentDiff) return null;
+    return computeLineDiff(preview!.beforeContent ?? '', preview!.afterContent ?? '');
+  }, [hasContentDiff, preview]);
+
+  const diffHunks = useMemo(() => {
+    if (!lineDiff) return [];
+    return buildDiffHunks(lineDiff.lines, 3);
+  }, [lineDiff]);
+
+  const title = formatToolTitle(pending.toolName);
+  const canExpand =
+    hasContentDiff ||
+    hasNewContent ||
+    parsedArgs.multilineBlocks.length > 0 ||
+    fields.length > 3 ||
+    parsedArgs.prettyJson.length > 260;
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+    } catch {
+      /* clipboard may be unavailable */
+    }
+  };
+
+  const renderBody = (inModal: boolean) => {
+    const scrollLimit = inModal ? 'max-h-[60vh]' : 'max-h-60';
+
+    if (tab === 'json') {
+      return (
+        <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-ink-700 bg-ink-950/85">
+          <div className="flex items-center justify-between gap-2 border-b border-ink-800 bg-ink-900/80 px-2.5 py-1 text-[10px] text-slate-400">
+            <span className="font-mono uppercase tracking-wide">arguments.json</span>
+            <button
+              type="button"
+              onClick={() => void copyText('json', parsedArgs.prettyJson)}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-slate-300 hover:bg-ink-800 hover:text-accent"
+            >
+              <Icon name={copiedKey === 'json' ? 'check' : 'copy'} className="h-3 w-3" />
+              <span>{copiedKey === 'json' ? 'Copied' : 'Copy'}</span>
+            </button>
+          </div>
+          <pre
+            className={classNames(
+              'overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-slate-200',
+              scrollLimit
+            )}
+          >
+            <code>{parsedArgs.prettyJson}</code>
+          </pre>
+        </div>
+      );
+    }
+
+    if (tab === 'full' && typeof preview?.afterContent === 'string') {
+      return (
+        <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-ink-700 bg-ink-950/85">
+          <div className="flex items-center justify-between gap-2 border-b border-ink-800 bg-ink-900/80 px-2.5 py-1 text-[10px] text-slate-400">
+            <span className="truncate font-mono">{preview.contentLabel || 'Proposed content'}</span>
+            <button
+              type="button"
+              onClick={() => void copyText('full', preview.afterContent ?? '')}
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-slate-300 hover:bg-ink-800 hover:text-accent"
+            >
+              <Icon name={copiedKey === 'full' ? 'check' : 'copy'} className="h-3 w-3" />
+              <span>{copiedKey === 'full' ? 'Copied' : 'Copy'}</span>
+            </button>
+          </div>
+          <pre
+            className={classNames(
+              'overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-slate-200',
+              scrollLimit
+            )}
+          >
+            <code>{preview.afterContent}</code>
+          </pre>
+        </div>
+      );
+    }
+
+    return (
+      <div className="min-w-0 space-y-2">
+        {/* Structured before -> after fields */}
+        {fields.length > 0 && (
+          <div className="divide-y divide-ink-800/80 overflow-hidden rounded-lg border border-ink-700/80 bg-ink-950/75">
+            {fields.map((f, idx) => {
+              const hasDiff = f.before !== undefined && f.before !== null && f.before !== f.after;
+              return (
+                <div
+                  key={`${f.label}-${idx}`}
+                  className="flex flex-col gap-1 px-2.5 py-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
+                >
+                  <span className="shrink-0 text-[11px] font-medium text-slate-400">{f.label}</span>
+                  <div className="min-w-0 flex-1 sm:text-right">
+                    {hasDiff ? (
+                      <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+                        <span className="rounded bg-red-950/50 px-1.5 py-0.5 font-mono text-[11px] text-red-300 line-through break-words">
+                          {f.before || '(empty)'}
+                        </span>
+                        <span className="text-[10px] text-slate-500" aria-hidden="true">
+                          →
+                        </span>
+                        <span className="rounded bg-emerald-950/50 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300 break-words">
+                          {f.after ?? '(empty)'}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="font-mono text-[11px] text-slate-200 break-words">
+                        {f.after ?? f.before ?? '—'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Line-by-line diff for compose.yaml / file changes */}
+        {hasContentDiff && lineDiff && (
+          <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-ink-700 bg-ink-950/85">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-800 bg-ink-900/80 px-2.5 py-1.5 text-[10px]">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate font-mono font-semibold text-slate-300">
+                  {preview?.contentLabel || 'Changes'}
+                </span>
+                {lineDiff.identical ? (
+                  <span className="rounded bg-ink-800 px-1.5 py-0.5 text-slate-400">No text changes</span>
+                ) : (
+                  <span className="inline-flex shrink-0 items-center gap-1 font-mono">
+                    <span className="rounded bg-emerald-950/60 px-1.5 py-0.5 text-emerald-300">
+                      +{lineDiff.added}
+                    </span>
+                    <span className="rounded bg-red-950/60 px-1.5 py-0.5 text-red-300">
+                      -{lineDiff.removed}
+                    </span>
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyText('diff', preview?.afterContent ?? '')}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-slate-300 hover:bg-ink-800 hover:text-accent"
+              >
+                <Icon name={copiedKey === 'diff' ? 'check' : 'copy'} className="h-3 w-3" />
+                <span>{copiedKey === 'diff' ? 'Copied' : 'Copy new'}</span>
+              </button>
+            </div>
+            {lineDiff.identical ? (
+              <div className="px-3 py-2.5 text-[11px] text-slate-400">
+                Proposed content is identical to the current file.
+              </div>
+            ) : (
+              <div className={classNames('overflow-auto font-mono text-[11px] leading-relaxed', scrollLimit)}>
+                <div className="min-w-max">
+                  {diffHunks.map((row, ri) =>
+                    row.type === 'skip' ? (
+                      <div
+                        key={`skip-${ri}`}
+                        className="border-y border-ink-800/70 bg-ink-900/70 px-3 py-0.5 text-[10px] text-slate-500"
+                      >
+                        ⋯ {row.count} unchanged {row.count === 1 ? 'line' : 'lines'} ⋯
+                      </div>
+                    ) : (
+                      <div
+                        key={`line-${ri}`}
+                        className={classNames(
+                          'flex items-start px-2 py-0.5',
+                          row.type === 'add'
+                            ? 'bg-emerald-950/50 text-emerald-200'
+                            : row.type === 'del'
+                              ? 'bg-red-950/50 text-red-200'
+                              : 'text-slate-300'
+                        )}
+                      >
+                        <span
+                          className="hidden w-7 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-500 sm:inline-block"
+                          aria-hidden="true"
+                        >
+                          {row.oldLine ?? ''}
+                        </span>
+                        <span
+                          className="hidden w-7 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-500 sm:inline-block"
+                          aria-hidden="true"
+                        >
+                          {row.newLine ?? ''}
+                        </span>
+                        <span
+                          className={classNames(
+                            'w-4 shrink-0 select-none text-center font-semibold',
+                            row.type === 'add'
+                              ? 'text-emerald-400'
+                              : row.type === 'del'
+                                ? 'text-red-400'
+                                : 'text-slate-600'
+                          )}
+                        >
+                          {row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' '}
+                        </span>
+                        <span className="whitespace-pre">{row.text || ' '}</span>
+                      </div>
+                    )
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* New file / manifest content without prior version */}
+        {hasNewContent && (
+          <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-ink-700 bg-ink-950/85">
+            <div className="flex items-center justify-between gap-2 border-b border-ink-800 bg-ink-900/80 px-2.5 py-1 text-[10px] text-slate-400">
+              <span className="truncate font-mono">{preview?.contentLabel || 'Content'}</span>
+              <button
+                type="button"
+                onClick={() => void copyText('new', preview?.afterContent ?? '')}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-slate-300 hover:bg-ink-800 hover:text-accent"
+              >
+                <Icon name={copiedKey === 'new' ? 'check' : 'copy'} className="h-3 w-3" />
+                <span>{copiedKey === 'new' ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+            <pre
+              className={classNames(
+                'overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-slate-200',
+                scrollLimit
+              )}
+            >
+              <code>{preview?.afterContent}</code>
+            </pre>
+          </div>
+        )}
+
+        {/* Fallback parsed parameters when server didn't send custom fields/content */}
+        {!hasContentDiff && !hasNewContent && fields.length === 0 && (
+          <>
+            {parsedArgs.scalarFields.length > 0 && (
+              <div className="divide-y divide-ink-800/80 overflow-hidden rounded-lg border border-ink-700/80 bg-ink-950/75">
+                {parsedArgs.scalarFields.map((f) => (
+                  <div
+                    key={f.key}
+                    className="flex flex-col gap-0.5 px-2.5 py-1.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3"
+                  >
+                    <span className="shrink-0 text-[11px] font-medium text-slate-400">{f.label}</span>
+                    <span className="min-w-0 font-mono text-[11px] text-slate-200 break-words sm:text-right">
+                      {f.value}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {parsedArgs.multilineBlocks.map((b) => (
+              <div
+                key={b.key}
+                className="min-w-0 max-w-full overflow-hidden rounded-lg border border-ink-700 bg-ink-950/85"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-ink-800 bg-ink-900/80 px-2.5 py-1 text-[10px] text-slate-400">
+                  <span className="truncate font-mono">
+                    {b.label} · {b.lang}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText(b.key, b.content)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-slate-300 hover:bg-ink-800 hover:text-accent"
+                  >
+                    <Icon name={copiedKey === b.key ? 'check' : 'copy'} className="h-3 w-3" />
+                    <span>{copiedKey === b.key ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <pre
+                  className={classNames(
+                    'overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-slate-200',
+                    scrollLimit
+                  )}
+                >
+                  <code>{b.content}</code>
+                </pre>
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const renderActions = (closeAfter = false) => (
+    <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center">
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => {
+          if (closeAfter) setExpanded(false);
+          onConfirm(false);
+        }}
+        className="btn-ghost w-full justify-center px-3 py-1.5 text-xs sm:w-auto"
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => {
+          if (closeAfter) setExpanded(false);
+          onConfirm(true);
+        }}
+        className={classNames(
+          'w-full justify-center px-3 py-1.5 text-xs sm:w-auto',
+          pending.isDestructive ? 'btn-danger font-semibold' : 'btn-primary'
+        )}
+      >
+        {busy ? (
+          <Icon name="refreshCw" className="h-3.5 w-3.5 animate-spin" />
+        ) : (
+          <Icon name="check" className="h-3.5 w-3.5" />
+        )}
+        <span>{pending.isDestructive ? 'Confirm & Run' : 'Approve & Run'}</span>
+      </button>
+    </div>
+  );
+
+  return (
+    <>
+      <div
+        className={classNames(
+          'w-full min-w-0 max-w-full rounded-xl border p-3 text-xs',
+          pending.isDestructive
+            ? 'border-red-800/70 bg-red-950/35 text-red-100'
+            : 'border-amber-700/70 bg-amber-950/35 text-amber-100'
+        )}
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <span
+              className={classNames(
+                'mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border',
+                pending.isDestructive
+                  ? 'border-red-800/70 bg-red-950/60 text-red-300'
+                  : 'border-amber-700/60 bg-amber-950/60 text-amber-300'
+              )}
+            >
+              <Icon name={pending.isDestructive ? 'shieldAlert' : 'alertTriangle'} className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-slate-100 break-words">{title}</span>
+                <span className="rounded bg-ink-950/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  {pending.resource}:{pending.action}
+                </span>
+                {pending.isDestructive && (
+                  <span className="rounded border border-red-800/70 bg-red-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-red-300">
+                    Destructive
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] leading-snug text-slate-200/90 break-words">{pending.summary}</p>
+            </div>
+          </div>
+
+          {canExpand && (
+            <button
+              type="button"
+              onClick={() => setExpanded(true)}
+              className="btn-ghost shrink-0 px-2 py-1 text-[11px]"
+              title="Inspect full changes in a larger view"
+              aria-label="Expand proposed changes"
+            >
+              <Icon name="externalLink" className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Expand</span>
+            </button>
+          )}
+        </div>
+
+        {/* View switcher */}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-lg border border-ink-700/80 bg-ink-950/70 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setTab('changes')}
+              className={classNames(
+                'rounded-md px-2 py-0.5 font-medium transition-colors',
+                tab === 'changes' ? 'bg-ink-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              )}
+            >
+              {hasContentDiff ? 'Diff' : 'Changes'}
+            </button>
+            {hasContentDiff && (
+              <button
+                type="button"
+                onClick={() => setTab('full')}
+                className={classNames(
+                  'rounded-md px-2 py-0.5 font-medium transition-colors',
+                  tab === 'full' ? 'bg-ink-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                )}
+              >
+                Full
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setTab('json')}
+              className={classNames(
+                'rounded-md px-2 py-0.5 font-medium transition-colors',
+                tab === 'json' ? 'bg-ink-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+              )}
+            >
+              JSON
+            </button>
+          </div>
+          {preview?.target && (
+            <span className="max-w-full truncate rounded bg-ink-950/70 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+              {preview.target}
+            </span>
+          )}
+        </div>
+
+        {/* Content preview */}
+        <div className="mt-2">{renderBody(false)}</div>
+
+        {pending.isDestructive && (
+          <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-red-800/60 bg-red-950/40 px-2.5 py-1.5 text-[11px] text-red-200">
+            <Icon name="lockKeyhole" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-300" />
+            <span>Destructive action: your TOTP step-up code will be prompted if 2FA is enabled.</span>
+          </div>
+        )}
+
+        <div className="mt-3">{renderActions(false)}</div>
+      </div>
+
+      {/* Expanded full-width review modal for PC & mobile */}
+      {expanded && (
+        <Modal
+          onClose={() => setExpanded(false)}
+          title={`Review change: ${title}`}
+          wide
+        >
+          <div className="min-w-0 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-800 bg-ink-900/60 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-slate-100 break-words">{pending.summary}</div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                  <span className="font-mono text-accent">{pending.toolName}</span>
+                  <span>·</span>
+                  <span className="font-mono">
+                    {pending.resource}:{pending.action}
+                  </span>
+                  {preview?.target && (
+                    <>
+                      <span>·</span>
+                      <span className="font-mono text-slate-300">{preview.target}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="inline-flex shrink-0 rounded-lg border border-ink-700 bg-ink-950/70 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setTab('changes')}
+                  className={classNames(
+                    'rounded-md px-2.5 py-1 font-medium transition-colors',
+                    tab === 'changes' ? 'bg-ink-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                  )}
+                >
+                  {hasContentDiff ? 'Diff' : 'Changes'}
+                </button>
+                {hasContentDiff && (
+                  <button
+                    type="button"
+                    onClick={() => setTab('full')}
+                    className={classNames(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors',
+                      tab === 'full' ? 'bg-ink-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    Full
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTab('json')}
+                  className={classNames(
+                    'rounded-md px-2.5 py-1 font-medium transition-colors',
+                    tab === 'json' ? 'bg-ink-800 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                  )}
+                >
+                  JSON
+                </button>
+              </div>
+            </div>
+
+            {renderBody(true)}
+
+            {pending.isDestructive && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-800/60 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                <Icon name="lockKeyhole" className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
+                <span>Destructive action: your TOTP step-up code will be prompted if 2FA is enabled.</span>
+              </div>
+            )}
+
+            <div className="flex justify-end border-t border-ink-800 pt-3">{renderActions(true)}</div>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
 }
 
 const CONTEXT_PROMPTS: Record<string, string[]> = {
@@ -360,9 +905,25 @@ export function AiAssistantDrawer({
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [archive, setArchive] = useState<ArchivedSession[]>(() => loadArchive(contextKey));
+
+  const isWorking = busy || confirmBusy;
+
+  const stopRequest = useCallback(() => {
+    const ctrl = abortRef.current;
+    if (ctrl && !ctrl.signal.aborted) {
+      ctrl.abort();
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     setTurns(loadSavedTurns(contextKey));
@@ -381,6 +942,7 @@ export function AiAssistantDrawer({
   };
 
   const clearChat = () => {
+    stopRequest();
     setArchive(archiveCurrent(turns));
     setTurns([]);
   };
@@ -443,12 +1005,17 @@ export function AiAssistantDrawer({
       setTurns((prev) => [...prev, userTurn]);
       setDraft('');
       setBusy(true);
+      const controller = new AbortController();
+      abortRef.current = controller;
       try {
-        const res = await api.aiChat({
-          providerId: providerId === '' ? null : Number(providerId),
-          messages: historyPayload,
-          context
-        });
+        const res = await api.aiChat(
+          {
+            providerId: providerId === '' ? null : Number(providerId),
+            messages: historyPayload,
+            context
+          },
+          controller.signal
+        );
         const cleanReply = sanitizeAiDisplayText(res.reply ?? '');
         const content = res.ok
           ? cleanReply || 'Completed checks, but no narrative summary was returned. Expand "MCP tools used" below for details.'
@@ -469,12 +1036,20 @@ export function AiAssistantDrawer({
           }
         ]);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setTurns((prev) => [
-          ...prev,
-          { id: `${Date.now()}-e`, role: 'assistant', content: msg, error: msg }
-        ]);
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          setTurns((prev) => [
+            ...prev,
+            { id: `${Date.now()}-stopped`, role: 'assistant', content: '*Stopped by user.*' }
+          ]);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          setTurns((prev) => [
+            ...prev,
+            { id: `${Date.now()}-e`, role: 'assistant', content: msg, error: msg }
+          ]);
+        }
       } finally {
+        if (abortRef.current === controller) abortRef.current = null;
         setBusy(false);
       }
     },
@@ -490,8 +1065,10 @@ export function AiAssistantDrawer({
 
   const handleConfirm = async (turnId: string, token: string, approved: boolean) => {
     setConfirmBusy(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const res = await api.aiConfirm(token, approved);
+      const res = await api.aiConfirm(token, approved, controller.signal);
       const cleanReply = sanitizeAiDisplayText(res.reply ?? '');
       const content = res.ok
         ? cleanReply || (approved ? 'Executed action.' : 'Cancelled action.')
@@ -512,8 +1089,16 @@ export function AiAssistantDrawer({
       );
       if (approved && res.ok) notify('AI-proposed MCP action completed.', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), 'error');
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        setTurns((prev) => [
+          ...prev,
+          { id: `${Date.now()}-stopped`, role: 'assistant', content: '*Stopped by user.*' }
+        ]);
+      } else {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setConfirmBusy(false);
     }
   };
@@ -755,39 +1340,11 @@ export function AiAssistantDrawer({
                 )}
 
                 {t.pendingToolCall && (
-                  <div className="w-full max-w-[92%] rounded-xl border border-amber-700/70 bg-amber-950/40 p-3 text-xs text-amber-100">
-                    <div className="flex items-center gap-1.5 font-semibold">
-                      <Icon name="alertTriangle" className="h-4 w-4 text-amber-300" />
-                      Confirm MCP Write Action: {t.pendingToolCall.toolName}
-                    </div>
-                    <p className="mt-1 text-[11px] opacity-90">{t.pendingToolCall.summary}</p>
-                    <pre className="mt-1.5 max-h-28 overflow-auto rounded bg-ink-950/70 p-2 font-mono text-[10px] text-slate-200">
-                      {t.pendingToolCall.argumentsJson}
-                    </pre>
-                    {t.pendingToolCall.isDestructive && (
-                      <div className="mt-1 text-[10px] font-medium text-amber-300">
-                        Destructive action: your TOTP step-up code will be prompted if 2FA is enabled.
-                      </div>
-                    )}
-                    <div className="mt-2.5 flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={confirmBusy}
-                        onClick={() => void handleConfirm(t.id, t.pendingToolCall!.token, true)}
-                        className="btn-primary px-2.5 py-1 text-xs"
-                      >
-                        Approve &amp; Run
-                      </button>
-                      <button
-                        type="button"
-                        disabled={confirmBusy}
-                        onClick={() => void handleConfirm(t.id, t.pendingToolCall!.token, false)}
-                        className="btn-ghost px-2.5 py-1 text-xs"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
+                  <PendingToolCallCard
+                    pending={t.pendingToolCall}
+                    busy={confirmBusy}
+                    onConfirm={(approved) => void handleConfirm(t.id, t.pendingToolCall!.token, approved)}
+                  />
                 )}
 
                 {t.provider && (
@@ -806,10 +1363,23 @@ export function AiAssistantDrawer({
               </div>
             ))
           )}
-          {busy && (
-            <div className="flex items-center gap-2 text-xs text-slate-400">
-              <Icon name="refreshCw" className="h-3.5 w-3.5 animate-spin text-accent" />
-              Thinking &amp; querying context tools…
+          {isWorking && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-ink-800 bg-ink-900/60 px-3 py-2 text-xs text-slate-300">
+              <div className="flex min-w-0 items-center gap-2">
+                <Icon name="refreshCw" className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                <span className="truncate">
+                  {confirmBusy ? 'Running confirmed action…' : 'Thinking & querying context tools…'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={stopRequest}
+                className="btn-danger min-h-0 shrink-0 px-2.5 py-1 text-[11px] font-medium"
+                aria-label="Stop AI response"
+              >
+                <Icon name="stopCircle" className="h-3.5 w-3.5" />
+                <span>Stop</span>
+              </button>
             </div>
           )}
         </div>
@@ -818,7 +1388,7 @@ export function AiAssistantDrawer({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            void sendMessage(draft);
+            if (!isWorking) void sendMessage(draft);
           }}
           className="border-t border-ink-700 bg-ink-900/90 p-3"
         >
@@ -832,23 +1402,42 @@ export function AiAssistantDrawer({
                   typeof window !== 'undefined' &&
                   typeof window.matchMedia === 'function' &&
                   window.matchMedia('(pointer: coarse)').matches;
-                if (e.key === 'Enter' && !e.shiftKey && !isMobileTouch) {
+                if (e.key === 'Enter' && !e.shiftKey && !isMobileTouch && !isWorking) {
                   e.preventDefault();
                   void sendMessage(draft);
                 }
               }}
-              placeholder={providers.length === 0 ? 'Configure an LLM provider first…' : 'Ask about this page, logs, containers, stacks, or security…'}
-              disabled={providers.length === 0 || busy}
+              placeholder={
+                providers.length === 0
+                  ? 'Configure an LLM provider first…'
+                  : isWorking
+                    ? 'AI is working… click Stop to cancel'
+                    : 'Ask about this page, logs, containers, stacks, or security…'
+              }
+              disabled={providers.length === 0 || isWorking}
               className="input min-h-[42px] resize-none text-xs"
             />
-            <button
-              type="submit"
-              disabled={providers.length === 0 || busy || !draft.trim()}
-              className="btn-primary h-[42px] shrink-0 px-3"
-              aria-label="Send message"
-            >
-              <Icon name="send" className="h-4 w-4" />
-            </button>
+            {isWorking ? (
+              <button
+                type="button"
+                onClick={stopRequest}
+                className="btn-danger h-[42px] shrink-0 px-3 text-xs font-semibold"
+                aria-label="Stop AI response"
+                title="Stop AI response"
+              >
+                <Icon name="stopCircle" className="h-4 w-4" />
+                <span className="hidden sm:inline">Stop</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={providers.length === 0 || !draft.trim()}
+                className="btn-primary h-[42px] shrink-0 px-3"
+                aria-label="Send message"
+              >
+                <Icon name="send" className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </form>
       </div>

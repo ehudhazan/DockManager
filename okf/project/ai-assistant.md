@@ -4,7 +4,7 @@ title: Contextual AI assistant and smart recommendations
 description: How the built-in contextual AI assistant connects to 7 BYOK LLM providers securely via CryptoVault and pure-C# AWS SigV4, generates contextual recommendations, and runs read-only or user-confirmed MCP tools.
 tags: [ai, llm, bedrock, sigv4, recommendations, mcp, security, ssrf]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-05T11:55:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-25T14:30:00Z }
 sources:
   - id: llm-service
     resource: ../../src/eh.DockManager.Server/Ai/LlmAssistantService.cs
@@ -81,9 +81,15 @@ A dedicated admin **AI & Guardrails** view (`#ai`, `Configure` group in `NAV`, r
   tailored quick prompts (`CONTEXT_PROMPTS`). Assistant replies are rendered via the zero-dependency
   `aiMessageFormat.ts` parser (`parseMarkdownBlocks`/`parseMarkdownInlines`) into native React elements
   (headings, ordered/unordered lists, blockquotes, GFM tables, `http(s)`-only links, and copyable
-  fenced code blocks) while preserving snake_case identifiers (`list_vault_secrets`,
+  fenced code blocks) with word-wrap (`break-words` instead of `break-all` on inline code and links so
+  normal words wrap cleanly to the next line without splitting mid-word) while preserving snake_case
+  identifiers (`list_vault_secrets`,
   `eufy_security_ws`) and stripping any residual LLM protocol markup (`sanitizeAiDisplayText`). When
-  `AiChatResponse.StepLimitReached` is true, the drawer shows a subtle amber notice below the reply.[^ai-drawer][^ai-format]
+  `AiChatResponse.StepLimitReached` is true, the drawer shows a subtle amber notice below the reply.
+  In-flight chat and tool-confirmation requests carry an `AbortController` signal (`api.aiChat` /
+  `api.aiConfirm`) backed by a **Stop** button both in the working status row and in place of the
+  Send button (aborting cancels the server `HttpContext.RequestAborted` token immediately and appends
+  `*Stopped by user.*` instead of an error).[^ai-drawer][^ai-format]
 * **Chat persistence \& History:** The active chat per view is kept in `localStorage` (`ehdm_ai_chat_history_v1`, 20 turns, 20 views). **Clear** now archives the chat into `ehdm_ai_chat_archive_v1` (max 10 sessions per view) instead of discarding it; the drawer's **History** button lists archived sessions and restoring one swaps it in (the current chat is archived first). Browser-local only, never sent to the server.[^ai-drawer]
 * **Prioritized context tools (`GetContextToolsAsync`):** The per-turn tool window selects up to **40**
   scored MCP tools, including a dedicated `vault` view and boosted priority (`viewKeyTools`) for Vault
@@ -107,12 +113,19 @@ A dedicated admin **AI & Guardrails** view (`#ai`, `Configure` group in `NAV`, r
   so all 7 providers compose a clean Markdown diagnosis instead of emitting raw `<tool_call>` XML; if
   a model still omits narrative prose, `BuildFallbackSummaryFromTrace` returns a structured summary
   of completed tool checks and sets `StepLimitReached = true`.[^llm-service]
-* **Scoped tool calls & exact confirmation ID:** Read-only MCP tools within the provider's configured
+* **Scoped tool calls, rich change-preview confirmation & exact confirmation ID:** Read-only MCP tools within the provider's configured
   `mcpScopeCap` and `maxToolSteps` execute automatically so the assistant grounds answers in live
   state. Any write or destructive MCP tool invocation pauses execution, records the exact
   `PendingExecution.ToolCallId` (fixing multi-tool batch confirmations where earlier read-only calls
-  ran in the same turn), and returns a pending tool card to the browser; `POST /api/ai/chat/confirm`
-  requires explicit user approval (plus TOTP step-up when 2FA is active) and logs cleanly to `AuditLogs`.[^llm-service]
+  ran in the same turn), and builds a human-readable summary plus optional `AiPendingChangePreviewDto`
+  (`Target`, `ContentLabel`, `BeforeContent`/`AfterContent`, and structured before/after `Fields` for
+  stacks, stack auto-update/settings, portal apps, system settings, container files, K8s manifests, and
+  masked secrets) via `LlmAssistantService.BuildPendingPreviewAsync`. On the browser,
+  `PendingToolCallCard` renders context-collapsed line diffs (`computeLineDiff` + `buildDiffHunks`
+  with `+N`/`-M` counts and line numbers), before → after field rows, unescaped multiline blocks and
+  pretty-printed `JSON` tabs (`parseToolArgumentsForDisplay`), and an **Expand** full-width `Modal`
+  with responsive PC/mobile action buttons; `POST /api/ai/chat/confirm`
+  requires explicit user approval (plus TOTP step-up when 2FA is active) and logs cleanly to `AuditLogs`.[^llm-service][^ai-drawer][^ai-format]
 
 # Contextual recommendations (`RecommendationsEngine`)
 

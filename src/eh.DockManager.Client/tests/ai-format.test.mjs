@@ -1,8 +1,13 @@
 // File: src/eh.DockManager.Client/tests/ai-format.test.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
+  buildDiffHunks,
+  formatToolTitle,
   parseMarkdownBlocks,
   parseMarkdownInlines,
+  parseToolArgumentsForDisplay,
+  prettyPrintJson,
   sanitizeAiDisplayText
 } from '../.test-build/aiMessageFormat.mjs';
 
@@ -81,6 +86,46 @@ test('parseMarkdownBlocks parses headings, lists, fenced code blocks, and GFM ta
   assert.equal(blocks[3].rows.length, 1);
   assert.equal(blocks[4].lang, 'yaml');
   assert.ok(blocks[4].code.includes('eufy_pw'));
+});
+
+test('AiAssistantDrawer uses word wrap (break-words) instead of mid-word break-all and supports aborting in-flight requests', () => {
+  const src = readFileSync(new URL('../src/components/AiAssistantDrawer.tsx', import.meta.url), 'utf8');
+  assert.equal(src.includes('break-all'), false, 'AiAssistantDrawer must not use break-all');
+  assert.equal(src.includes('break-words'), true, 'AiAssistantDrawer must use break-words');
+  assert.equal(src.includes('AbortController'), true, 'AiAssistantDrawer must support AbortController cancellation');
+  assert.equal(src.includes('Stop AI response'), true, 'AiAssistantDrawer must expose a Stop button while working');
+});
+
+test('parseToolArgumentsForDisplay extracts multiline YAML, masks secrets, and pretty-prints JSON', () => {
+  const raw = JSON.stringify({
+    name: 'eufy',
+    yaml: 'services:\n  web:\n    image: nginx:1.27\n',
+    apiKey: 'sk-super-secret-123'
+  });
+  const parsed = parseToolArgumentsForDisplay(raw, 'save_stack');
+  assert.equal(parsed.scalarFields.some((f) => f.key === 'name' && f.value === 'eufy'), true);
+  assert.equal(parsed.scalarFields.some((f) => f.key === 'apiKey' && f.isSecret && f.value === '••••••••'), true);
+  assert.equal(parsed.multilineBlocks.length, 1);
+  assert.equal(parsed.multilineBlocks[0].lang, 'yaml');
+  assert.ok(parsed.multilineBlocks[0].content.includes('\n  web:\n'));
+  assert.ok(prettyPrintJson(raw).includes('\n  "name": "eufy"'));
+  assert.equal(formatToolTitle('apply_k8s_manifest'), 'Apply K8s Manifest');
+});
+
+test('buildDiffHunks collapses long unchanged spans with context lines and line numbers', () => {
+  const lines = [];
+  for (let i = 1; i <= 12; i += 1) lines.push({ type: 'same', text: `line ${i}` });
+  lines.push({ type: 'del', text: 'image: nginx:1.25' });
+  lines.push({ type: 'add', text: 'image: nginx:1.27' });
+  for (let i = 14; i <= 25; i += 1) lines.push({ type: 'same', text: `line ${i}` });
+
+  const hunks = buildDiffHunks(lines, 2);
+  assert.equal(hunks[0].type, 'skip');
+  assert.equal(hunks[0].count, 10);
+  assert.equal(hunks.some((r) => r.type === 'del' && r.oldLine === 13 && r.newLine === null), true);
+  assert.equal(hunks.some((r) => r.type === 'add' && r.oldLine === null && r.newLine === 13), true);
+  assert.equal(hunks[hunks.length - 1].type, 'skip');
+  assert.equal(hunks[hunks.length - 1].count, 10);
 });
 
 console.log(`ai-format.test.mjs: ${passed} checks passed`);

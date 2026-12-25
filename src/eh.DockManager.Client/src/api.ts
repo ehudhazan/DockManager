@@ -165,8 +165,13 @@ function safeParse(text: string): Record<string, unknown> {
 }
 
 const get = <T>(path: string) => req<T>(path);
-const post = <T>(path: string, body?: unknown) =>
-  req<T>(path, { method: 'POST', headers: jsonHeaders, body: body === undefined ? undefined : JSON.stringify(body) });
+const post = <T>(path: string, body?: unknown, signal?: AbortSignal) =>
+  req<T>(path, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal
+  });
 const put = <T>(path: string, body?: unknown) =>
   req<T>(path, { method: 'PUT', headers: jsonHeaders, body: body === undefined ? undefined : JSON.stringify(body) });
 const del = <T>(path: string) => req<T>(path, { method: 'DELETE' });
@@ -742,10 +747,12 @@ export const api = {
   listAiModels: (payload: import('./types').AiProviderProbeRequest) =>
     post<import('./types').AiModelListResult>('/api/ai/providers/models', payload),
   aiTools: () => get<import('./types').AiToolDescriptor[]>('/api/ai/tools'),
-  aiChat: (payload: { providerId?: number | null; messages: AiInputMessage[]; context?: AiPageContext }) =>
-    post<AiChatResponse>('/api/ai/chat', payload),
-  aiConfirm: (token: string, approved: boolean) =>
-    post<AiChatResponse>('/api/ai/chat/confirm', { token, approved }),
+  aiChat: (
+    payload: { providerId?: number | null; messages: AiInputMessage[]; context?: AiPageContext },
+    signal?: AbortSignal
+  ) => post<AiChatResponse>('/api/ai/chat', payload, signal),
+  aiConfirm: (token: string, approved: boolean, signal?: AbortSignal) =>
+    post<AiChatResponse>('/api/ai/chat/confirm', { token, approved }, signal),
 
   // ── HTTP Fallback Interactive Terminal ───────────────────────────────────
   createTerminalSession: (payload: TerminalSessionCreateRequest) =>

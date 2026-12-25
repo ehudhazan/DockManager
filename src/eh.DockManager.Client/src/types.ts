@@ -1030,6 +1030,21 @@ export interface AiToolTraceItem {
   outputPreview: string;
 }
 
+export interface AiPendingChangeField {
+  label: string;
+  before?: string | null;
+  after?: string | null;
+  isSecret?: boolean;
+}
+
+export interface AiPendingChangePreview {
+  target?: string | null;
+  contentLabel?: string | null;
+  beforeContent?: string | null;
+  afterContent?: string | null;
+  fields?: AiPendingChangeField[] | null;
+}
+
 export interface AiPendingToolCall {
   token: string;
   toolName: string;
@@ -1038,6 +1053,7 @@ export interface AiPendingToolCall {
   isDestructive: boolean;
   argumentsJson: string;
   summary: string;
+  changePreview?: AiPendingChangePreview | null;
 }
 
 export interface AiTurnUsage {

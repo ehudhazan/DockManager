@@ -276,6 +276,7 @@
     "PUT /api/templates/config": "Optional custom JSON template catalog URL setting (excluded from MCP).",
     "POST /api/templates/render": "Render a Compose template with user variables into the Stacks YAML editor (excluded from MCP).",
     "POST /api/ai/chat/stream": "SSE streaming variant of the browser AI assistant chat endpoint (excluded from MCP alongside /api/ai/chat).",
-    "GET /api/clusters/{id:long}/yaml": "Live Kubernetes resource YAML inspector for browser Kubernetes view (excluded from MCP)."
+    "GET /api/clusters/{id:long}/yaml": "Live Kubernetes resource YAML inspector for browser Kubernetes view (excluded from MCP).",
+    "GET /api/system/alerts": "Aggregated actionable health alerts for TopBar Alert Center badge and drawer (excluded from MCP)."
   }
 }

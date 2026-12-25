@@ -2069,6 +2069,113 @@ system.MapGet("/recommendations", async (HttpContext ctx, CancellationToken ct) 
     return Results.Json(await recommendations.GetRecommendationsAsync(view, hostId, target, ct));
 }).RequireAuthorization("eh-admin");
 
+system.MapGet("/alerts", async (PortalUptimeMonitor uptimeMonitor, ScheduledBackupService backupSvc, ScheduledCveScanService cveSvc, CancellationToken ct) =>
+{
+    var alerts = new List<object>();
+
+    if (vaultService.IsSealed)
+    {
+        alerts.Add(new
+        {
+            id = "vault-sealed",
+            severity = "warn",
+            title = "Secret Vault is sealed",
+            detail = "Stacks requiring Tier-2 secrets or unmaterialized tmpfs secrets cannot start until unsealed.",
+            view = "vault",
+            aiPrompt = "The Secret Vault is currently sealed. Explain what is affected and how to safely unseal it."
+        });
+    }
+
+    var pendingUsers = (await store.GetUsersAsync(ct)).Count(u => u.Role == UserRole.Pending);
+    if (pendingUsers > 0)
+    {
+        alerts.Add(new
+        {
+            id = "pending-users",
+            severity = "info",
+            title = $"{pendingUsers} pending user{(pendingUsers == 1 ? "" : "s")} awaiting approval",
+            detail = "Review and approve or remove newly registered SSO accounts.",
+            view = "access",
+            tab = "users"
+        });
+    }
+
+    var certInfo = certificateManager.GetServerCertificateInfo();
+    var daysLeft = (certInfo.NotAfter - DateTimeOffset.UtcNow).TotalDays;
+    if (daysLeft < 14)
+    {
+        alerts.Add(new
+        {
+            id = "cert-expiring",
+            severity = daysLeft < 3 ? "bad" : "warn",
+            title = $"TLS certificate expires in {Math.Max(0, (int)Math.Floor(daysLeft))} days",
+            detail = $"Subject: {certInfo.Subject}",
+            view = "settings",
+            aiPrompt = "Our TLS certificate is expiring soon. Check ACME / certificate settings and advise."
+        });
+    }
+
+    foreach (var st in await store.GetStacksAsync(ct))
+    {
+        if (st.State == StackState.Degraded || !string.IsNullOrWhiteSpace(st.LastError))
+        {
+            alerts.Add(new
+            {
+                id = $"stack-{st.Name}",
+                severity = "bad",
+                title = $"Stack '{st.Name}' needs attention",
+                detail = st.LastError ?? $"State is {st.State}",
+                view = "stacks",
+                stack = st.Name,
+                aiPrompt = $"Stack '{st.Name}' has state {st.State} and error: {st.LastError ?? "none"}. Inspect its containers and logs to diagnose."
+            });
+        }
+    }
+
+    foreach (var up in uptimeMonitor.GetSummaries().Where(s => !s.Up))
+    {
+        alerts.Add(new
+        {
+            id = $"uptime-{up.Subdomain}",
+            severity = "bad",
+            title = $"Portal app '{up.Subdomain}' is down",
+            detail = $"Last probe HTTP {up.LastStatusCode ?? 0} ({up.LastLatencyMs ?? 0}ms) · {up.UptimePercent}% uptime",
+            view = "portal",
+            aiPrompt = $"Portal app '{up.Subdomain}' is failing synthetic uptime checks (HTTP {up.LastStatusCode ?? 0}). Diagnose why."
+        });
+    }
+
+    var bkCfg = await backupSvc.GetConfigAsync(ct);
+    if (bkCfg.Enabled && bkCfg.LastStatus == "failed")
+    {
+        alerts.Add(new
+        {
+            id = "backup-failed",
+            severity = "warn",
+            title = "Last scheduled backup failed",
+            detail = bkCfg.LastError ?? "Check backup settings and S3 credentials.",
+            view = "settings",
+            tab = "backup"
+        });
+    }
+
+    var cveCfg = await cveSvc.GetConfigAsync(ct);
+    if (cveCfg.Enabled && cveCfg.LastCriticalOrHighCount > 0)
+    {
+        alerts.Add(new
+        {
+            id = "cve-high",
+            severity = "warn",
+            title = $"{cveCfg.LastCriticalOrHighCount} High/Critical CVEs detected",
+            detail = $"Across {cveCfg.LastContainersScanned} scanned containers ({cveCfg.LastTotalVulnerabilities} total).",
+            view = "settings",
+            tab = "system"
+        });
+    }
+
+    return Results.Json(new { alerts });
+}).RequireAuthorization("eh-admin");
+
 // Aggregate dashboard: overall totals for the selected host, a per-container table, and one
 // panel per configured host. Results are cached briefly so a poll or a second viewer does not
 // multiply the Docker stats fan-out.
@@ -4512,9 +4619,36 @@ containers.MapPost("/", async (HttpContext ctx, CancellationToken ct) =>
 
 containers.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
 {
+    var hostParam = ctx.Request.Query["hostId"].FirstOrDefault();
+    if (string.Equals(hostParam, "all", StringComparison.OrdinalIgnoreCase))
+    {
+        var allHosts = (await store.GetDockerHostsAsync(ct)).Where(h => h.Enabled).ToList();
+        var merged = new JsonArray();
+        foreach (var h in allHosts)
+        {
+            try
+            {
+                var c = await dockerFactory.GetAsync(h.Id, ct);
+                using var doc = await c.ListContainersAsync(true, ct);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in doc.RootElement.EnumerateArray())
+                    {
+                        var node = JsonNode.Parse(el.GetRawText())?.AsObject();
+                        if (node is null) continue;
+                        node["_hostId"] = h.Id;
+                        node["_hostName"] = h.Name;
+                        merged.Add(node);
+                    }
+                }
+            }
+            catch { /* skip offline host in fleet fan-out */ }
+        }
+        return Results.Content(merged.ToJsonString(), "application/json");
+    }
     var client = await ClientForAsync(ctx, ct);
-    using var doc = await client.ListContainersAsync(true, ct);
-    return Results.Content(doc.RootElement.GetRawText(), "application/json");
+    using var singleDoc = await client.ListContainersAsync(true, ct);
+    return Results.Content(singleDoc.RootElement.GetRawText(), "application/json");
 });
 
 containers.MapGet("/{id}", async (string id, HttpContext ctx, CancellationToken ct) =>

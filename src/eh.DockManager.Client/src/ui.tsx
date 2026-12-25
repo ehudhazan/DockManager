@@ -1527,7 +1527,8 @@ export function YamlEditor({
   validate,
   className,
   ariaLabel = 'Compose YAML',
-  placeholder
+  placeholder,
+  onSave
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -1537,6 +1538,7 @@ export function YamlEditor({
   className?: string;
   ariaLabel?: string;
   placeholder?: string;
+  onSave?: () => void;
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -1618,6 +1620,12 @@ export function YamlEditor({
     const el = event.currentTarget;
     const start = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? 0;
+
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && onSave) {
+      event.preventDefault();
+      onSave();
+      return;
+    }
 
     if (event.key === ' ' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();

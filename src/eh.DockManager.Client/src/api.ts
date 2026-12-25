@@ -47,6 +47,7 @@ import type {
   StackGitOpsConfig,
   StackGitOpsSyncResult,
   StackLogLine,
+  SystemAlertItem,
   PortalAppInput,
   PortalCandidatesResponse,
   PortalProxyLogEntry,
@@ -257,6 +258,7 @@ export const api = {
 
   // ── System ──────────────────────────────────────────────────────────────
   systemInfo: () => get<SystemInfo>('/api/system/info'),
+  systemAlerts: () => get<{ alerts: SystemAlertItem[] }>('/api/system/alerts'),
   health: () => get<HealthInfo>('/api/system/health'),
   network: (hostId?: number) => get<NetworkSummary>(`/api/system/network${hostId ? `?hostId=${hostId}` : ''}`),
   dashboard: (hostId?: number, fresh = false) => {
@@ -500,8 +502,10 @@ export const api = {
     ),
 
   // ── Containers ──────────────────────────────────────────────────────────
-  containers: (hostId?: number) =>
-    get<DockerContainerSummary[]>(`/api/containers${hostId ? `?hostId=${hostId}` : ''}`),
+  containers: (hostId?: number | 'all') =>
+    get<DockerContainerSummary[]>(
+      `/api/containers${hostId === 'all' ? '?hostId=all' : hostId ? `?hostId=${hostId}` : ''}`
+    ),
   container: (id: string, hostId?: number) =>
     get<Record<string, unknown>>(`/api/containers/${encodeURIComponent(id)}${hostId ? `?hostId=${hostId}` : ''}`),
   containerAction: (id: string, action: string, hostId?: number) =>

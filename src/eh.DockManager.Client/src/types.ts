@@ -167,6 +167,17 @@ export interface AppTemplatesConfig {
   customCatalogUrl?: string | null;
 }
 
+export interface SystemAlertItem {
+  id: string;
+  severity: 'bad' | 'warn' | 'info' | string;
+  title: string;
+  detail: string;
+  view: CanonicalViewKey;
+  tab?: string;
+  stack?: string;
+  aiPrompt?: string;
+}
+
 export interface PortalProxyLogEntry {
   timestamp: string;
   subdomain: string;

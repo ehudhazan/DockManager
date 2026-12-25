@@ -29,6 +29,8 @@ import { StackGitOpsPanel } from './components/StackGitOpsPanel';
 import { StackLogsModal } from './components/StackLogsModal';
 import { AppTemplatesModal } from './components/AppTemplatesModal';
 import { ScheduledCvePanel } from './components/ScheduledCvePanel';
+import { TopologyView } from './components/TopologyView';
+import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { MySessionsPanel, RbacRolesPanel, RbacTeamsPanel, AdminUserSessionsPanel } from './components/SessionAndRbacPanels';
 import { splitScopeTokens } from './components/scopeUtils';
 import {
@@ -297,6 +299,8 @@ export default function App() {
 
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [eventsOpen, setEventsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [systemAlerts, setSystemAlerts] = useState<import('./types').SystemAlertItem[]>([]);
   const [serverDefaults, setServerDefaults] = useState<{ theme?: ThemeMode }>({});
   const { mode: themeMode, setMode: setThemeMode } = useTheme(serverDefaults.theme);
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistentState<boolean>('ehdm.sidebar.collapsed', false);
@@ -458,6 +462,8 @@ export default function App() {
   }, [session?.authenticated, isAdmin, canAccessVault, view, navigate]);
 
   useEffect(() => {
+    let gPending = false;
+    let gTimer: number | null = null;
     const onKey = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
@@ -469,21 +475,57 @@ export default function App() {
         setAiOpen((open) => !open);
         return;
       }
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+
       if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        const target = event.target as HTMLElement | null;
-        const tag = target?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
         const search = document.querySelector<HTMLInputElement>('[data-search-input]');
         if (search) {
           event.preventDefault();
           search.focus();
           search.select();
         }
+        return;
+      }
+      if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+        const k = event.key.toLowerCase();
+        if (gPending) {
+          gPending = false;
+          if (gTimer !== null) window.clearTimeout(gTimer);
+          const jumpMap: Record<string, CanonicalViewKey> = {
+            p: 'portal',
+            d: 'dashboard',
+            c: 'containers',
+            s: 'stacks',
+            r: 'resources',
+            v: 'vault',
+            m: 'monitor',
+            a: 'audit'
+          };
+          if (jumpMap[k]) {
+            event.preventDefault();
+            navigate(jumpMap[k]);
+          }
+          return;
+        }
+        if (k === 'g') {
+          gPending = true;
+          gTimer = window.setTimeout(() => { gPending = false; }, 900);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (gTimer !== null) window.clearTimeout(gTimer);
+    };
+  }, [navigate]);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -491,6 +533,10 @@ export default function App() {
     api.systemSettings()
       .then((s) => setServerDefaults({ theme: s.defaultTheme }))
       .catch(() => undefined);
+    const loadAlerts = () => api.systemAlerts().then((r) => setSystemAlerts(r.alerts ?? [])).catch(() => undefined);
+    loadAlerts();
+    const timer = window.setInterval(loadAlerts, 60_000);
+    return () => window.clearInterval(timer);
   }, [isAdmin]);
 
   const openTerminal = useCallback<OpenTerminal>((title, url) => {
@@ -593,6 +639,7 @@ export default function App() {
           terminalOpen={terminalOpen}
           onOpenTerminals={() => setTerminalOpen(true)}
           onOpenEvents={() => setEventsOpen(true)}
+          alertCount={systemAlerts.length}
           themeMode={themeMode}
           onSetTheme={setThemeMode}
           onOpenAi={() => setAiOpen((o) => !o)}
@@ -789,10 +836,13 @@ export default function App() {
                 notify('Portal discovery refreshed', 'success');
               }
             },
-            { label: 'Toggle terminal drawer', icon: 'terminal', run: () => setTerminalOpen((o) => !o) }
+            { label: 'Toggle terminal drawer', icon: 'terminal', run: () => setTerminalOpen((o) => !o) },
+            { label: 'Keyboard shortcuts (?)', icon: 'keyboard', run: () => setShortcutsOpen(true) }
           ]}
         />
       )}
+
+      {shortcutsOpen && <KeyboardShortcutsModal onClose={() => setShortcutsOpen(false)} />}
 
       {inspector && (
         <ContainerInspector
@@ -856,6 +906,9 @@ export default function App() {
         <EventsDrawerModal
           onClose={() => setEventsOpen(false)}
           notify={notify}
+          alerts={systemAlerts}
+          onNavigate={navigate}
+          onAskAi={(prompt) => openAskAi(prompt)}
           onOpenAudit={() => {
             setEventsOpen(false);
             navigate('audit', { tab: 'audit' });
@@ -1130,6 +1183,7 @@ function TopBar({
   terminalOpen,
   onOpenTerminals,
   onOpenEvents,
+  alertCount = 0,
   themeMode,
   onSetTheme,
   onOpenAi,
@@ -1149,6 +1203,7 @@ function TopBar({
   terminalOpen: boolean;
   onOpenTerminals: () => void;
   onOpenEvents: () => void;
+  alertCount?: number;
   themeMode: ThemeMode;
   onSetTheme: (mode: ThemeMode) => void;
   onOpenAi: () => void;
@@ -1261,12 +1316,17 @@ function TopBar({
         {isAdmin && (
           <button
             type="button"
-            className="btn-ghost px-2 py-1 text-xs"
+            className="btn-ghost relative px-2 py-1 text-xs"
             onClick={onOpenEvents}
-            title="Recent events (7-day history)"
-            aria-label="Recent events"
+            title={alertCount > 0 ? `${alertCount} active alert(s) & recent events` : 'Recent events & alerts'}
+            aria-label={alertCount > 0 ? `${alertCount} active alerts` : 'Recent events'}
           >
             <Icon name="bell" className="h-4 w-4" />
+            {alertCount > 0 && (
+              <span className="absolute -right-0.5 -top-0.5 inline-flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white shadow">
+                {alertCount > 9 ? '9+' : alertCount}
+              </span>
+            )}
           </button>
         )}
 
@@ -6661,6 +6721,19 @@ function StacksView({
                   serverIssues={serverIssues}
                   vaultSecretNames={vaultSecretNames}
                   validate={validateYaml}
+                  onSave={async () => {
+                    if (!selected) return;
+                    try {
+                      await api.saveStack(selected, { yaml, env: envText });
+                      setOriginal(yaml);
+                      setOriginalEnv(envText);
+                      load();
+                      loadYamlHistory(selected);
+                      notify(`Saved ${selected}`, 'success');
+                    } catch (err) {
+                      notify((err as Error).message, 'error');
+                    }
+                  }}
                   className="h-96"
                   ariaLabel="Compose YAML for this stack"
                   placeholder="name: my-stack&#10;services:&#10;  app:&#10;    image: nginx:alpine"
@@ -8023,10 +8096,11 @@ function ContainersView({
   const [expanded, setExpanded] = useState<string | null>(null);
   const [liveSamples, setLiveSamples] = useState<Record<string, MetricSample>>({});
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.containers', 5);
+  const [fleetMode, setFleetMode] = usePersistentState<boolean>('ehdm.containers.fleetMode', false);
 
   const load = useCallback(() => {
-    api.containers(activeHost).then(setContainers).catch((e) => notify((e as Error).message, 'error'));
-  }, [activeHost, notify]);
+    api.containers(fleetMode ? 'all' : activeHost).then(setContainers).catch((e) => notify((e as Error).message, 'error'));
+  }, [activeHost, fleetMode, notify]);
 
   useEffect(() => {
     setSelected(new Set());
@@ -8148,10 +8222,14 @@ function ContainersView({
         eyebrow="Workloads"
         title="Containers"
         icon="box"
-        subtitle="Everything running on the selected host."
+        subtitle={fleetMode ? 'Fleet view across all enabled Docker hosts.' : 'Everything running on the selected host.'}
         info="Click any container name to open Overview, Stats, Logs and Files. Select multiple containers for bulk start/stop/restart/remove. On mobile, swipe a card right for start/stop & restart or left for exec & remove."
         actions={
           <>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-ink-700/70 bg-ink-900/50 px-2.5 py-1.5 text-xs text-slate-300" title="Show containers across all enabled Docker hosts">
+              <input type="checkbox" checked={fleetMode} onChange={(e) => setFleetMode(e.target.checked)} />
+              <span>All hosts</span>
+            </label>
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
             <button className="btn-ghost" onClick={load}><Icon name="refreshCw" className="h-4 w-4" /> Refresh</button>
             <button className="btn-primary" onClick={() => setView('resources', { tab: 'images' })} title="Pick an image to run a new container" aria-label="Run image">
@@ -8609,6 +8687,9 @@ function ContainerProcessesPanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
+  const [logExclude, setLogExclude] = useState('');
+  const [logSeverity, setLogSeverity] = useState<'all' | 'error' | 'warn' | '5xx'>('all');
+  const [logWrap, setLogWrap] = useState(true);
 
   const fetchTop = useCallback(() => {
     api.containerTop(id, hostId)
@@ -9172,6 +9253,9 @@ function ContainerInspector({
   const [autoScroll, setAutoScroll] = useState(true);
   const [logTail, setLogTail] = useState(300);
   const [filter, setFilter] = useState('');
+  const [logExclude, setLogExclude] = useState('');
+  const [logSeverity, setLogSeverity] = useState<'all' | 'error' | 'warn' | '5xx'>('all');
+  const [logWrap, setLogWrap] = useState(true);
   const logBoxRef = useRef<HTMLPreElement | null>(null);
   const programmaticScrollRef = useRef(false);
   const [path, setPath] = useState('/');
@@ -9305,6 +9389,10 @@ function ContainerInspector({
   };
 
   const visibleLogs = logs.filter((entry) => {
+    if (logSeverity === 'error' && !/(error|err\b|exception|fatal|panic|fail)/i.test(entry.line)) return false;
+    if (logSeverity === 'warn' && !/(warn|warning|deprecated)/i.test(entry.line)) return false;
+    if (logSeverity === '5xx' && !/\b5\d\d\b/.test(entry.line)) return false;
+    if (logExclude.trim() && entry.line.toLowerCase().includes(logExclude.trim().toLowerCase())) return false;
     if (!filter) return true;
     try {
       return new RegExp(filter, 'i').test(entry.line);
@@ -9721,6 +9809,47 @@ function ContainerInspector({
                 >
                   <Icon name="download" className="h-3.5 w-3.5" /> .log
                 </button>
+                {onAskAi && visibleLogs.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-ghost px-2 py-1 text-xs text-accent"
+                    onClick={() => {
+                      const snippet = visibleLogs.slice(-40).map((l) => l.line).join('\n');
+                      onAskAi(`Analyze these logs from container "${displayName}" and explain any errors or root causes:\n\n\`\`\`\n${snippet}\n\`\`\``);
+                    }}
+                  >
+                    <Icon name="sparkles" className="h-3.5 w-3.5" /> Explain with AI
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <input
+                  className="input w-44 py-1 text-xs"
+                  placeholder="Exclude pattern (e.g. health)…"
+                  value={logExclude}
+                  onChange={(e) => setLogExclude(e.target.value)}
+                />
+                <div className="flex items-center gap-1">
+                  {(['all', 'error', 'warn', '5xx'] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => setLogSeverity(lvl)}
+                      className={classNames(
+                        'rounded-lg border px-2 py-0.5 text-[11px] uppercase',
+                        logSeverity === lvl
+                          ? 'border-accent/60 bg-accent/20 text-white'
+                          : 'border-ink-800 bg-ink-900 text-slate-400 hover:text-slate-200'
+                      )}
+                    >
+                      {lvl}
+                    </button>
+                  ))}
+                </div>
+                <label className="ml-auto inline-flex items-center gap-1 text-slate-400">
+                  <input type="checkbox" checked={logWrap} onChange={(e) => setLogWrap(e.target.checked)} />
+                  Wrap lines
+                </label>
               </div>
               <pre
                 ref={logBoxRef}
@@ -9731,7 +9860,10 @@ function ContainerInspector({
                   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
                   if (!nearBottom && autoScroll) setAutoScroll(false);
                 }}
-                className="max-h-[68vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs leading-relaxed"
+                className={classNames(
+                  'max-h-[68vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-xs leading-relaxed',
+                  logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                )}
               >
                 {visibleLogs.map((entry, index) => (
                   <div key={index} className={entry.stream === 'stderr' ? 'text-amber-300' : 'text-slate-300'}>
@@ -10757,6 +10889,9 @@ function PodLogsModal({
   const [text, setText] = useState('');
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState('');
+  const [logExclude, setLogExclude] = useState('');
+  const [logSeverity, setLogSeverity] = useState<'all' | 'error' | 'warn' | '5xx'>('all');
+  const [logWrap, setLogWrap] = useState(true);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -10852,7 +10987,7 @@ function imageShortId(image: DockerImageSummary): string {
   return image.Id.replace(/^sha256:/, '').slice(0, 12);
 }
 
-type ResourcesTabKey = 'images' | 'volumes' | 'networks';
+type ResourcesTabKey = 'images' | 'volumes' | 'networks' | 'topology';
 
 function ResourcesView({
   activeHost,
@@ -10870,7 +11005,7 @@ function ResourcesView({
   onTabChange?: (tab: ResourcesTabKey) => void;
 }) {
   const [localTab, setLocalTab] = useState<ResourcesTabKey>('images');
-  const validTabs: readonly ResourcesTabKey[] = ['images', 'volumes', 'networks'];
+  const validTabs: readonly ResourcesTabKey[] = ['images', 'volumes', 'networks', 'topology'];
   const tab: ResourcesTabKey = activeTab && (validTabs as readonly string[]).includes(activeTab)
     ? (activeTab as ResourcesTabKey)
     : localTab;
@@ -10885,8 +11020,8 @@ function ResourcesView({
         eyebrow="Workloads"
         title="Docker Resources"
         icon="hardDrive"
-        subtitle="Container images, private registries, persistent volumes and Docker networks on the active host."
-        info="Unified resource management for the selected Docker host: pull/build/prune images, manage registry credentials, inspect/prune persistent volumes, and create or attach bridge/overlay/macvlan networks."
+        subtitle="Container images, private registries, persistent volumes, Docker networks and live topology."
+        info="Unified resource management for the selected Docker host: pull/build/prune images, manage registry credentials, inspect/backup/prune persistent volumes, manage networks, and inspect live topology."
       />
 
       <Tabs
@@ -10895,13 +11030,15 @@ function ResourcesView({
         tabs={[
           { key: 'images', label: 'Images & Registries', icon: 'disc' },
           { key: 'volumes', label: 'Volumes', icon: 'hardDrive' },
-          { key: 'networks', label: 'Networks', icon: 'network' }
+          { key: 'networks', label: 'Networks', icon: 'network' },
+          { key: 'topology', label: 'Topology', icon: 'gitBranch' }
         ]}
       />
 
       {tab === 'images' && <ImagesAndRegistriesView embedded activeHost={activeHost} notify={notify} setView={setView} />}
       {tab === 'volumes' && <VolumesView embedded activeHost={activeHost} notify={notify} setView={setView} onAskAi={onAskAi} />}
       {tab === 'networks' && <NetworksView embedded activeHost={activeHost} notify={notify} setView={setView} onAskAi={onAskAi} />}
+      {tab === 'topology' && <TopologyView activeHost={activeHost} onInspectContainer={(id) => setView('containers', { inspect: id })} />}
     </div>
   );
 }
@@ -14907,12 +15044,19 @@ function SettingsView({
 function EventsDrawerModal({
   onClose,
   notify,
-  onOpenAudit
+  onOpenAudit,
+  alerts = [],
+  onNavigate,
+  onAskAi
 }: {
   onClose: () => void;
   notify: Notify;
   onOpenAudit: () => void;
+  alerts?: import('./types').SystemAlertItem[];
+  onNavigate?: (view: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
+  onAskAi?: (prompt: string) => void;
 }) {
+  const [drawerTab, setDrawerTab] = useState<'alerts' | 'events'>(alerts.length > 0 ? 'alerts' : 'events');
   const [events, setEvents] = useState<RecentEventItem[]>([]);
   const [level, setLevel] = useState('');
   const [kind, setKind] = useState('');
@@ -14929,8 +15073,72 @@ function EventsDrawerModal({
   useEffect(load, [load]);
 
   return (
-    <Modal title="Recent events (7-day history)" onClose={onClose} wide>
+    <Modal title="Alerts & Recent Activity" onClose={onClose} wide>
       <div className="space-y-3">
+        <Tabs
+          value={drawerTab}
+          onChange={setDrawerTab}
+          tabs={[
+            { key: 'alerts', label: 'Active Alerts', badge: alerts.length > 0 ? alerts.length : undefined, icon: 'alertTriangle' },
+            { key: 'events', label: 'Recent Events (7d)', icon: 'bell' }
+          ]}
+        />
+
+        {drawerTab === 'alerts' && (
+          <div className="space-y-2">
+            {alerts.length === 0 ? (
+              <EmptyState icon="check" title="All clear" hint="No active health, certificate, Vault, backup, or stack alerts." />
+            ) : (
+              alerts.map((al) => (
+                <div
+                  key={al.id}
+                  className={classNames(
+                    'flex flex-wrap items-start justify-between gap-2 rounded-xl border p-3 text-xs',
+                    al.severity === 'bad'
+                      ? 'border-rose-500/35 bg-rose-500/10'
+                      : al.severity === 'warn'
+                        ? 'border-amber-500/35 bg-amber-500/10'
+                        : 'border-sky-500/35 bg-sky-500/10'
+                  )}
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-semibold text-fg-primary">{al.title}</div>
+                    <div className="text-slate-300">{al.detail}</div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onNavigate && (
+                      <button
+                        type="button"
+                        className="btn-primary px-2.5 py-1 text-xs"
+                        onClick={() => {
+                          onNavigate(al.view, { tab: al.tab, stack: al.stack });
+                          onClose();
+                        }}
+                      >
+                        Go to fix
+                      </button>
+                    )}
+                    {onAskAi && al.aiPrompt && (
+                      <button
+                        type="button"
+                        className="btn-ghost px-2.5 py-1 text-xs text-accent"
+                        onClick={() => {
+                          onAskAi(al.aiPrompt!);
+                          onClose();
+                        }}
+                      >
+                        <Icon name="sparkles" className="h-3.5 w-3.5" /> Ask AI
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {drawerTab === 'events' && (
+        <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <select className="input w-full sm:w-32" value={level} onChange={(e) => setLevel(e.target.value)} aria-label="Filter event level">
             <option value="">All levels</option>
@@ -14991,6 +15199,8 @@ function EventsDrawerModal({
             })}
             {events.length === 0 && <div className="py-6 text-center text-slate-400">No matching events.</div>}
           </div>
+        )}
+        </div>
         )}
       </div>
     </Modal>

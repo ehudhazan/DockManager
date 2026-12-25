@@ -257,6 +257,14 @@
     "DELETE /api/system/backup/files/{name}": "Delete retained scheduled backup requiring TOTP step-up (excluded from MCP by security policy).",
     "GET /api/volumes/{name}/files": "Interactive browser volume file browser via ephemeral archive helper (excluded from MCP).",
     "GET /api/volumes/{name}/backup": "Binary tar.gz volume backup download for browser admin UI (excluded from MCP).",
-    "POST /api/volumes/{name}/restore": "Binary tar/tar.gz volume restore upload requiring TOTP step-up (excluded from MCP)."
+    "POST /api/volumes/{name}/restore": "Binary tar/tar.gz volume restore upload requiring TOTP step-up (excluded from MCP).",
+    "GET /api/portal/uptime": "Synthetic Portal app uptime status summary and configuration for Portal UI (excluded from MCP).",
+    "PUT /api/portal/uptime": "Synthetic Portal app uptime monitor settings (excluded from MCP).",
+    "POST /api/portal/uptime/probe": "Trigger immediate synthetic uptime probes across opted-in Portal apps (excluded from MCP).",
+    "GET /api/stacks/{name}/gitops": "Per-stack GitOps sync configuration view (excluded from MCP).",
+    "PUT /api/stacks/{name}/gitops": "Per-stack GitOps sync configuration with encrypted PAT/webhook secret (excluded from MCP by security policy).",
+    "POST /api/stacks/{name}/gitops/check": "On-demand GitOps remote compose drift check and diff preview (excluded from MCP).",
+    "POST /api/stacks/{name}/gitops/sync": "Apply remote GitOps compose YAML with optional deploy (excluded from MCP).",
+    "POST /api/stacks/{name}/gitops/webhook": "Anonymous inbound GitHub/GitLab push webhook authenticated via HMAC-SHA256 or shared secret (excluded from MCP)."
   }
 }

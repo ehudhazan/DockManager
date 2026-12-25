@@ -3966,6 +3966,35 @@ try
             $"Expected 3 deleted and 2 retained, got deleted={deleted}, remaining={remaining.Count}");
     });
 
+    await TestAsync("61. Portal route IP allowlist, per-route rate limit, custom headers & GitOps URL/HMAC", async () =>
+    {
+        // IP allowlist & LAN shortcut
+        Assert(PortalRouteSecurity.IsIpAllowed(IPAddress.Parse("192.168.1.50"), "lan"), "LAN IP should be allowed by 'lan'");
+        Assert(PortalRouteSecurity.IsIpAllowed(IPAddress.Parse("10.10.1.5"), "10.0.0.0/8"), "CIDR match should pass");
+        Assert(!PortalRouteSecurity.IsIpAllowed(IPAddress.Parse("8.8.8.8"), "lan, 10.0.0.0/8"), "Public IP should be blocked");
+
+        // Per-route rate limiter
+        var testIp = IPAddress.Parse("192.0.2.99");
+        Assert(PortalRouteSecurity.TryConsumeRateLimit("rate-test", testIp, 2), "1st request should pass");
+        Assert(PortalRouteSecurity.TryConsumeRateLimit("rate-test", testIp, 2), "2nd request should pass");
+        Assert(!PortalRouteSecurity.TryConsumeRateLimit("rate-test", testIp, 2), "3rd request should be rate-limited");
+
+        // Custom headers parser
+        var hdrs = PortalProxyConfigurator.ParseHeaderLines("X-Foo: bar\nX-Frame-Options: SAMEORIGIN\ninvalid-line");
+        Assert(hdrs.Count == 2 && hdrs[0] == ("X-Foo", "bar") && hdrs[1] == ("X-Frame-Options", "SAMEORIGIN"),
+            $"Unexpected parsed headers count={hdrs.Count}");
+
+        // GitOps raw URL resolver + webhook HMAC verification
+        var ghUri = StackGitOpsService.ResolveRawFileUri("https://github.com/acme/homelab", "main", "stacks/app/compose.yaml");
+        Assert(ghUri.ToString() == "https://raw.githubusercontent.com/acme/homelab/main/stacks/app/compose.yaml",
+            $"Unexpected GitHub raw URI: {ghUri}");
+        var payloadBytes = Encoding.UTF8.GetBytes("{\"ref\":\"refs/heads/main\"}");
+        var sig = "sha256=" + Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes("topsecret"), payloadBytes)).ToLowerInvariant();
+        Assert(StackGitOpsService.VerifyWebhookSignature("topsecret", sig, null, payloadBytes), "Valid GitHub HMAC must verify");
+        Assert(!StackGitOpsService.VerifyWebhookSignature("topsecret", "sha256=deadbeef", null, payloadBytes), "Invalid HMAC must fail");
+        await Task.CompletedTask;
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

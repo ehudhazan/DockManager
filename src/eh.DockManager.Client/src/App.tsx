@@ -25,6 +25,7 @@ import { MoveToVaultModal, detectPlaintextEnvHints } from './components/MoveToVa
 import { StackYamlHistoryPanel } from './components/StackYamlHistoryPanel';
 import { VolumesView, NetworksView } from './components/VolumesAndNetworksViews';
 import { ScheduledBackupPanel } from './components/ScheduledBackupPanel';
+import { StackGitOpsPanel } from './components/StackGitOpsPanel';
 import { MySessionsPanel, RbacRolesPanel, RbacTeamsPanel, AdminUserSessionsPanel } from './components/SessionAndRbacPanels';
 import { splitScopeTokens } from './components/scopeUtils';
 import {
@@ -2067,9 +2068,18 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
   const [controlsOpen, setControlsOpen] = usePersistentState<boolean>('ehdm.portal.controlsOpen', false);
   const [portalLayout, setPortalLayout] = usePersistentState<'bento' | 'list'>('ehdm.portal.layout', 'bento');
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.portal', 30);
+  const [uptimeCfg, setUptimeCfg] = useState<{ enabled: boolean; intervalSeconds: number; timeoutSeconds: number; notifyOnDown: boolean; notifyOnRecover: boolean } | null>(null);
+  const [uptimeMap, setUptimeMap] = useState<Record<string, { up: boolean; uptimePercent: number; lastLatencyMs?: number | null; samples: { up: boolean; timestamp: string; statusCode: number; latencyMs: number }[] }>>({});
+  const [pinnedApps, setPinnedApps] = usePersistentState<string[]>('ehdm.portal.pinned', []);
 
   const load = useCallback(() => {
     api.landing(showHidden && isAdmin).then(setLanding).catch((e) => notify((e as Error).message, 'error'));
+    api.portalUptime().then((u) => {
+      setUptimeCfg(u.config);
+      const map: Record<string, { up: boolean; uptimePercent: number; lastLatencyMs?: number | null; samples: { up: boolean; timestamp: string; statusCode: number; latencyMs: number }[] }> = {};
+      for (const s of u.summaries ?? []) map[s.subdomain.toLowerCase()] = s;
+      setUptimeMap(map);
+    }).catch(() => undefined);
   }, [notify, showHidden, isAdmin]);
 
   useEffect(load, [load]);
@@ -2273,6 +2283,30 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
                   </InfoTip>
                 </label>
               )}
+              {isAdmin && uptimeCfg && (
+                <label className="flex items-center gap-2 text-xs text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={uptimeCfg.enabled}
+                    onChange={async (e) => {
+                      const next = { ...uptimeCfg, enabled: e.target.checked };
+                      setUptimeCfg(next);
+                      try {
+                        await api.savePortalUptime(next);
+                        notify(next.enabled ? 'Synthetic uptime monitoring enabled' : 'Synthetic uptime monitoring disabled', 'success');
+                        if (next.enabled) await api.probePortalUptime().catch(() => undefined);
+                        load();
+                      } catch (err) {
+                        notify((err as Error).message, 'error');
+                      }
+                    }}
+                  />
+                  Uptime probes
+                  <InfoTip label="Synthetic uptime probes">
+                    Optional periodic HTTP probes for portal apps with Uptime Check enabled in their settings. Emits app.down / app.recovered webhooks.
+                  </InfoTip>
+                </label>
+              )}
             </div>
 
             {allCategoryNames.length > 1 && (
@@ -2297,6 +2331,46 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
           </>
         )}
       </div>
+
+      {Array.isArray(pinnedApps) && pinnedApps.length > 0 && (landing?.apps ?? []).some((a) => pinnedApps.includes(a.subdomain)) && (
+        <section className="space-y-2">
+          <div className="flex items-center gap-2 px-1 text-xs font-semibold uppercase tracking-wider text-amber-300/90">
+            <Icon name="star" className="h-3.5 w-3.5" /> Pinned Favorites
+          </div>
+          <div className={classNames(portalLayout === 'bento' ? 'grid gap-3 sm:grid-cols-2 xl:grid-cols-3' : 'space-y-2')}>
+            {(landing?.apps ?? [])
+              .filter((a) => pinnedApps.includes(a.subdomain))
+              .map((app) => (
+                <PortalCard
+                  key={`pin-${app.subdomain}`}
+                  app={app}
+                  layout={portalLayout}
+                  live={liveMetrics}
+                  refreshSeconds={refresh}
+                  canEdit={isAdmin}
+                  pinned
+                  onTogglePin={() => setPinnedApps((prev) => (Array.isArray(prev) ? prev : []).filter((s) => s !== app.subdomain))}
+                  uptime={uptimeMap[app.subdomain.toLowerCase()]}
+                  onCopyUrl={() => {
+                    if (app.url) {
+                      void navigator.clipboard?.writeText(app.url);
+                      notify(`Copied ${app.url}`, 'success');
+                    }
+                  }}
+                  onProxyLogs={() => setLogsApp(app)}
+                  onEdit={() => setEditing(app)}
+                  onTerminal={() => app.containerName && openTerminal(app.name, api.execUrl(app.containerName, '/bin/sh'))}
+                  onToggleHidden={() => toggleHidden(app)}
+                  onDelete={() => deleteApp(app)}
+                  canMoveUp={false}
+                  canMoveDown={false}
+                  onMoveUp={() => undefined}
+                  onMoveDown={() => undefined}
+                />
+              ))}
+          </div>
+        </section>
+      )}
 
       {categories.map(([category, apps]) => {
         const safeCollapsed = Array.isArray(collapsedGroups) ? collapsedGroups : [];
@@ -2357,6 +2431,16 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
                     canMoveDown={index < apps.length - 1}
                     onMoveUp={() => moveApp(app, -1)}
                     onMoveDown={() => moveApp(app, 1)}
+                    pinned={Array.isArray(pinnedApps) && pinnedApps.includes(app.subdomain)}
+                    onTogglePin={() =>
+                      setPinnedApps((prev) => {
+                        const list = Array.isArray(prev) ? prev : [];
+                        return list.includes(app.subdomain)
+                          ? list.filter((s) => s !== app.subdomain)
+                          : [...list, app.subdomain];
+                      })
+                    }
+                    uptime={uptimeMap[app.subdomain.toLowerCase()]}
                   />
                 ))}
               </div>
@@ -2712,7 +2796,10 @@ function PortalCard({
   canMoveUp,
   canMoveDown,
   onMoveUp,
-  onMoveDown
+  onMoveDown,
+  pinned = false,
+  onTogglePin,
+  uptime
 }: {
   app: PortalApp;
   layout?: 'bento' | 'list';
@@ -2733,6 +2820,9 @@ function PortalCard({
   canMoveDown: boolean;
   onMoveUp: () => void;
   onMoveDown: () => void;
+  pinned?: boolean;
+  onTogglePin?: () => void;
+  uptime?: { up: boolean; uptimePercent: number; lastLatencyMs?: number | null; samples: { up: boolean; timestamp: string; statusCode: number; latencyMs: number }[] };
 }) {
   const [dragOver, setDragOver] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -2839,6 +2929,27 @@ function PortalCard({
             </span>
           )}
           <StatusPill status={app.auth === 'Admin' ? 'admin' : app.auth} />
+          {uptime && uptime.samples.length > 0 && (
+            <span
+              className={classNames(
+                'badge inline-flex items-center gap-1 border',
+                uptime.up
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/15 text-rose-300'
+              )}
+              title={`Synthetic uptime: ${uptime.uptimePercent}%${uptime.lastLatencyMs != null ? ` · ${uptime.lastLatencyMs}ms` : ''}`}
+            >
+              <span className="inline-flex items-center gap-0.5">
+                {uptime.samples.slice(-10).map((s, idx) => (
+                  <span
+                    key={idx}
+                    className={classNames('inline-block h-2.5 w-1 rounded-sm', s.up ? 'bg-emerald-400' : 'bg-rose-400')}
+                  />
+                ))}
+              </span>
+              <span className="tabular-nums">{uptime.uptimePercent}%</span>
+            </span>
+          )}
         </div>
 
         {live && app.containerName && (
@@ -2877,6 +2988,20 @@ function PortalCard({
               aria-label={`Open ${app.name}`}
             >
               <Icon name="externalLink" className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {onTogglePin && (
+            <button
+              type="button"
+              onClick={onTogglePin}
+              className={classNames(
+                'btn-ghost min-h-0 shrink-0 p-1.5 text-xs',
+                pinned && 'text-amber-300'
+              )}
+              title={pinned ? 'Unpin favorite' : 'Pin to top favorites'}
+              aria-label={pinned ? `Unpin ${app.name}` : `Pin ${app.name}`}
+            >
+              <Icon name="star" className="h-3.5 w-3.5" />
             </button>
           )}
           {app.containerName && (
@@ -3143,6 +3268,69 @@ function PortalAppEditor({
             </p>
           </div>
         </div>
+        <Expand title="Proxy hardening &amp; synthetic uptime (optional)" hint="IP allowlist, rate limit, custom headers, uptime probe" defaultOpen={false}>
+          <div className="space-y-3 pt-1">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="IP / CIDR allowlist" hint="Comma-separated CIDRs/IPs or 'lan' for private/loopback only. Blank = allow all.">
+                <input
+                  className="input font-mono text-xs"
+                  value={draft.ipAllowlist ?? ''}
+                  onChange={(e) => setDraft({ ...draft, ipAllowlist: e.target.value })}
+                  placeholder="lan, 10.0.0.0/8"
+                />
+              </Field>
+              <Field label="Per-IP rate limit (req/min)" hint="0 = disabled.">
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  className="input text-xs"
+                  value={draft.rateLimitPerMinute ?? 0}
+                  onChange={(e) => setDraft({ ...draft, rateLimitPerMinute: Math.max(0, Number(e.target.value) || 0) })}
+                />
+              </Field>
+            </div>
+            <Field label="Extra path prefix to strip (optional)" hint="Applied on subdomain routes before forwarding.">
+              <input
+                className="input font-mono text-xs"
+                value={draft.stripPrefix ?? ''}
+                onChange={(e) => setDraft({ ...draft, stripPrefix: e.target.value })}
+                placeholder="/api/v1"
+              />
+            </Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Custom request headers" hint="One 'Header: Value' per line.">
+                <textarea
+                  className="input h-16 font-mono text-xs"
+                  value={draft.customRequestHeaders ?? ''}
+                  onChange={(e) => setDraft({ ...draft, customRequestHeaders: e.target.value })}
+                  placeholder="X-Custom-Source: dockmanager"
+                />
+              </Field>
+              <Field label="Custom response headers" hint="One 'Header: Value' per line.">
+                <textarea
+                  className="input h-16 font-mono text-xs"
+                  value={draft.customResponseHeaders ?? ''}
+                  onChange={(e) => setDraft({ ...draft, customResponseHeaders: e.target.value })}
+                  placeholder="X-Frame-Options: SAMEORIGIN"
+                />
+              </Field>
+            </div>
+            <div className="flex items-start gap-2">
+              <Toggle
+                checked={Boolean(draft.uptimeCheckEnabled)}
+                onChange={(value) => setDraft({ ...draft, uptimeCheckEnabled: value })}
+                label="Enable synthetic uptime probe"
+              />
+              <div className="min-w-0">
+                <div className="text-sm">Include in synthetic uptime probes</div>
+                <p className="text-[11px] text-slate-400">
+                  When global Uptime Probes are enabled on the Portal, periodically checks this app and displays an uptime bar on its card.
+                </p>
+              </div>
+            </div>
+          </div>
+        </Expand>
         <div className="flex items-center justify-end gap-2 pt-2">
           {!isNew && draft.self && (
             <p className="mr-auto text-[11px] text-slate-400">
@@ -6997,6 +7185,22 @@ function StacksView({
                           } catch (error) {
                             notify((error as Error).message, 'error');
                           }
+                        }}
+                      />
+                    </Expand>
+
+                    <Expand
+                      title="GitOps sync (optional)"
+                      hint="Git polling, drift check & webhook"
+                      defaultOpen={false}
+                    >
+                      <StackGitOpsPanel
+                        stackName={selected}
+                        activeHost={activeHost}
+                        notify={notify}
+                        onSynced={() => {
+                          load();
+                          void openNow(selected, { expandEditor: false });
                         }}
                       />
                     </Expand>

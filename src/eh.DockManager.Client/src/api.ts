@@ -37,6 +37,11 @@ import type {
   NetworkSummary,
   PasskeyInfo,
   PortalApp,
+  PortalAppUptimeSummary,
+  PortalUptimeConfig,
+  StackGitOpsCheckResult,
+  StackGitOpsConfig,
+  StackGitOpsSyncResult,
   PortalAppInput,
   PortalCandidatesResponse,
   PortalProxyLogEntry,
@@ -377,6 +382,20 @@ export const api = {
     del<{ cleared: boolean }>(`/api/portal/apps/${encodeURIComponent(subdomain)}/logs`),
   reorderPortalApps: (order: string[]) => post<{ reordered: number }>('/api/portal/apps/reorder', { order }),
   refreshPortal: () => post<{ refreshed: boolean }>('/api/portal/refresh'),
+  portalUptime: () => get<{ config: PortalUptimeConfig; summaries: PortalAppUptimeSummary[] }>('/api/portal/uptime'),
+  savePortalUptime: (payload: Partial<PortalUptimeConfig>) =>
+    put<{ saved: boolean; config: PortalUptimeConfig }>('/api/portal/uptime', payload),
+  probePortalUptime: () => post<{ summaries: PortalAppUptimeSummary[] }>('/api/portal/uptime/probe'),
+  stackGitOps: (name: string) => get<StackGitOpsConfig>(`/api/stacks/${encodeURIComponent(name)}/gitops`),
+  saveStackGitOps: (name: string, payload: Partial<StackGitOpsConfig>) =>
+    put<{ saved: boolean; config: StackGitOpsConfig }>(`/api/stacks/${encodeURIComponent(name)}/gitops`, payload),
+  checkStackGitOps: (name: string) =>
+    post<StackGitOpsCheckResult>(`/api/stacks/${encodeURIComponent(name)}/gitops/check`),
+  syncStackGitOps: (name: string, deploy: boolean, hostId?: number) => {
+    const qs = new URLSearchParams({ deploy: String(deploy) });
+    if (hostId) qs.set('hostId', String(hostId));
+    return post<StackGitOpsSyncResult>(`/api/stacks/${encodeURIComponent(name)}/gitops/sync?${qs.toString()}`);
+  },
   portalCandidates: (params: { hostId?: number; clusterId?: number }) =>
     get<PortalCandidatesResponse>(
       `/api/portal/available?${params.hostId !== undefined ? `hostId=${params.hostId}` : `clusterId=${params.clusterId}`}`

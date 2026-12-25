@@ -72,6 +72,10 @@ import {
   Power,
   RefreshCw,
   Rocket,
+  GitBranch,
+  Keyboard,
+  LayoutTemplate,
+  Pause,
   RotateCcw,
   RotateCw,
   Rows3,
@@ -85,6 +89,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Sun,
   Terminal,
   Trash2,
@@ -199,7 +204,12 @@ export type IconName =
   | 'shieldAlert'
   | 'wand'
   | 'upload'
-  | 'loader';
+  | 'loader'
+  | 'star'
+  | 'gitBranch'
+  | 'keyboard'
+  | 'pause'
+  | 'template';
 
 const ICONS: Record<IconName, LucideIcon> = {
   layoutGrid: LayoutGrid,
@@ -299,7 +309,12 @@ const ICONS: Record<IconName, LucideIcon> = {
   shieldAlert: ShieldAlert,
   wand: Wand2,
   upload: Upload,
-  loader: Loader2
+  loader: Loader2,
+  star: Star,
+  gitBranch: GitBranch,
+  keyboard: Keyboard,
+  pause: Pause,
+  template: LayoutTemplate
 };
 
 export function Icon({

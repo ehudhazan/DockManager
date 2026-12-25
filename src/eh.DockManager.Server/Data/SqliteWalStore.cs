@@ -87,6 +87,12 @@ public sealed class SqliteWalStore
         await EnsureColumnAsync(conn, "PortalApps", "IgnoreSslErrors", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "ExpectedHost", "TEXT", ct).ConfigureAwait(false);
         await EnsureColumnAsync(conn, "PortalApps", "DisableOpen", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "IpAllowlist", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "CustomRequestHeaders", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "CustomResponseHeaders", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "StripPrefix", "TEXT", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "RateLimitPerMinute", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(conn, "PortalApps", "UptimeCheckEnabled", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
         await SeedDefaultRolesAsync(conn, ct).ConfigureAwait(false);
         await PruneEventsOlderThanAsync(DateTimeOffset.UtcNow.AddDays(-7), ct).ConfigureAwait(false);
         await PruneExpiredSessionsAsync(ct).ConfigureAwait(false);
@@ -1279,6 +1285,12 @@ public sealed class SqliteWalStore
         ExternalUrl = S(r, "ExternalUrl"),
         SortOrder = I32(r, "SortOrder"),
         Notes = S(r, "Notes"),
+        IpAllowlist = S(r, "IpAllowlist"),
+        CustomRequestHeaders = S(r, "CustomRequestHeaders"),
+        CustomResponseHeaders = S(r, "CustomResponseHeaders"),
+        StripPrefix = S(r, "StripPrefix"),
+        RateLimitPerMinute = I32(r, "RateLimitPerMinute"),
+        UptimeCheckEnabled = B(r, "UptimeCheckEnabled"),
         CreatedAt = ParseIso(S(r, "CreatedAt")),
         UpdatedAt = ParseIsoNull(S(r, "UpdatedAt"))
     };
@@ -1312,11 +1324,11 @@ public sealed class SqliteWalStore
         await ExecAsync(
             "INSERT INTO PortalApps(Subdomain, Name, Icon, Category, Auth, Autoscale, Hidden, DisableOpen, Manual, " +
             "AutoDiscovered, TargetPort, TargetScheme, IgnoreSslErrors, ExpectedHost, ContainerId, ContainerName, StackName, HostId, ExternalUrl, SortOrder, " +
-            "Notes, CreatedAt, UpdatedAt) " +
-            "VALUES($sd,$nm,$ic,$cat,$au,$as,$hi,$do,$ma,$ad,$tp,$ts,$is,$eh,$ci,$cn,$sn,$ho,$eu,$so,$no,$cr,$up) " +
+            "Notes, IpAllowlist, CustomRequestHeaders, CustomResponseHeaders, StripPrefix, RateLimitPerMinute, UptimeCheckEnabled, CreatedAt, UpdatedAt) " +
+            "VALUES($sd,$nm,$ic,$cat,$au,$as,$hi,$do,$ma,$ad,$tp,$ts,$is,$eh,$ci,$cn,$sn,$ho,$eu,$so,$no,$ipa,$crh,$crsh,$sp,$rlm,$uce,$cr,$up) " +
             "ON CONFLICT(Subdomain) DO UPDATE SET Name=$nm, Icon=$ic, Category=$cat, Auth=$au, Autoscale=$as, " +
             "Hidden=$hi, DisableOpen=$do, Manual=$ma, AutoDiscovered=$ad, TargetPort=$tp, TargetScheme=$ts, IgnoreSslErrors=$is, ExpectedHost=$eh, ContainerId=$ci, ContainerName=$cn, " +
-            "StackName=$sn, HostId=$ho, ExternalUrl=$eu, SortOrder=$so, Notes=$no, UpdatedAt=$up", ct,
+            "StackName=$sn, HostId=$ho, ExternalUrl=$eu, SortOrder=$so, Notes=$no, IpAllowlist=$ipa, CustomRequestHeaders=$crh, CustomResponseHeaders=$crsh, StripPrefix=$sp, RateLimitPerMinute=$rlm, UptimeCheckEnabled=$uce, UpdatedAt=$up", ct,
             ("$sd", a.Subdomain), ("$nm", a.Name), ("$ic", a.Icon), ("$cat", a.Category), ("$au", (int)a.Auth),
             ("$as", (int)a.Autoscale), ("$hi", a.Hidden ? 1 : 0), ("$do", a.DisableOpen ? 1 : 0), ("$ma", a.Manual ? 1 : 0),
             ("$ad", a.AutoDiscovered ? 1 : 0), ("$tp", a.TargetPort.HasValue ? a.TargetPort.Value : null),
@@ -1324,7 +1336,14 @@ public sealed class SqliteWalStore
             ("$is", a.IgnoreSslErrors ? 1 : 0),
             ("$eh", string.IsNullOrWhiteSpace(a.ExpectedHost) ? null : a.ExpectedHost.Trim()),
             ("$ci", a.ContainerId), ("$cn", a.ContainerName), ("$sn", a.StackName), ("$ho", a.HostId),
-            ("$eu", a.ExternalUrl), ("$so", a.SortOrder), ("$no", a.Notes), ("$cr", Iso(a.CreatedAt)),
+            ("$eu", a.ExternalUrl), ("$so", a.SortOrder), ("$no", a.Notes),
+            ("$ipa", string.IsNullOrWhiteSpace(a.IpAllowlist) ? null : a.IpAllowlist.Trim()),
+            ("$crh", string.IsNullOrWhiteSpace(a.CustomRequestHeaders) ? null : a.CustomRequestHeaders.Trim()),
+            ("$crsh", string.IsNullOrWhiteSpace(a.CustomResponseHeaders) ? null : a.CustomResponseHeaders.Trim()),
+            ("$sp", string.IsNullOrWhiteSpace(a.StripPrefix) ? null : a.StripPrefix.Trim()),
+            ("$rlm", Math.Clamp(a.RateLimitPerMinute, 0, 100000)),
+            ("$uce", a.UptimeCheckEnabled ? 1 : 0),
+            ("$cr", Iso(a.CreatedAt)),
             ("$up", Iso(a.UpdatedAt.Value))).ConfigureAwait(false);
 
         var stored = await GetPortalAppBySubdomainAsync(a.Subdomain, ct).ConfigureAwait(false);

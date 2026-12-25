@@ -46,9 +46,75 @@ export interface PortalApp {
   autoDiscovered: boolean;
   createdAt?: string | null;
   updatedAt?: string | null;
+  ipAllowlist?: string | null;
+  customRequestHeaders?: string | null;
+  customResponseHeaders?: string | null;
+  stripPrefix?: string | null;
+  rateLimitPerMinute?: number;
+  uptimeCheckEnabled?: boolean;
   /** True when this is DockManager's own catalogue entry (its own container). */
   self?: boolean;
   url?: string;
+}
+
+export interface PortalUptimeConfig {
+  enabled: boolean;
+  intervalSeconds: number;
+  timeoutSeconds: number;
+  notifyOnDown: boolean;
+  notifyOnRecover: boolean;
+}
+
+export interface PortalUptimeSample {
+  timestamp: string;
+  up: boolean;
+  statusCode: number;
+  latencyMs: number;
+}
+
+export interface PortalAppUptimeSummary {
+  subdomain: string;
+  up: boolean;
+  uptimePercent: number;
+  lastStatusCode?: number | null;
+  lastLatencyMs?: number | null;
+  lastCheckedAt?: string | null;
+  samples: PortalUptimeSample[];
+}
+
+export interface StackGitOpsConfig {
+  enabled: boolean;
+  repoUrl: string;
+  branch: string;
+  filePath: string;
+  pollIntervalMinutes: number;
+  autoDeploy: boolean;
+  authToken?: string;
+  webhookSecret?: string;
+  hasAuthToken?: boolean;
+  hasWebhookSecret?: boolean;
+  lastCheckedAt?: string | null;
+  lastSyncedAt?: string | null;
+  lastRemoteHash?: string | null;
+  hasDrift: boolean;
+  lastError?: string | null;
+}
+
+export interface StackGitOpsCheckResult {
+  success: boolean;
+  hasDrift: boolean;
+  localHash?: string | null;
+  remoteHash?: string | null;
+  remoteYaml?: string | null;
+  localYaml?: string | null;
+  error?: string | null;
+}
+
+export interface StackGitOpsSyncResult {
+  success: boolean;
+  deployed: boolean;
+  remoteHash?: string | null;
+  error?: string | null;
 }
 
 export interface PortalProxyLogEntry {

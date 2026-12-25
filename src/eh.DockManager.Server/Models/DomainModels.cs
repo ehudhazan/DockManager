@@ -309,8 +309,71 @@ public sealed class PortalApp
     public string? ExternalUrl { get; set; }
     public int SortOrder { get; set; }
     public string? Notes { get; set; }
+    /// <summary>Optional comma-separated IP/CIDR allowlist or <c>lan</c> shortcut. Empty = allow all.</summary>
+    public string? IpAllowlist { get; set; }
+    /// <summary>Optional newline-separated <c>Header: Value</c> request headers added by YARP.</summary>
+    public string? CustomRequestHeaders { get; set; }
+    /// <summary>Optional newline-separated <c>Header: Value</c> response headers added by YARP.</summary>
+    public string? CustomResponseHeaders { get; set; }
+    /// <summary>Optional extra path prefix stripped before forwarding.</summary>
+    public string? StripPrefix { get; set; }
+    /// <summary>Optional per-IP per-minute rate limit (0 = disabled).</summary>
+    public int RateLimitPerMinute { get; set; }
+    /// <summary>Optional synthetic uptime probing opt-in for this portal app (default false).</summary>
+    public bool UptimeCheckEnabled { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? UpdatedAt { get; set; }
+}
+
+/// <summary>Global optional synthetic uptime probe settings for Portal apps (off by default).</summary>
+public sealed class PortalUptimeConfig
+{
+    public bool Enabled { get; set; }
+    public int IntervalSeconds { get; set; } = 60;
+    public int TimeoutSeconds { get; set; } = 5;
+    public bool NotifyOnDown { get; set; } = true;
+    public bool NotifyOnRecover { get; set; } = true;
+}
+
+public sealed record PortalUptimeSample(DateTimeOffset Timestamp, bool Up, int StatusCode, int LatencyMs);
+
+public sealed record PortalAppUptimeSummary(
+    string Subdomain,
+    bool Up,
+    double UptimePercent,
+    int? LastStatusCode,
+    int? LastLatencyMs,
+    DateTimeOffset? LastCheckedAt,
+    List<PortalUptimeSample> Samples);
+
+/// <summary>Optional per-stack GitOps sync configuration (off by default).</summary>
+public sealed class StackGitOpsConfig
+{
+    public bool Enabled { get; set; }
+    public string RepoUrl { get; set; } = string.Empty;
+    public string Branch { get; set; } = "main";
+    public string FilePath { get; set; } = "docker-compose.yml";
+    public int PollIntervalMinutes { get; set; } = 15;
+    /// <summary>When false, drift is detected and shown for manual review; when true, remote changes auto-deploy.</summary>
+    public bool AutoDeploy { get; set; }
+
+    [JsonIgnore]
+    public string? AuthTokenEncrypted { get; set; }
+    [JsonIgnore]
+    public string? WebhookSecretEncrypted { get; set; }
+
+    // Write-only fields accepted on PUT; cleared before persisting.
+    public string? AuthToken { get; set; }
+    public string? WebhookSecret { get; set; }
+
+    public bool HasAuthToken => !string.IsNullOrWhiteSpace(AuthTokenEncrypted);
+    public bool HasWebhookSecret => !string.IsNullOrWhiteSpace(WebhookSecretEncrypted);
+
+    public DateTimeOffset? LastCheckedAt { get; set; }
+    public DateTimeOffset? LastSyncedAt { get; set; }
+    public string? LastRemoteHash { get; set; }
+    public bool HasDrift { get; set; }
+    public string? LastError { get; set; }
 }
 
 public sealed class Webhook

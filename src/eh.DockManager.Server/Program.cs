@@ -216,8 +216,19 @@ builder.Services.AddSingleton<AcmeChallengeStore>();
 builder.Services.AddSingleton<AcmeClient>();
 builder.Services.AddHostedService<AcmeRenewalWorker>();
 builder.Services.AddHttpClient("s3", c => c.Timeout = TimeSpan.FromMinutes(5));
+builder.Services.AddHttpClient("gitops", c => c.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddHttpClient("uptime-probe", c => c.Timeout = TimeSpan.FromSeconds(30))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator,
+        AllowAutoRedirect = false
+    });
 builder.Services.AddSingleton<ScheduledBackupService>();
 builder.Services.AddHostedService<ScheduledBackupWorker>();
+builder.Services.AddSingleton<PortalUptimeMonitor>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PortalUptimeMonitor>());
+builder.Services.AddSingleton<StackGitOpsService>();
+builder.Services.AddHostedService<StackGitOpsWorker>();
 builder.Services.AddSingleton<NetworkMetricsTracker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<NetworkMetricsTracker>());
 builder.Services.AddSingleton<HostMetricsCollector>();
@@ -4216,6 +4227,52 @@ stacks.MapPut("/{name}/settings", async (string name, HttpContext ctx) =>
     return Results.Json(new { saved = true, startDelayAfterRebootSeconds = meta.StartDelayAfterRebootSeconds });
 });
 
+// ── Optional per-stack GitOps sync (off by default) ──────────────────────────
+stacks.MapGet("/{name}/gitops", async (string name, StackGitOpsService gitOps, CancellationToken ct) =>
+    Results.Json(await gitOps.GetConfigAsync(name, ct)));
+
+stacks.MapPut("/{name}/gitops", async (string name, HttpContext ctx, StackGitOpsService gitOps, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<StackGitOpsConfig>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid GitOps payload." });
+    var saved = await gitOps.SaveConfigAsync(name, body, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "stack.gitops.config",
+        Target = name,
+        Detail = $"enabled={saved.Enabled}, branch={saved.Branch}, autoDeploy={saved.AutoDeploy}, poll={saved.PollIntervalMinutes}m",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { saved = true, config = saved });
+});
+
+stacks.MapPost("/{name}/gitops/check", async (string name, StackGitOpsService gitOps, CancellationToken ct) =>
+    Results.Json(await gitOps.CheckDriftAsync(name, ct)));
+
+stacks.MapPost("/{name}/gitops/sync", async (string name, HttpContext ctx, StackGitOpsService gitOps, CancellationToken ct) =>
+{
+    var deploy = ctx.Request.Query["deploy"].FirstOrDefault() is "1" or "true";
+    long? hostId = long.TryParse(ctx.Request.Query["hostId"].FirstOrDefault(), out var hid) ? hid : null;
+    var res = await gitOps.SyncAsync(name, deploy, ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value, hostId, ct);
+    return res.Success ? Results.Json(res) : Results.BadRequest(res);
+});
+
+app.MapPost("/api/stacks/{name}/gitops/webhook", async (string name, HttpContext ctx, StackGitOpsService gitOps, CancellationToken ct) =>
+{
+    using var ms = new MemoryStream();
+    await ctx.Request.Body.CopyToAsync(ms, ct);
+    var bodyBytes = ms.ToArray();
+    var ghSig = ctx.Request.Headers["X-Hub-Signature-256"].FirstOrDefault();
+    var tok = ctx.Request.Headers["X-Gitlab-Token"].FirstOrDefault() ?? ctx.Request.Headers["X-GitOps-Secret"].FirstOrDefault();
+    if (!await gitOps.ValidateWebhookAsync(name, ghSig, tok, bodyBytes, ct))
+        return Results.Unauthorized();
+    var cfg = await gitOps.GetConfigAsync(name, ct);
+    var res = await gitOps.SyncAsync(name, deploy: cfg.AutoDeploy, ActorKind.Updater, "gitops-webhook", ct: ct);
+    return res.Success ? Results.Json(res) : Results.BadRequest(res);
+}).AllowAnonymous();
+
 // ── Containers ───────────────────────────────────────────────────────────────
 var containers = app.MapGroup("/api/containers").RequireAuthorization("eh-admin");
 
@@ -5545,6 +5602,36 @@ clusters.MapGet("/{id:long}/pods/{ns}/{name}/logs", async (long id, string ns, s
 
 // ── Portal ───────────────────────────────────────────────────────────────────
 var portal = app.MapGroup("/api/portal");
+portal.MapGet("/uptime", async (PortalUptimeMonitor uptime, CancellationToken ct) =>
+{
+    var config = await uptime.GetConfigAsync(ct);
+    var summaries = uptime.GetSummaries();
+    return Results.Json(new { config, summaries });
+}).RequireAuthorization("eh-authenticated");
+
+portal.MapPut("/uptime", async (HttpContext ctx, PortalUptimeMonitor uptime, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<PortalUptimeConfig>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest();
+    var saved = await uptime.SaveConfigAsync(body, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "portal.uptime.config",
+        Target = "uptime",
+        Detail = $"enabled={saved.Enabled}, interval={saved.IntervalSeconds}s",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { saved = true, config = saved });
+}).RequireAuthorization("eh-admin");
+
+portal.MapPost("/uptime/probe", async (PortalUptimeMonitor uptime, CancellationToken ct) =>
+{
+    var summaries = await uptime.ProbeAllNowAsync(ct);
+    return Results.Json(new { summaries });
+}).RequireAuthorization("eh-admin");
+
 portal.MapGet("/apps", async (CancellationToken ct) => Results.Json(await store.GetPortalAppsAsync(ct)))
     .RequireAuthorization("eh-admin");
 portal.MapPut("/apps", async (HttpContext ctx) =>

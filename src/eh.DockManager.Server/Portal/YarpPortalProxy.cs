@@ -161,6 +161,7 @@ public sealed class PortalProxyConfigurator
                             ["Set"] = expectedHost
                         });
                     }
+                    AppendCustomHeaderTransforms(pathTransforms, app);
                     routes.Add(new RouteConfig
                     {
                         RouteId = "portal-path-" + app.Subdomain,
@@ -185,9 +186,16 @@ public sealed class PortalProxyConfigurator
                     });
                 }
 
-                var hostTransforms = expectedHost is not null
-                    ? new[] { new Dictionary<string, string> { ["RequestHeader"] = "Host", ["Set"] = expectedHost } }
-                    : null;
+                var hostTransforms = new List<Dictionary<string, string>>();
+                if (expectedHost is not null)
+                    hostTransforms.Add(new() { ["RequestHeader"] = "Host", ["Set"] = expectedHost });
+                if (!string.IsNullOrWhiteSpace(app.StripPrefix))
+                {
+                    var sp = app.StripPrefix.Trim();
+                    if (!sp.StartsWith('/')) sp = "/" + sp;
+                    hostTransforms.Add(new() { ["PathRemovePrefix"] = sp });
+                }
+                AppendCustomHeaderTransforms(hostTransforms, app);
                 routes.Add(new RouteConfig
                 {
                     RouteId = "portal-route-" + app.Subdomain,
@@ -198,7 +206,7 @@ public sealed class PortalProxyConfigurator
                         Hosts = PortalHostHelper.MatchHosts(app.Subdomain, _portalDomain),
                         Path = "/{**catch-all}"
                     },
-                    Transforms = hostTransforms,
+                    Transforms = hostTransforms.Count > 0 ? hostTransforms : null,
                     AuthorizationPolicy = app.Auth switch
                     {
                         PortalAuthMode.Admin => "eh-admin",
@@ -221,6 +229,30 @@ public sealed class PortalProxyConfigurator
         {
             _rebuildLock.Release();
         }
+    }
+
+    internal static void AppendCustomHeaderTransforms(List<Dictionary<string, string>> transforms, PortalApp app)
+    {
+        foreach (var (k, v) in ParseHeaderLines(app.CustomRequestHeaders))
+            transforms.Add(new() { ["RequestHeader"] = k, ["Set"] = v });
+        foreach (var (k, v) in ParseHeaderLines(app.CustomResponseHeaders))
+            transforms.Add(new() { ["ResponseHeader"] = k, ["Set"] = v, ["When"] = "Always" });
+    }
+
+    public static List<(string Key, string Value)> ParseHeaderLines(string? raw)
+    {
+        var list = new List<(string, string)>();
+        if (string.IsNullOrWhiteSpace(raw)) return list;
+        foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var idx = line.IndexOf(':');
+            if (idx <= 0) continue;
+            var k = line[..idx].Trim();
+            var v = line[(idx + 1)..].Trim();
+            if (k.Length > 0 && !k.Contains('\r') && !v.Contains('\r'))
+                list.Add((k, v));
+        }
+        return list;
     }
 
     private sealed record ContainerNetInfo(
@@ -732,6 +764,27 @@ public sealed class ServerlessWakeMiddleware
             return;
         }
 
+        // Optional per-route IP allowlist guard (empty = allow all, 100% backward compatible).
+        if (!string.IsNullOrWhiteSpace(app.IpAllowlist)
+            && !PortalRouteSecurity.IsIpAllowed(context.Connection.RemoteIpAddress, app.IpAllowlist))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new { error = "Access denied by route IP allowlist." }, context.RequestAborted)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        // Optional per-route per-IP rate limiter (0 = disabled, 100% backward compatible).
+        if (app.RateLimitPerMinute > 0
+            && !PortalRouteSecurity.TryConsumeRateLimit(app.Subdomain, context.Connection.RemoteIpAddress, app.RateLimitPerMinute))
+        {
+            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            context.Response.Headers["Retry-After"] = "60";
+            await context.Response.WriteAsJsonAsync(new { error = "Route rate limit exceeded. Try again shortly." }, context.RequestAborted)
+                .ConfigureAwait(false);
+            return;
+        }
+
         var startTs = Stopwatch.GetTimestamp();
         if (app.Autoscale != AutoscaleMode.None && !string.IsNullOrEmpty(app.ContainerName))
         {
@@ -1094,5 +1147,253 @@ public sealed class PortalDiscoveryService : BackgroundService
         foreach (var c in value.ToLowerInvariant())
             sb.Append(char.IsLetterOrDigit(c) ? c : '-');
         return sb.ToString().Trim('-');
+    }
+}
+
+/// <summary>
+/// Per-route optional IP/CIDR allowlist and per-IP sliding-window rate limiter for YARP Portal routes.
+/// Zero overhead when a route leaves <c>IpAllowlist</c> empty and <c>RateLimitPerMinute == 0</c>.
+/// </summary>
+public static class PortalRouteSecurity
+{
+    private static readonly ConcurrentDictionary<string, Queue<long>> RateBuckets = new(StringComparer.OrdinalIgnoreCase);
+
+    public static bool IsIpAllowed(IPAddress? remoteIp, string allowlist)
+    {
+        if (string.IsNullOrWhiteSpace(allowlist)) return true;
+        if (remoteIp is null) return false;
+        var ip = remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
+        var tokens = allowlist.Split(new[] { ',', ';', '\n', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0) return true;
+
+        foreach (var token in tokens)
+        {
+            if (token.Equals("lan", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IsPrivateOrLoopback(ip)) return true;
+                continue;
+            }
+            if (token.Contains('/'))
+            {
+                if (MatchesCidr(ip, token)) return true;
+            }
+            else if (IPAddress.TryParse(token, out var exact))
+            {
+                var norm = exact.IsIPv4MappedToIPv6 ? exact.MapToIPv4() : exact;
+                if (ip.Equals(norm)) return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool IsPrivateOrLoopback(IPAddress ip)
+    {
+        if (IPAddress.IsLoopback(ip)) return true;
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            return b[0] == 10
+                   || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                   || (b[0] == 192 && b[1] == 168)
+                   || (b[0] == 169 && b[1] == 254)
+                   || (b[0] == 100 && b[1] >= 64 && b[1] <= 127); // CGNAT / Tailscale
+        }
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            var b = ip.GetAddressBytes();
+            return (b[0] & 0xFE) == 0xFC || (b[0] == 0xFE && (b[1] & 0xC0) == 0x80);
+        }
+        return false;
+    }
+
+    public static bool MatchesCidr(IPAddress ip, string cidr)
+    {
+        var parts = cidr.Split('/', 2);
+        if (parts.Length != 2 || !IPAddress.TryParse(parts[0], out var net) || !int.TryParse(parts[1], out var prefixLen))
+            return false;
+        if (net.IsIPv4MappedToIPv6) net = net.MapToIPv4();
+        if (ip.AddressFamily != net.AddressFamily) return false;
+        var ipBytes = ip.GetAddressBytes();
+        var netBytes = net.GetAddressBytes();
+        var maxBits = ipBytes.Length * 8;
+        if (prefixLen < 0 || prefixLen > maxBits) return false;
+        var fullBytes = prefixLen / 8;
+        var remBits = prefixLen % 8;
+        for (var i = 0; i < fullBytes; i++)
+            if (ipBytes[i] != netBytes[i]) return false;
+        if (remBits > 0)
+        {
+            var mask = (byte)(0xFF << (8 - remBits));
+            if ((ipBytes[fullBytes] & mask) != (netBytes[fullBytes] & mask)) return false;
+        }
+        return true;
+    }
+
+    public static bool TryConsumeRateLimit(string subdomain, IPAddress? remoteIp, int limitPerMinute)
+    {
+        if (limitPerMinute <= 0) return true;
+        var key = $"{subdomain}:{remoteIp?.ToString() ?? "unknown"}";
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var cutoff = nowMs - 60_000;
+        var queue = RateBuckets.GetOrAdd(key, _ => new Queue<long>());
+        lock (queue)
+        {
+            while (queue.Count > 0 && queue.Peek() < cutoff)
+                queue.Dequeue();
+            if (queue.Count >= limitPerMinute)
+                return false;
+            queue.Enqueue(nowMs);
+            return true;
+        }
+    }
+}
+
+/// <summary>
+/// Optional synthetic uptime monitor for Portal apps (off by default). Keeps an in-memory rolling window
+/// of probe samples per opted-in app and emits <c>app.down</c> / <c>app.recovered</c> webhooks on state changes.
+/// </summary>
+public sealed class PortalUptimeMonitor : BackgroundService
+{
+    public const string ConfigKey = "portal.uptime";
+    private const int MaxSamplesPerApp = 48;
+
+    private readonly SqliteWalStore _store;
+    private readonly IHttpClientFactory _http;
+    private readonly IEventNotifier _notifier;
+    private readonly PortalProxyConfigurator _configurator;
+    private readonly ILogger<PortalUptimeMonitor> _log;
+    private readonly ConcurrentDictionary<string, List<PortalUptimeSample>> _samples = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _lastState = new(StringComparer.OrdinalIgnoreCase);
+
+    public PortalUptimeMonitor(
+        SqliteWalStore store,
+        IHttpClientFactory http,
+        IEventNotifier notifier,
+        PortalProxyConfigurator configurator,
+        ILogger<PortalUptimeMonitor> log)
+    {
+        _store = store;
+        _http = http;
+        _notifier = notifier;
+        _configurator = configurator;
+        _log = log;
+    }
+
+    public Task<PortalUptimeConfig> GetConfigAsync(CancellationToken ct = default)
+        => _store.GetConfigObjectAsync(ConfigKey, new PortalUptimeConfig(), ct);
+
+    public async Task<PortalUptimeConfig> SaveConfigAsync(PortalUptimeConfig incoming, CancellationToken ct = default)
+    {
+        incoming.IntervalSeconds = Math.Clamp(incoming.IntervalSeconds <= 0 ? 60 : incoming.IntervalSeconds, 15, 3600);
+        incoming.TimeoutSeconds = Math.Clamp(incoming.TimeoutSeconds <= 0 ? 5 : incoming.TimeoutSeconds, 2, 30);
+        await _store.SetConfigObjectAsync(ConfigKey, incoming, ct).ConfigureAwait(false);
+        return incoming;
+    }
+
+    public List<PortalAppUptimeSummary> GetSummaries()
+    {
+        var list = new List<PortalAppUptimeSummary>();
+        foreach (var kv in _samples)
+        {
+            List<PortalUptimeSample> snap;
+            lock (kv.Value) { snap = kv.Value.ToList(); }
+            if (snap.Count == 0) continue;
+            var upCount = snap.Count(s => s.Up);
+            var pct = Math.Round(100.0 * upCount / snap.Count, 1);
+            var last = snap[^1];
+            list.Add(new PortalAppUptimeSummary(kv.Key, last.Up, pct, last.StatusCode, last.LatencyMs, last.Timestamp, snap));
+        }
+        return list;
+    }
+
+    public async Task<List<PortalAppUptimeSummary>> ProbeAllNowAsync(CancellationToken ct = default)
+    {
+        var cfg = await GetConfigAsync(ct).ConfigureAwait(false);
+        var apps = await _store.GetPortalAppsAsync(ct).ConfigureAwait(false);
+        var targets = apps.Where(a => a.UptimeCheckEnabled && !PortalSelf.IsSelf(a)).ToList();
+        if (targets.Count == 0) return GetSummaries();
+
+        var timeout = TimeSpan.FromSeconds(Math.Clamp(cfg.TimeoutSeconds <= 0 ? 5 : cfg.TimeoutSeconds, 2, 30));
+        using var sem = new SemaphoreSlim(6);
+        await Task.WhenAll(targets.Select(async app =>
+        {
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            try { await ProbeOneAsync(app, cfg, timeout, ct).ConfigureAwait(false); }
+            finally { sem.Release(); }
+        })).ConfigureAwait(false);
+        return GetSummaries();
+    }
+
+    private async Task ProbeOneAsync(PortalApp app, PortalUptimeConfig cfg, TimeSpan timeout, CancellationToken ct)
+    {
+        var targetUrl = !string.IsNullOrWhiteSpace(app.ExternalUrl)
+            ? app.ExternalUrl
+            : $"https://127.0.0.1:{Environment.GetEnvironmentVariable("EHDM_PORTAL_PORT") ?? "443"}/{app.Subdomain}/";
+
+        var sw = Stopwatch.StartNew();
+        var up = false;
+        var status = 0;
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            var client = _http.CreateClient("uptime-probe");
+            using var req = new HttpRequestMessage(HttpMethod.Get, targetUrl);
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            status = (int)resp.StatusCode;
+            // 2xx, 3xx, 401/403 (auth-gated app is alive) count as Up; 5xx or network error = Down.
+            up = status > 0 && status < 500;
+        }
+        catch
+        {
+            up = false;
+            status = 0;
+        }
+        sw.Stop();
+
+        var sample = new PortalUptimeSample(DateTimeOffset.UtcNow, up, status, (int)sw.ElapsedMilliseconds);
+        var bucket = _samples.GetOrAdd(app.Subdomain, _ => new List<PortalUptimeSample>());
+        lock (bucket)
+        {
+            bucket.Add(sample);
+            if (bucket.Count > MaxSamplesPerApp)
+                bucket.RemoveRange(0, bucket.Count - MaxSamplesPerApp);
+        }
+
+        if (_lastState.TryGetValue(app.Subdomain, out var prev) && prev != up)
+        {
+            if (!up && cfg.NotifyOnDown)
+                await _notifier.NotifyAsync("app.down", $"Portal app '{app.Name}' is DOWN",
+                    $"Synthetic probe failed for {app.Subdomain} (HTTP {status}, {sample.LatencyMs}ms).", ct).ConfigureAwait(false);
+            else if (up && cfg.NotifyOnRecover)
+                await _notifier.NotifyAsync("app.recovered", $"Portal app '{app.Name}' RECOVERED",
+                    $"Synthetic probe recovered for {app.Subdomain} (HTTP {status}, {sample.LatencyMs}ms).", ct).ConfigureAwait(false);
+        }
+        _lastState[app.Subdomain] = up;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try { await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var delaySec = 60;
+            try
+            {
+                var cfg = await GetConfigAsync(stoppingToken).ConfigureAwait(false);
+                delaySec = Math.Clamp(cfg.IntervalSeconds <= 0 ? 60 : cfg.IntervalSeconds, 15, 3600);
+                if (cfg.Enabled)
+                    await ProbeAllNowAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log.LogWarning(ex, "PortalUptimeMonitor tick error.");
+            }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(delaySec), stoppingToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
     }
 }

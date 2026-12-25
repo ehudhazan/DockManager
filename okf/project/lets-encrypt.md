@@ -4,7 +4,7 @@ title: Let's Encrypt (ACME v2)
 description: How DockManager obtains and renews a publicly trusted TLS certificate from Let's Encrypt using a hand-built ACME v2 client with an http-01 challenge, and what the host and domain must provide.
 tags: [tls, acme, lets-encrypt, certificate, security, http-01]
 status: stable
-generated: { by: opencode/deepseek-v4.1-flash, at: 2026-11-13T19:40:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-25T15:25:00Z }
 sources:
   - id: acme-src
     resource: ../../src/eh.DockManager.Server/Security/AcmeClient.cs
@@ -33,7 +33,12 @@ does ACME. So `Security/AcmeClient.cs` implements RFC 8555 directly with `ECDsa`
 # Configuration & endpoints
 
 Persisted as the `acme` config object (`AcmeConfig`): `Enabled`, `Domain` (comma-separated; the
-first is the CN and the rest are SANs), `Email`, `UseStaging`, plus `LastError`/`LastIssuedAt`
+first is the CN and the rest are SANs — wildcard `*.example.com` supported when `ChallengeType = "dns-01"`),
+`Email`, `UseStaging`, `ChallengeType` (`"http-01"` default for backward compatibility, or `"dns-01"`),
+`DnsProvider` (`cloudflare`, `route53` via pure-C# `AwsSigV4Signer`, `duckdns`, `digitalocean`,
+`porkbun`, or `webhook`), `DnsPropagationSeconds` (`5–300`, default `30`), optional `DnsZoneId` /
+`DnsRegion` / `DnsWebhookUrl`, encrypted `DnsApiKeyEncrypted` / `DnsApiSecretEncrypted` (stored via
+`CryptoVault.ProtectSecret`, never returned in GET responses), plus `LastError`/`LastIssuedAt`
 for status.
 
 | Method | Path | Purpose |

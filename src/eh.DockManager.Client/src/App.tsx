@@ -19,18 +19,9 @@ import {
 } from './routing';
 import { UpdateTimeline } from './components/UpdateTimeline';
 import { RecommendationsBar } from './components/RecommendationsBar';
-import { AiSettingsView } from './components/AiSettingsView';
-import { VaultView } from './components/VaultView';
 import { MoveToVaultModal, detectPlaintextEnvHints } from './components/MoveToVaultModal';
 import { StackYamlHistoryPanel } from './components/StackYamlHistoryPanel';
 import { VolumesView, NetworksView } from './components/VolumesAndNetworksViews';
-import { ScheduledBackupPanel } from './components/ScheduledBackupPanel';
-import { StackGitOpsPanel } from './components/StackGitOpsPanel';
-import { StackLogsModal } from './components/StackLogsModal';
-import { AppTemplatesModal } from './components/AppTemplatesModal';
-import { ScheduledCvePanel } from './components/ScheduledCvePanel';
-import { TopologyView } from './components/TopologyView';
-import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { MySessionsPanel, RbacRolesPanel, RbacTeamsPanel, AdminUserSessionsPanel } from './components/SessionAndRbacPanels';
 import { splitScopeTokens } from './components/scopeUtils';
 import {
@@ -131,6 +122,33 @@ import type {
 
 const AiAssistantDrawer = lazy(() =>
   import('./components/AiAssistantDrawer').then((m) => ({ default: m.AiAssistantDrawer }))
+);
+const AiSettingsView = lazy(() =>
+  import('./components/AiSettingsView').then((m) => ({ default: m.AiSettingsView }))
+);
+const VaultView = lazy(() =>
+  import('./components/VaultView').then((m) => ({ default: m.VaultView }))
+);
+const ScheduledBackupPanel = lazy(() =>
+  import('./components/ScheduledBackupPanel').then((m) => ({ default: m.ScheduledBackupPanel }))
+);
+const StackGitOpsPanel = lazy(() =>
+  import('./components/StackGitOpsPanel').then((m) => ({ default: m.StackGitOpsPanel }))
+);
+const StackLogsModal = lazy(() =>
+  import('./components/StackLogsModal').then((m) => ({ default: m.StackLogsModal }))
+);
+const AppTemplatesModal = lazy(() =>
+  import('./components/AppTemplatesModal').then((m) => ({ default: m.AppTemplatesModal }))
+);
+const ScheduledCvePanel = lazy(() =>
+  import('./components/ScheduledCvePanel').then((m) => ({ default: m.ScheduledCvePanel }))
+);
+const TopologyView = lazy(() =>
+  import('./components/TopologyView').then((m) => ({ default: m.TopologyView }))
+);
+const KeyboardShortcutsModal = lazy(() =>
+  import('./components/KeyboardShortcutsModal').then((m) => ({ default: m.KeyboardShortcutsModal }))
 );
 
 interface AuditFilterRequest {
@@ -711,6 +729,7 @@ export default function App() {
               />
             )}
             {view === 'vault' && canAccessVault && (
+              <Suspense fallback={<Splash message="Loading Secret Vault…" />}>
               <VaultView
                 session={session}
                 notify={notify}
@@ -727,6 +746,7 @@ export default function App() {
                   )
                 }
               />
+              </Suspense>
             )}
             {view === 'containers' && isAdmin && (
               <ContainersView
@@ -765,6 +785,7 @@ export default function App() {
               />
             )}
             {view === 'ai' && isAdmin && (
+              <Suspense fallback={<Splash message="Loading AI & Guardrails…" />}>
               <AiSettingsView
                 notify={notify}
                 onNavigate={(v, extra) => navigate(v, extra)}
@@ -773,6 +794,7 @@ export default function App() {
                 activeTab={route.tab}
                 onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
               />
+              </Suspense>
             )}
             {view === 'settings' && isAdmin && (
               <SettingsView
@@ -842,7 +864,11 @@ export default function App() {
         />
       )}
 
-      {shortcutsOpen && <KeyboardShortcutsModal onClose={() => setShortcutsOpen(false)} />}
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsModal onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
 
       {inspector && (
         <ContainerInspector
@@ -7280,6 +7306,7 @@ function StacksView({
                       hint="Git polling, drift check & webhook"
                       defaultOpen={false}
                     >
+                      <Suspense fallback={null}>
                       <StackGitOpsPanel
                         stackName={selected}
                         activeHost={activeHost}
@@ -7289,6 +7316,7 @@ function StacksView({
                           void openNow(selected, { expandEditor: false });
                         }}
                       />
+                      </Suspense>
                     </Expand>
                   </div>
                 );
@@ -7509,6 +7537,7 @@ function StacksView({
       )}
 
       {templatesOpen && (
+        <Suspense fallback={null}>
         <AppTemplatesModal
           onClose={() => setTemplatesOpen(false)}
           notify={notify}
@@ -7518,15 +7547,18 @@ function StacksView({
             setNewOpen(true);
           }}
         />
+        </Suspense>
       )}
 
       {stackLogsOpen && selected && (
+        <Suspense fallback={null}>
         <StackLogsModal
           stackName={selected}
           hostId={activeHost}
           onClose={() => setStackLogsOpen(false)}
           onAskAi={onAskAi}
         />
+        </Suspense>
       )}
 
       {moveModal && (
@@ -11038,7 +11070,11 @@ function ResourcesView({
       {tab === 'images' && <ImagesAndRegistriesView embedded activeHost={activeHost} notify={notify} setView={setView} />}
       {tab === 'volumes' && <VolumesView embedded activeHost={activeHost} notify={notify} setView={setView} onAskAi={onAskAi} />}
       {tab === 'networks' && <NetworksView embedded activeHost={activeHost} notify={notify} setView={setView} onAskAi={onAskAi} />}
-      {tab === 'topology' && <TopologyView activeHost={activeHost} onInspectContainer={(id) => setView('containers', { inspect: id })} />}
+      {tab === 'topology' && (
+        <Suspense fallback={null}>
+          <TopologyView activeHost={activeHost} onInspectContainer={(id) => setView('containers', { inspect: id })} />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -14844,7 +14880,7 @@ function SettingsView({
       {tab === 'system' && (
         <div className="space-y-4">
           <DisplaySettings />
-          <ScheduledCvePanel notify={notify} />
+          <Suspense fallback={null}><ScheduledCvePanel notify={notify} /></Suspense>
 
           <div className="grid gap-4 lg:grid-cols-2">
             <Section title="System information" info="Runtime facts reported by the server.">
@@ -14879,7 +14915,7 @@ function SettingsView({
 
       {tab === 'backup' && (
       <div className="space-y-4">
-      <ScheduledBackupPanel notify={notify} />
+      <Suspense fallback={null}><ScheduledBackupPanel notify={notify} /></Suspense>
       <Section title="Manual Backup & Restore" info="Download a consistent SQLite + compose stack backup zip (optionally encrypted with Vault + master key + PKI for full cross-host disaster recovery), or restore All vs Vault Only.">
         <div className="grid gap-4 lg:grid-cols-2">
           <div className="space-y-2 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-xs">

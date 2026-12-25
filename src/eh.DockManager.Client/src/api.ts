@@ -715,6 +715,10 @@ export const api = {
     get<{ items?: unknown[] }>(`/api/clusters/${id}/pvcs${namespace ? `?namespace=${namespace}` : ''}`),
   k8sEvents: (id: number, namespace = '') =>
     get<{ items?: unknown[] }>(`/api/clusters/${id}/events${namespace ? `?namespace=${namespace}` : ''}`),
+  k8sResourceYaml: (id: number, kind: string, ns: string, name: string) =>
+    get<{ kind: string; namespace: string; name: string; yaml: string }>(
+      `/api/clusters/${id}/yaml?kind=${encodeURIComponent(kind)}&namespace=${encodeURIComponent(ns)}&name=${encodeURIComponent(name)}`
+    ),
   createNamespace: (id: number, name: string) =>
     post<{ ok: boolean }>(`/api/clusters/${id}/namespaces`, { name }),
   deletePod: (id: number, ns: string, name: string, confirm = true) =>
@@ -828,6 +832,48 @@ export const api = {
     payload: { providerId?: number | null; messages: AiInputMessage[]; context?: AiPageContext },
     signal?: AbortSignal
   ) => post<AiChatResponse>('/api/ai/chat', payload, signal),
+  aiChatStream: async (
+    payload: { providerId?: number | null; messages: AiInputMessage[]; context?: AiPageContext },
+    handlers: { onStatus?: (message: string) => void; onDelta?: (text: string) => void },
+    signal?: AbortSignal
+  ): Promise<AiChatResponse> => {
+    const res = await fetch('/api/ai/chat/stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { ...jsonHeaders, Accept: 'text/event-stream' },
+      body: JSON.stringify(payload),
+      signal
+    });
+    if (!res.ok || !res.body) {
+      return post<AiChatResponse>('/api/ai/chat', payload, signal);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResponse: AiChatResponse | null = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        for (const line of block.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const raw = line.slice(5).trim();
+          if (!raw) continue;
+          try {
+            const ev = JSON.parse(raw) as { type: string; message?: string; text?: string; response?: AiChatResponse };
+            if (ev.type === 'status' && ev.message) handlers.onStatus?.(ev.message);
+            else if (ev.type === 'delta' && ev.text) handlers.onDelta?.(ev.text);
+            else if (ev.type === 'done' && ev.response) finalResponse = ev.response;
+          } catch { /* ignore malformed frame */ }
+        }
+      }
+    }
+    if (finalResponse) return finalResponse;
+    throw new Error('AI stream closed before completing.');
+  },
   aiConfirm: (token: string, approved: boolean, signal?: AbortSignal) =>
     post<AiChatResponse>('/api/ai/chat/confirm', { token, approved }, signal),
 

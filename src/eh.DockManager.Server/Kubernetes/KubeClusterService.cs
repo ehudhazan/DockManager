@@ -475,6 +475,29 @@ public sealed class KubeClusterService
         return applied;
     }
 
+    /// <summary>Fetches a live Kubernetes object as formatted YAML for inspection or editing.</summary>
+    public async Task<string> GetResourceYamlAsync(KubeCluster cluster, string kind, string ns, string name,
+        CancellationToken ct = default)
+    {
+        var client = BuildClient(cluster);
+        var k = (kind ?? string.Empty).Trim().ToLowerInvariant();
+        object obj = k switch
+        {
+            "pod" or "pods" => await client.CoreV1.ReadNamespacedPodAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "deployment" or "deployments" => await client.AppsV1.ReadNamespacedDeploymentAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "statefulset" or "statefulsets" => await client.AppsV1.ReadNamespacedStatefulSetAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "daemonset" or "daemonsets" => await client.AppsV1.ReadNamespacedDaemonSetAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "service" or "services" => await client.CoreV1.ReadNamespacedServiceAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "configmap" or "configmaps" => await client.CoreV1.ReadNamespacedConfigMapAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "ingress" or "ingresses" => await client.NetworkingV1.ReadNamespacedIngressAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "pvc" or "persistentvolumeclaim" => await client.CoreV1.ReadNamespacedPersistentVolumeClaimAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "job" or "jobs" => await client.BatchV1.ReadNamespacedJobAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            "cronjob" or "cronjobs" => await client.BatchV1.ReadNamespacedCronJobAsync(name, ns, cancellationToken: ct).ConfigureAwait(false),
+            _ => throw new ArgumentException($"Unsupported resource kind '{kind}'.")
+        };
+        return KubernetesYaml.Serialize(obj);
+    }
+
     private async Task ApplyDeploymentAsync(IKubernetes client, string payload, string name, string ns,
         CancellationToken ct)
     {

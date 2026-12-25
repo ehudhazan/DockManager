@@ -2574,6 +2574,52 @@ aiGroup.MapGet("/usage", async (HttpContext ctx, CancellationToken ct) =>
     return Results.Json(report);
 }).RequireAuthorization("eh-admin");
 
+aiGroup.MapPost("/chat/stream", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var uid = CurrentUserId(ctx);
+    if (uid is null) { ctx.Response.StatusCode = StatusCodes.Status401Unauthorized; return; }
+    var user = await store.GetUserByIdAsync(uid.Value, ct);
+    if (user is null) { ctx.Response.StatusCode = StatusCodes.Status401Unauthorized; return; }
+    var body = await ctx.Request.ReadFromJsonAsync<AiChatRequest>(cancellationToken: ct);
+    if (body is null || body.Messages is null || body.Messages.Count == 0)
+    {
+        ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+        return;
+    }
+
+    ctx.Response.Headers["Content-Type"] = "text/event-stream; charset=utf-8";
+    ctx.Response.Headers["Cache-Control"] = "no-cache";
+    ctx.Response.Headers["X-Accel-Buffering"] = "no";
+
+    async Task SendEventAsync(object payload)
+    {
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        await ctx.Response.WriteAsync($"data: {json}\n\n", ct);
+        await ctx.Response.Body.FlushAsync(ct);
+    }
+
+    await SendEventAsync(new { type = "status", message = "Thinking & inspecting live state…" });
+    var resp = await llmAssistant.ChatAsync(
+        user,
+        body.ProviderId,
+        body.Messages,
+        body.Context ?? new AiPageContext("portal", null, null, null, null),
+        ct,
+        onStatus: msg => SendEventAsync(new { type = "status", message = msg }));
+
+    if (resp.Ok && !string.IsNullOrEmpty(resp.Reply))
+    {
+        const int chunkSize = 64;
+        for (var i = 0; i < resp.Reply.Length; i += chunkSize)
+        {
+            ct.ThrowIfCancellationRequested();
+            var slice = resp.Reply.Substring(i, Math.Min(chunkSize, resp.Reply.Length - i));
+            await SendEventAsync(new { type = "delta", text = slice });
+        }
+    }
+    await SendEventAsync(new { type = "done", response = resp });
+}).RequireAuthorization("eh-authenticated").RequireRateLimiting("ai");
+
 aiGroup.MapPost("/chat", async (HttpContext ctx, CancellationToken ct) =>
 {
     var uid = CurrentUserId(ctx);
@@ -5610,6 +5656,24 @@ clusters.MapGet("/{id:long}/events", async (long id, HttpContext ctx, Cancellati
 {
     var cluster = await store.GetKubeClusterByIdAsync(id, ct) ?? throw new InvalidOperationException("Cluster not found");
     return Results.Json(await kube.ListEventsAsync(cluster, ctx.Request.Query["namespace"].FirstOrDefault(), ct));
+});
+clusters.MapGet("/{id:long}/yaml", async (long id, HttpContext ctx, CancellationToken ct) =>
+{
+    var cluster = await store.GetKubeClusterByIdAsync(id, ct);
+    if (cluster is null) return Results.NotFound();
+    var kind = ctx.Request.Query["kind"].FirstOrDefault() ?? "Deployment";
+    var ns = ctx.Request.Query["namespace"].FirstOrDefault() ?? "default";
+    var name = ctx.Request.Query["name"].FirstOrDefault() ?? "";
+    if (string.IsNullOrWhiteSpace(name)) return Results.BadRequest(new { error = "name is required." });
+    try
+    {
+        var yaml = await kube.GetResourceYamlAsync(cluster, kind, ns, name, ct);
+        return Results.Json(new { kind, @namespace = ns, name, yaml });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
 });
 clusters.MapPost("/{id:long}/namespaces", async (long id, HttpContext ctx, CancellationToken ct) =>
 {

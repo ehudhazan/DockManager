@@ -1354,8 +1354,10 @@ public sealed class LlmAssistantService
         long? providerId,
         List<AiInputMessage> messages,
         AiPageContext pageContext,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, Task>? onStatus = null)
     {
+        if (onStatus is not null) await onStatus("Checking guardrails and permissions…").ConfigureAwait(false);
         PrunePending();
         var guardrails = await GetGuardrailsAsync(ct).ConfigureAwait(false);
         if (!guardrails.Enabled)

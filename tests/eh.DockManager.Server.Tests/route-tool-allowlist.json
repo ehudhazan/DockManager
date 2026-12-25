@@ -274,6 +274,8 @@
     "POST /api/system/cve-schedule/run": "Trigger an on-demand fleet CVE scan from browser admin UI (excluded from MCP).",
     "GET /api/templates": "Curated Compose App Template catalog for Stacks UI (excluded from MCP).",
     "PUT /api/templates/config": "Optional custom JSON template catalog URL setting (excluded from MCP).",
-    "POST /api/templates/render": "Render a Compose template with user variables into the Stacks YAML editor (excluded from MCP)."
+    "POST /api/templates/render": "Render a Compose template with user variables into the Stacks YAML editor (excluded from MCP).",
+    "POST /api/ai/chat/stream": "SSE streaming variant of the browser AI assistant chat endpoint (excluded from MCP alongside /api/ai/chat).",
+    "GET /api/clusters/{id:long}/yaml": "Live Kubernetes resource YAML inspector for browser Kubernetes view (excluded from MCP)."
   }
 }

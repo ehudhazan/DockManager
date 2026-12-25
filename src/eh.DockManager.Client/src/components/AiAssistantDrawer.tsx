@@ -904,6 +904,11 @@ export function AiAssistantDrawer({
   const [turns, setTurns] = useState<ChatTurn[]>(() => loadSavedTurns(contextKey));
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
+  const [streamStatus, setStreamStatus] = useState<string | null>(null);
+  const [streamingEnabled, setStreamingEnabled] = useState<boolean>(() => {
+    try { return window.localStorage.getItem('ehdm.ai.streaming') !== 'false'; }
+    catch { return true; }
+  });
   const [confirmBusy, setConfirmBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -1005,36 +1010,64 @@ export function AiAssistantDrawer({
       setTurns((prev) => [...prev, userTurn]);
       setDraft('');
       setBusy(true);
+      setStreamStatus(streamingEnabled ? 'Connecting…' : null);
       const controller = new AbortController();
       abortRef.current = controller;
+      const streamTurnId = `${Date.now()}-a`;
+      let streamStarted = false;
       try {
-        const res = await api.aiChat(
-          {
-            providerId: providerId === '' ? null : Number(providerId),
-            messages: historyPayload,
-            context
-          },
-          controller.signal
-        );
+        const res = streamingEnabled
+          ? await api.aiChatStream(
+              {
+                providerId: providerId === '' ? null : Number(providerId),
+                messages: historyPayload,
+                context
+              },
+              {
+                onStatus: (msg) => setStreamStatus(msg),
+                onDelta: (chunk) => {
+                  setStreamStatus(null);
+                  if (!streamStarted) {
+                    streamStarted = true;
+                    setTurns((prev) => [...prev, { id: streamTurnId, role: 'assistant', content: chunk }]);
+                  } else {
+                    setTurns((prev) =>
+                      prev.map((t) => (t.id === streamTurnId ? { ...t, content: t.content + chunk } : t))
+                    );
+                  }
+                }
+              },
+              controller.signal
+            )
+          : await api.aiChat(
+              {
+                providerId: providerId === '' ? null : Number(providerId),
+                messages: historyPayload,
+                context
+              },
+              controller.signal
+            );
         const cleanReply = sanitizeAiDisplayText(res.reply ?? '');
         const content = res.ok
           ? cleanReply || 'Completed checks, but no narrative summary was returned. Expand "MCP tools used" below for details.'
           : res.error || cleanReply || 'AI request failed.';
-        setTurns((prev) => [
-          ...prev,
-          {
-            id: `${Date.now()}-a`,
-            role: 'assistant',
-            content,
-            provider: res.providerName,
-            model: res.model,
-            toolTrace: res.toolTrace,
-            pendingToolCall: res.pendingToolCall,
-            error: res.ok ? null : res.error,
-            usage: res.usage,
-            stepLimitReached: Boolean(res.stepLimitReached)
-          }
-        ]);
+        const finalTurn: ChatTurn = {
+          id: streamTurnId,
+          role: 'assistant',
+          content,
+          provider: res.providerName,
+          model: res.model,
+          toolTrace: res.toolTrace,
+          pendingToolCall: res.pendingToolCall,
+          error: res.ok ? null : res.error,
+          usage: res.usage,
+          stepLimitReached: Boolean(res.stepLimitReached)
+        };
+        setTurns((prev) =>
+          streamStarted
+            ? prev.map((t) => (t.id === streamTurnId ? finalTurn : t))
+            : [...prev, finalTurn]
+        );
       } catch (err) {
         if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
           setTurns((prev) => [
@@ -1050,10 +1083,11 @@ export function AiAssistantDrawer({
         }
       } finally {
         if (abortRef.current === controller) abortRef.current = null;
+        setStreamStatus(null);
         setBusy(false);
       }
     },
-    [busy, turns, providerId, context]
+    [busy, turns, providerId, context, streamingEnabled]
   );
 
   useEffect(() => {
@@ -1368,7 +1402,7 @@ export function AiAssistantDrawer({
               <div className="flex min-w-0 items-center gap-2">
                 <Icon name="refreshCw" className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
                 <span className="truncate">
-                  {confirmBusy ? 'Running confirmed action…' : 'Thinking & querying context tools…'}
+                  {confirmBusy ? 'Running confirmed action…' : (streamStatus || 'Thinking & querying context tools…')}
                 </span>
               </div>
               <button
@@ -1392,6 +1426,20 @@ export function AiAssistantDrawer({
           }}
           className="border-t border-ink-700 bg-ink-900/90 p-3"
         >
+          <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
+            <label className="inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={streamingEnabled}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setStreamingEnabled(next);
+                  try { window.localStorage.setItem('ehdm.ai.streaming', String(next)); } catch { }
+                }}
+              />
+              <span>Stream live progress</span>
+            </label>
+          </div>
           <div className="flex items-end gap-2">
             <textarea
               rows={2}

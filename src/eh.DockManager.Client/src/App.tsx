@@ -10120,6 +10120,17 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
   const [scaleTarget, setScaleTarget] = useState<{ name: string; ns: string } | null>(null);
   const [replicas, setReplicas] = useState(1);
   const [podLogTarget, setPodLogTarget] = useState<{ ns: string; name: string; containers: string[] } | null>(null);
+  const [yamlModal, setYamlModal] = useState<{ kind: string; ns: string; name: string; yaml: string; saving: boolean } | null>(null);
+
+  const openResourceYaml = async (kind: string, ns: string, name: string) => {
+    if (active === null) return;
+    try {
+      const res = await api.k8sResourceYaml(active, kind, ns, name);
+      setYamlModal({ kind: res.kind, ns: res.namespace, name: res.name, yaml: res.yaml, saving: false });
+    } catch (e) {
+      notify((e as Error).message, 'error');
+    }
+  };
 
   const loadClusters = useCallback(() => {
     api.clusters().then((list) => {
@@ -10357,6 +10368,13 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
                         <button
                           type="button"
                           className="btn-ghost px-2 py-0.5 text-[11px]"
+                          onClick={() => void openResourceYaml('Pod', podNs, name)}
+                        >
+                          <Icon name="file" className="h-3 w-3" /> YAML
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost px-2 py-0.5 text-[11px]"
                           onClick={() => setPodLogTarget({ ns: podNs, name, containers: containerNames })}
                         >
                           <Icon name="file" className="h-3 w-3" /> Logs
@@ -10405,6 +10423,13 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
                     {namespace === '*' && <span className="badge border border-ink-700 bg-ink-800 font-mono text-[10px] text-slate-300">{depNs}</span>}
                     <span className="text-slate-400">ready {ready}/{desired}</span>
                     <div className="ml-auto flex gap-1">
+                      <button
+                        type="button"
+                        className="btn-ghost px-2 py-0.5 text-[11px]"
+                        onClick={() => void openResourceYaml('Deployment', depNs, name)}
+                      >
+                        <Icon name="file" className="h-3 w-3" /> YAML
+                      </button>
                       <button
                         type="button"
                         className="btn-ghost px-2 py-0.5 text-[11px]"
@@ -10662,6 +10687,51 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
           notify={notify}
           onClose={() => setPodLogTarget(null)}
         />
+      )}
+
+      {yamlModal && active !== null && (
+        <Modal title={`${yamlModal.kind} YAML — ${yamlModal.ns}/${yamlModal.name}`} onClose={() => setYamlModal(null)} wide>
+          <div className="space-y-3 text-xs">
+            <textarea
+              className="input h-96 font-mono text-xs"
+              value={yamlModal.yaml}
+              onChange={(e) => setYamlModal({ ...yamlModal, yaml: e.target.value })}
+              spellCheck={false}
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(yamlModal.yaml);
+                  notify('Resource YAML copied', 'success');
+                }}
+              >
+                <Icon name="copy" className="h-3.5 w-3.5" /> Copy
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => setYamlModal(null)}>Close</button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={yamlModal.saving}
+                onClick={async () => {
+                  setYamlModal({ ...yamlModal, saving: true });
+                  try {
+                    await api.applyManifest(active, yamlModal.yaml, yamlModal.ns);
+                    notify(`Applied ${yamlModal.kind} ${yamlModal.ns}/${yamlModal.name}`, 'success');
+                    setYamlModal(null);
+                    void loadWorkloads();
+                  } catch (e) {
+                    notify((e as Error).message, 'error');
+                    setYamlModal((m) => (m ? { ...m, saving: false } : null));
+                  }
+                }}
+              >
+                {yamlModal.saving ? 'Applying…' : 'Apply YAML'}
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
     </div>
   );

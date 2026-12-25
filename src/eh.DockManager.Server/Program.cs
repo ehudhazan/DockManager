@@ -229,6 +229,8 @@ builder.Services.AddSingleton<PortalUptimeMonitor>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<PortalUptimeMonitor>());
 builder.Services.AddSingleton<StackGitOpsService>();
 builder.Services.AddHostedService<StackGitOpsWorker>();
+builder.Services.AddSingleton<ScheduledCveScanService>();
+builder.Services.AddHostedService<ScheduledCveScanWorker>();
 builder.Services.AddSingleton<NetworkMetricsTracker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<NetworkMetricsTracker>());
 builder.Services.AddSingleton<HostMetricsCollector>();
@@ -2825,6 +2827,54 @@ system.MapDelete("/backup/files/{name}", async (string name, HttpContext ctx, Sc
     return Results.Json(new { deleted = true, name });
 }).RequireAuthorization("eh-admin");
 
+// ── Optional Scheduled CVE Scanner (off by default) ──────────────────────────
+system.MapGet("/cve-schedule", async (ScheduledCveScanService cveSvc, CancellationToken ct) =>
+{
+    var config = await cveSvc.GetConfigAsync(ct);
+    var items = cveSvc.GetLatestSummaries();
+    return Results.Json(new { config, items });
+}).RequireAuthorization("eh-admin");
+
+system.MapPut("/cve-schedule", async (HttpContext ctx, ScheduledCveScanService cveSvc, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<ScheduledCveConfig>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest();
+    var saved = await cveSvc.SaveConfigAsync(body, ct);
+    return Results.Json(new { saved = true, config = saved });
+}).RequireAuthorization("eh-admin");
+
+system.MapPost("/cve-schedule/run", async (HttpContext ctx, ScheduledCveScanService cveSvc, CancellationToken ct) =>
+{
+    var (config, items) = await cveSvc.RunScanNowAsync(ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return Results.Json(new { config, items });
+}).RequireAuthorization("eh-admin");
+
+// ── Curated App Template Catalog (optional) ──────────────────────────────────
+var templatesGroup = app.MapGroup("/api/templates").RequireAuthorization("eh-admin");
+templatesGroup.MapGet("/", async (IHttpClientFactory httpFactory, CancellationToken ct) =>
+{
+    var config = await store.GetConfigObjectAsync(AppTemplateCatalog.ConfigKey, new AppTemplatesConfig(), ct);
+    var items = await AppTemplateCatalog.ListAllAsync(store, httpFactory, ct);
+    return Results.Json(new { config, templates = items });
+});
+templatesGroup.MapPut("/config", async (HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<AppTemplatesConfig>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest();
+    await store.SetConfigObjectAsync(AppTemplateCatalog.ConfigKey, body, ct);
+    return Results.Json(new { saved = true, config = body });
+});
+templatesGroup.MapPost("/render", async (HttpContext ctx, IHttpClientFactory httpFactory, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<TemplateRenderRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.TemplateId)) return Results.BadRequest(new { error = "templateId is required." });
+    var all = await AppTemplateCatalog.ListAllAsync(store, httpFactory, ct);
+    var tpl = all.FirstOrDefault(t => t.Id.Equals(body.TemplateId.Trim(), StringComparison.OrdinalIgnoreCase));
+    if (tpl is null) return Results.NotFound(new { error = "Template not found." });
+    var yaml = AppTemplateCatalog.Render(tpl, body.Values);
+    return Results.Json(new { templateId = tpl.Id, stackName = tpl.DefaultStackName, yaml });
+});
+
 // ── Stacks ───────────────────────────────────────────────────────────────────
 var stacks = app.MapGroup("/api/stacks").RequireAuthorization("eh-admin");
 
@@ -4228,6 +4278,54 @@ stacks.MapPut("/{name}/settings", async (string name, HttpContext ctx) =>
 });
 
 // ── Optional per-stack GitOps sync (off by default) ──────────────────────────
+stacks.MapGet("/{name}/logs", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var client = await ClientForAsync(ctx, ct);
+    var tail = int.TryParse(ctx.Request.Query["tail"].FirstOrDefault(), out var t) ? Math.Clamp(t, 10, 500) : 100;
+    var timestamps = ctx.Request.Query["timestamps"].FirstOrDefault() is "1" or "true";
+    using var doc = await client.ListContainersAsync(all: true, ct);
+    var matches = new List<(string Id, string Service, string Name)>();
+    if (doc.RootElement.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var c in doc.RootElement.EnumerateArray())
+        {
+            var id = c.TryGetProperty("Id", out var idEl) ? idEl.GetString() ?? "" : "";
+            var cName = c.TryGetProperty("Names", out var nEl) && nEl.ValueKind == JsonValueKind.Array
+                ? nEl.EnumerateArray().FirstOrDefault().GetString()?.TrimStart('/') ?? id
+                : id;
+            string? project = null;
+            string? service = null;
+            if (c.TryGetProperty("Labels", out var lEl) && lEl.ValueKind == JsonValueKind.Object)
+            {
+                if (lEl.TryGetProperty("com.docker.compose.project", out var pEl)) project = pEl.GetString();
+                if (lEl.TryGetProperty("com.docker.compose.service", out var sEl)) service = sEl.GetString();
+            }
+            if (string.Equals(project, name, StringComparison.OrdinalIgnoreCase))
+                matches.Add((id, service ?? cName, cName));
+        }
+    }
+
+    var lines = new List<object>();
+    foreach (var m in matches)
+    {
+        try
+        {
+            await using var stream = await client.GetLogsStreamAsync(m.Id, follow: false, tail: tail, timestamps: timestamps, ct: ct);
+            await foreach (var (streamType, data) in DockerStreamDemuxer.DemuxAsync(stream, ct))
+            {
+                var text = Encoding.UTF8.GetString(data);
+                foreach (var ln in text.Split('\n'))
+                {
+                    if (ln.Length == 0) continue;
+                    lines.Add(new { service = m.Service, container = m.Name, containerId = m.Id, stream = streamType == DockerStreamType.Stderr ? "stderr" : "stdout", line = ln });
+                }
+            }
+        }
+        catch { }
+    }
+    return Results.Json(new { stack = name, services = matches.Select(m => m.Service).Distinct().ToList(), lines });
+});
+
 stacks.MapGet("/{name}/gitops", async (string name, StackGitOpsService gitOps, CancellationToken ct) =>
     Results.Json(await gitOps.GetConfigAsync(name, ct)));
 
@@ -4426,6 +4524,50 @@ containers.MapPost("/{id}/action", async (string id, HttpContext ctx, Cancellati
     }, ct);
     services.GetRequiredService<PortalDiscoveryService>().TriggerReconcile();
     return Results.Ok(new { ok = true });
+});
+
+containers.MapPost("/{id}/rename", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<ContainerRenameRequest>(cancellationToken: ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.NewName))
+        return Results.BadRequest(new { error = "newName is required." });
+    var client = await ClientForAsync(ctx, ct);
+    await client.RenameContainerAsync(id, body.NewName.Trim(), ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "container.rename",
+        Target = body.NewName.Trim(),
+        Detail = id[..Math.Min(12, id.Length)],
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { renamed = true, newName = body.NewName.Trim() });
+});
+
+containers.MapPost("/{id}/resources", async (string id, HttpContext ctx, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<ContainerResourceUpdateRequest>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Resource limits payload required." });
+    var client = await ClientForAsync(ctx, ct);
+    try
+    {
+        await client.UpdateContainerResourcesAsync(id, body.MemoryMb, body.Cpus, body.PidsLimit, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "container.resources",
+            Target = id[..Math.Min(12, id.Length)],
+            Detail = $"memMb={body.MemoryMb}, cpus={body.Cpus}, pids={body.PidsLimit}",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Json(new { updated = true });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
 });
 
 containers.MapGet("/{id}/logs", async (string id, HttpContext ctx, CancellationToken ct) =>
@@ -6378,6 +6520,9 @@ internal sealed record ImportRequest(string Name, string Url);
 internal sealed record ValidateRequest(string? Yaml);
 internal sealed record SecretRequest(string Name, string? Value, string? Stack = null);
 internal sealed record SystemBackupRequest(bool Pin = false, string? Passphrase = null, bool IncludePki = false);
+internal sealed record ContainerRenameRequest(string NewName);
+internal sealed record ContainerResourceUpdateRequest(long? MemoryMb, double? Cpus, long? PidsLimit);
+internal sealed record TemplateRenderRequest(string TemplateId, Dictionary<string, string>? Values);
 internal sealed record VaultSecretCreateRequest(
     string Scope,
     string? StackName,

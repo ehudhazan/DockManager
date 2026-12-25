@@ -26,6 +26,9 @@ import { StackYamlHistoryPanel } from './components/StackYamlHistoryPanel';
 import { VolumesView, NetworksView } from './components/VolumesAndNetworksViews';
 import { ScheduledBackupPanel } from './components/ScheduledBackupPanel';
 import { StackGitOpsPanel } from './components/StackGitOpsPanel';
+import { StackLogsModal } from './components/StackLogsModal';
+import { AppTemplatesModal } from './components/AppTemplatesModal';
+import { ScheduledCvePanel } from './components/ScheduledCvePanel';
 import { MySessionsPanel, RbacRolesPanel, RbacTeamsPanel, AdminUserSessionsPanel } from './components/SessionAndRbacPanels';
 import { splitScopeTokens } from './components/scopeUtils';
 import {
@@ -6265,6 +6268,8 @@ function StacksView({
   const [pendingSwitch, setPendingSwitch] = useState<string | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [stackLogsOpen, setStackLogsOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [importName, setImportName] = useState('');
   const [importUrl, setImportUrl] = useState('');
@@ -6418,6 +6423,7 @@ function StacksView({
         actions={
           <>
             <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) load(); }} />
+            <button className="btn-ghost" onClick={() => setTemplatesOpen(true)}><Icon name="template" className="h-4 w-4" /> <span className="hidden sm:inline">Templates</span></button>
             <button className="btn-ghost" onClick={() => setImportOpen(true)}><Icon name="download" className="h-4 w-4" /> <span className="hidden sm:inline">Import URL</span></button>
             <button
               className="btn-primary"
@@ -6996,6 +7002,13 @@ function StacksView({
                   </button>
                   <button
                     type="button"
+                    className="btn-ghost text-xs"
+                    onClick={() => setStackLogsOpen(true)}
+                  >
+                    <Icon name="scrollText" className="h-3.5 w-3.5" /> Stack logs
+                  </button>
+                  <button
+                    type="button"
                     className="btn-ghost px-2.5 py-1 text-xs"
                     onClick={() => {
                       setEditorOpen(true);
@@ -7420,6 +7433,27 @@ function StacksView({
             </div>
           </div>
         </Modal>
+      )}
+
+      {templatesOpen && (
+        <AppTemplatesModal
+          onClose={() => setTemplatesOpen(false)}
+          notify={notify}
+          onSelectYaml={(tplStackName, tplYaml) => {
+            setNewName(tplStackName);
+            setNewDraftYaml(tplYaml);
+            setNewOpen(true);
+          }}
+        />
+      )}
+
+      {stackLogsOpen && selected && (
+        <StackLogsModal
+          stackName={selected}
+          hostId={activeHost}
+          onClose={() => setStackLogsOpen(false)}
+          onAskAi={onAskAi}
+        />
       )}
 
       {moveModal && (
@@ -9290,6 +9324,9 @@ function ContainerInspector({
   const labelsObj = (configObj?.Labels as Record<string, string> | undefined) ?? {};
   const networksMap = (netObj?.Networks as Record<string, Record<string, unknown>> | undefined) ?? {};
   const [recreateModal, setRecreateModal] = useState<{ image: string; envText: string; restartPolicy: string; busy: boolean } | null>(null);
+  const [renameModal, setRenameModal] = useState<{ value: string; busy: boolean } | null>(null);
+  const [limitsModal, setLimitsModal] = useState<{ memoryMb: string; cpus: string; pidsLimit: string; busy: boolean } | null>(null);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const restartPolicy = (hostCfg?.RestartPolicy as { Name?: string; MaximumRetryCount?: number } | undefined)?.Name;
   const containerState = (stateObj?.Status as string | undefined) ?? undefined;
   const breadcrumbs = path.split('/').filter(Boolean);
@@ -9366,6 +9403,54 @@ function ContainerInspector({
               aria-label="Recreate container"
             >
               <Icon name="refreshCw" className="h-3.5 w-3.5" /> Recreate
+            </button>
+            <button
+              type="button"
+              className="btn-ghost px-2 py-1 text-xs"
+              disabled={pauseBusy}
+              onClick={async () => {
+                setPauseBusy(true);
+                const paused = Boolean((inspectData?.State as Record<string, unknown> | undefined)?.Paused);
+                try {
+                  await api.containerAction(id, paused ? 'unpause' : 'pause', hostId);
+                  notify(paused ? 'Container unpaused' : 'Container paused', 'success');
+                  api.container(id, hostId).then(setInspectData).catch(() => undefined);
+                } catch (error) {
+                  notify((error as Error).message, 'error');
+                } finally {
+                  setPauseBusy(false);
+                }
+              }}
+              title="Pause or unpause container processes"
+            >
+              <Icon name={pauseBusy ? 'loader' : 'pause'} className={`h-3.5 w-3.5${pauseBusy ? ' animate-spin' : ''}`} />{' '}
+              {(inspectData?.State as Record<string, unknown> | undefined)?.Paused ? 'Unpause' : 'Pause'}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost px-2 py-1 text-xs"
+              onClick={() => setRenameModal({ value: displayName, busy: false })}
+              title="Rename this container"
+            >
+              <Icon name="pencil" className="h-3.5 w-3.5" /> Rename
+            </button>
+            <button
+              type="button"
+              className="btn-ghost px-2 py-1 text-xs"
+              onClick={() => {
+                const mem = Number((hostCfg?.Memory as number | undefined) ?? 0);
+                const nano = Number((hostCfg?.NanoCpus as number | undefined) ?? 0);
+                const pids = Number((hostCfg?.PidsLimit as number | undefined) ?? 0);
+                setLimitsModal({
+                  memoryMb: mem > 0 ? String(Math.round(mem / (1024 * 1024))) : '',
+                  cpus: nano > 0 ? String(Number((nano / 1e9).toFixed(2))) : '',
+                  pidsLimit: pids > 0 ? String(pids) : '',
+                  busy: false
+                });
+              }}
+              title="Update live CPU / memory / PID limits without restarting"
+            >
+              <Icon name="sliders" className="h-3.5 w-3.5" /> Limits
             </button>
             <select className="input w-28 py-1 text-xs" value={shell} onChange={(e) => setShell(e.target.value)} aria-label="Shell to run">
               <option value="/bin/sh">/bin/sh</option>
@@ -9780,6 +9865,115 @@ function ContainerInspector({
                 </div>
               </>
             )}
+          </div>
+        </Modal>
+      )}
+
+      {renameModal && (
+        <Modal title={`Rename container: ${displayName}`} onClose={() => setRenameModal(null)}>
+          <div className="space-y-3 text-xs">
+            <Field label="New container name">
+              <input
+                className="input font-mono text-xs"
+                value={renameModal.value}
+                onChange={(e) => setRenameModal({ ...renameModal, value: e.target.value })}
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => setRenameModal(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={renameModal.busy || !renameModal.value.trim()}
+                onClick={async () => {
+                  setRenameModal({ ...renameModal, busy: true });
+                  try {
+                    await api.renameContainer(id, renameModal.value.trim(), hostId);
+                    notify(`Renamed container to ${renameModal.value.trim()}`, 'success');
+                    setRenameModal(null);
+                    api.container(id, hostId).then(setInspectData).catch(() => undefined);
+                  } catch (e) {
+                    notify((e as Error).message, 'error');
+                    setRenameModal((m) => (m ? { ...m, busy: false } : null));
+                  }
+                }}
+              >
+                {renameModal.busy ? 'Renaming…' : 'Rename'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {limitsModal && (
+        <Modal title={`Live Resource Limits: ${displayName}`} onClose={() => setLimitsModal(null)}>
+          <div className="space-y-3 text-xs">
+            <p className="text-slate-400">
+              Updates cgroup CPU, memory, and PID limits live via Docker <code>/update</code> without restarting the container. Leave any field blank to keep unchanged.
+            </p>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label="Memory limit (MB)">
+                <input
+                  type="number"
+                  min={16}
+                  className="input text-xs"
+                  value={limitsModal.memoryMb}
+                  onChange={(e) => setLimitsModal({ ...limitsModal, memoryMb: e.target.value })}
+                  placeholder="e.g. 512"
+                />
+              </Field>
+              <Field label="CPU cores (e.g. 1.5)">
+                <input
+                  type="number"
+                  step="0.25"
+                  min={0.1}
+                  className="input text-xs"
+                  value={limitsModal.cpus}
+                  onChange={(e) => setLimitsModal({ ...limitsModal, cpus: e.target.value })}
+                  placeholder="e.g. 1.0"
+                />
+              </Field>
+              <Field label="PIDs limit">
+                <input
+                  type="number"
+                  min={16}
+                  className="input text-xs"
+                  value={limitsModal.pidsLimit}
+                  onChange={(e) => setLimitsModal({ ...limitsModal, pidsLimit: e.target.value })}
+                  placeholder="e.g. 256"
+                />
+              </Field>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => setLimitsModal(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={limitsModal.busy}
+                onClick={async () => {
+                  setLimitsModal({ ...limitsModal, busy: true });
+                  try {
+                    await api.updateContainerResources(
+                      id,
+                      {
+                        memoryMb: limitsModal.memoryMb.trim() ? Number(limitsModal.memoryMb) : undefined,
+                        cpus: limitsModal.cpus.trim() ? Number(limitsModal.cpus) : undefined,
+                        pidsLimit: limitsModal.pidsLimit.trim() ? Number(limitsModal.pidsLimit) : undefined
+                      },
+                      hostId
+                    );
+                    notify('Live container resource limits updated', 'success');
+                    setLimitsModal(null);
+                    api.container(id, hostId).then(setInspectData).catch(() => undefined);
+                  } catch (e) {
+                    notify((e as Error).message, 'error');
+                    setLimitsModal((m) => (m ? { ...m, busy: false } : null));
+                  }
+                }}
+              >
+                {limitsModal.busy ? 'Updating…' : 'Apply limits'}
+              </button>
+            </div>
           </div>
         </Modal>
       )}
@@ -14443,6 +14637,7 @@ function SettingsView({
       {tab === 'system' && (
         <div className="space-y-4">
           <DisplaySettings />
+          <ScheduledCvePanel notify={notify} />
 
           <div className="grid gap-4 lg:grid-cols-2">
             <Section title="System information" info="Runtime facts reported by the server.">

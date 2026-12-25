@@ -300,6 +300,25 @@ public sealed class DockerSocketClient : IDisposable
     public Task RenameContainerAsync(string id, string newName, CancellationToken ct = default)
         => PostAsync($"/containers/{Uri.EscapeDataString(id)}/rename?name={Uri.EscapeDataString(newName)}", null, ct);
 
+    /// <summary>Updates live cgroup resource limits on a running or stopped container without restarting it.</summary>
+    public async Task UpdateContainerResourcesAsync(string id, long? memoryMb, double? cpus, long? pidsLimit, CancellationToken ct = default)
+    {
+        var payload = new JsonObject();
+        if (memoryMb.HasValue && memoryMb.Value > 0)
+        {
+            var bytes = memoryMb.Value * 1024L * 1024L;
+            payload["Memory"] = bytes;
+            payload["MemorySwap"] = bytes * 2;
+        }
+        if (cpus.HasValue && cpus.Value > 0)
+            payload["NanoCpus"] = (long)Math.Round(cpus.Value * 1_000_000_000.0);
+        if (pidsLimit.HasValue && pidsLimit.Value > 0)
+            payload["PidsLimit"] = pidsLimit.Value;
+        if (payload.Count == 0)
+            throw new ArgumentException("Specify at least one resource limit (memoryMb, cpus, or pidsLimit).");
+        await PostRawAsync($"/containers/{Uri.EscapeDataString(id)}/update", payload.ToJsonString(), ct).ConfigureAwait(false);
+    }
+
     public Task RemoveContainerAsync(string id, bool force = true, bool volumes = true, CancellationToken ct = default)
         => DeleteAsync($"/containers/{Uri.EscapeDataString(id)}?force={(force ? 1 : 0)}&v={(volumes ? 1 : 0)}", ct);
 

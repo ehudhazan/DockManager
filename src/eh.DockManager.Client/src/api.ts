@@ -39,9 +39,14 @@ import type {
   PortalApp,
   PortalAppUptimeSummary,
   PortalUptimeConfig,
+  AppTemplateItem,
+  AppTemplatesConfig,
+  ContainerCveSummaryItem,
+  ScheduledCveConfig,
   StackGitOpsCheckResult,
   StackGitOpsConfig,
   StackGitOpsSyncResult,
+  StackLogLine,
   PortalAppInput,
   PortalCandidatesResponse,
   PortalProxyLogEntry,
@@ -396,6 +401,38 @@ export const api = {
     if (hostId) qs.set('hostId', String(hostId));
     return post<StackGitOpsSyncResult>(`/api/stacks/${encodeURIComponent(name)}/gitops/sync?${qs.toString()}`);
   },
+  stackLogs: (name: string, opts?: { tail?: number; timestamps?: boolean; hostId?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.tail) qs.set('tail', String(opts.tail));
+    if (opts?.timestamps) qs.set('timestamps', '1');
+    if (opts?.hostId) qs.set('hostId', String(opts.hostId));
+    const q = qs.toString();
+    return get<{ stack: string; services: string[]; lines: StackLogLine[] }>(
+      `/api/stacks/${encodeURIComponent(name)}/logs${q ? `?${q}` : ''}`
+    );
+  },
+  renameContainer: (id: string, newName: string, hostId?: number) =>
+    post<{ renamed: boolean; newName: string }>(
+      `/api/containers/${encodeURIComponent(id)}/rename${hostId ? `?hostId=${hostId}` : ''}`,
+      { newName }
+    ),
+  updateContainerResources: (id: string, payload: { memoryMb?: number; cpus?: number; pidsLimit?: number }, hostId?: number) =>
+    post<{ updated: boolean }>(
+      `/api/containers/${encodeURIComponent(id)}/resources${hostId ? `?hostId=${hostId}` : ''}`,
+      payload
+    ),
+  cveSchedule: () =>
+    get<{ config: ScheduledCveConfig; items: ContainerCveSummaryItem[] }>('/api/system/cve-schedule'),
+  saveCveSchedule: (payload: Partial<ScheduledCveConfig>) =>
+    put<{ saved: boolean; config: ScheduledCveConfig }>('/api/system/cve-schedule', payload),
+  runCveScan: () =>
+    post<{ config: ScheduledCveConfig; items: ContainerCveSummaryItem[] }>('/api/system/cve-schedule/run'),
+  templates: () =>
+    get<{ config: AppTemplatesConfig; templates: AppTemplateItem[] }>('/api/templates'),
+  saveTemplatesConfig: (payload: AppTemplatesConfig) =>
+    put<{ saved: boolean; config: AppTemplatesConfig }>('/api/templates/config', payload),
+  renderTemplate: (templateId: string, values: Record<string, string>) =>
+    post<{ templateId: string; stackName: string; yaml: string }>('/api/templates/render', { templateId, values }),
   portalCandidates: (params: { hostId?: number; clusterId?: number }) =>
     get<PortalCandidatesResponse>(
       `/api/portal/available?${params.hostId !== undefined ? `hostId=${params.hostId}` : `clusterId=${params.clusterId}`}`

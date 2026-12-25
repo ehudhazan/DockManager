@@ -117,6 +117,56 @@ export interface StackGitOpsSyncResult {
   error?: string | null;
 }
 
+export interface StackLogLine {
+  service: string;
+  container: string;
+  containerId: string;
+  stream: 'stdout' | 'stderr' | string;
+  line: string;
+}
+
+export interface ScheduledCveConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  notifyOnNewCriticalOrHigh: boolean;
+  lastRunAt?: string | null;
+  lastContainersScanned: number;
+  lastTotalVulnerabilities: number;
+  lastCriticalOrHighCount: number;
+  lastError?: string | null;
+}
+
+export interface ContainerCveSummaryItem {
+  containerId: string;
+  containerName: string;
+  total: number;
+  criticalOrHigh: number;
+  scannedAt: string;
+}
+
+export interface AppTemplateVariable {
+  key: string;
+  label: string;
+  defaultValue: string;
+  isSecret?: boolean;
+  hint?: string | null;
+}
+
+export interface AppTemplateItem {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  defaultStackName: string;
+  variables: AppTemplateVariable[];
+  composeTemplate: string;
+}
+
+export interface AppTemplatesConfig {
+  enabled: boolean;
+  customCatalogUrl?: string | null;
+}
+
 export interface PortalProxyLogEntry {
   timestamp: string;
   subdomain: string;

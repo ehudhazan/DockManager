@@ -3995,6 +3995,21 @@ try
         await Task.CompletedTask;
     });
 
+    await TestAsync("62. Curated AppTemplateCatalog rendering & secret auto-generation", async () =>
+    {
+        Assert(AppTemplateCatalog.BuiltIn.Count >= 6, "Built-in template catalog must ship curated templates");
+        var vw = AppTemplateCatalog.BuiltIn.First(t => t.Id == "vaultwarden");
+        var rendered = AppTemplateCatalog.Render(vw, new Dictionary<string, string> { ["PORT"] = "8999", ["SUBDOMAIN"] = "pw" });
+        Assert(rendered.Contains("8999:80", StringComparison.Ordinal) && rendered.Contains("eh.portal.subdomain: \"pw\"", StringComparison.Ordinal),
+            "Rendered template must substitute provided variables");
+        Assert(!rendered.Contains("${ADMIN_TOKEN}", StringComparison.Ordinal),
+            "Blank secret variable must auto-generate a random secret");
+        var validator = new ComposeSchemaValidator();
+        var check = validator.Validate(rendered);
+        Assert(check.Valid, $"Rendered template must pass ComposeSchemaValidator: {string.Join("; ", check.Issues.Select(i => i.Message))}");
+        await Task.CompletedTask;
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

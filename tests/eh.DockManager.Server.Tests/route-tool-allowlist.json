@@ -265,6 +265,15 @@
     "PUT /api/stacks/{name}/gitops": "Per-stack GitOps sync configuration with encrypted PAT/webhook secret (excluded from MCP by security policy).",
     "POST /api/stacks/{name}/gitops/check": "On-demand GitOps remote compose drift check and diff preview (excluded from MCP).",
     "POST /api/stacks/{name}/gitops/sync": "Apply remote GitOps compose YAML with optional deploy (excluded from MCP).",
-    "POST /api/stacks/{name}/gitops/webhook": "Anonymous inbound GitHub/GitLab push webhook authenticated via HMAC-SHA256 or shared secret (excluded from MCP)."
+    "POST /api/stacks/{name}/gitops/webhook": "Anonymous inbound GitHub/GitLab push webhook authenticated via HMAC-SHA256 or shared secret (excluded from MCP).",
+    "GET /api/stacks/{name}/logs": "Aggregated multi-container Compose stack log snapshot for Stacks UI (MCP uses get_container_logs).",
+    "POST /api/containers/{id}/rename": "Container rename operation in Container Inspector UI (excluded from MCP).",
+    "POST /api/containers/{id}/resources": "Live container cgroup CPU/RAM/PID limit update in Container Inspector UI (excluded from MCP).",
+    "GET /api/system/cve-schedule": "Optional scheduled CVE scanner configuration and summary for browser admin UI (excluded from MCP).",
+    "PUT /api/system/cve-schedule": "Update optional scheduled CVE scanner interval and alert toggle (excluded from MCP).",
+    "POST /api/system/cve-schedule/run": "Trigger an on-demand fleet CVE scan from browser admin UI (excluded from MCP).",
+    "GET /api/templates": "Curated Compose App Template catalog for Stacks UI (excluded from MCP).",
+    "PUT /api/templates/config": "Optional custom JSON template catalog URL setting (excluded from MCP).",
+    "POST /api/templates/render": "Render a Compose template with user variables into the Stacks YAML editor (excluded from MCP)."
   }
 }

@@ -407,13 +407,82 @@ public sealed class AcmeConfig
     public bool Enabled { get; set; }
     public string Email { get; set; } = string.Empty;
     public string DirectoryUrl { get; set; } = "https://acme-v02.api.letsencrypt.org/directory";
-    /// <summary>Comma-separated domains; the first is the CN and the rest are SANs.</summary>
+    /// <summary>Comma-separated domains; the first is the CN and the rest are SANs (supports *.wildcard with dns-01).</summary>
     public string Domain { get; set; } = string.Empty;
     public bool UseStaging { get; set; }
+
+    /// <summary>Challenge mechanism: <c>http-01</c> (default, backward compatible) or <c>dns-01</c>.</summary>
+    public string ChallengeType { get; set; } = "http-01";
+    /// <summary>DNS-01 provider: cloudflare | route53 | duckdns | digitalocean | porkbun | webhook.</summary>
+    public string DnsProvider { get; set; } = "cloudflare";
+    /// <summary>Seconds to wait for DNS TXT propagation before notifying the ACME CA (5–300, default 30).</summary>
+    public int DnsPropagationSeconds { get; set; } = 30;
+    public string? DnsZoneId { get; set; }
+    public string? DnsRegion { get; set; }
+    public string? DnsWebhookUrl { get; set; }
+
+    [JsonIgnore]
+    public string? DnsApiKeyEncrypted { get; set; }
+    [JsonIgnore]
+    public string? DnsApiSecretEncrypted { get; set; }
+
+    // Write-only fields accepted on PUT; never serialized back in GET responses.
+    public string? DnsApiKey { get; set; }
+    public string? DnsApiSecret { get; set; }
+
+    public bool HasDnsApiKey => !string.IsNullOrWhiteSpace(DnsApiKeyEncrypted);
+    public bool HasDnsApiSecret => !string.IsNullOrWhiteSpace(DnsApiSecretEncrypted);
 
     /// <summary>Last issuance failure, surfaced in the UI (not a credential).</summary>
     public string? LastError { get; set; }
     public DateTimeOffset? LastIssuedAt { get; set; }
+}
+
+/// <summary>Optional scheduled &amp; off-site (S3-compatible) backup configuration. Off by default.</summary>
+public sealed class ScheduledBackupConfig
+{
+    public bool Enabled { get; set; }
+    /// <summary>Interval in minutes when not using weekly slots (default 1440 = daily).</summary>
+    public int IntervalMinutes { get; set; } = 1440;
+    public List<WeeklyScheduleSlot>? Schedule { get; set; }
+    /// <summary>Maximum number of local scheduled backup archives to retain (1–90, default 7).</summary>
+    public int RetentionCount { get; set; } = 7;
+    public string? LocalDirectory { get; set; }
+    public bool IncludeVault { get; set; }
+    public bool IncludePki { get; set; }
+
+    [JsonIgnore]
+    public string? BackupPassphraseEncrypted { get; set; }
+
+    public bool S3Enabled { get; set; }
+    public string? S3Endpoint { get; set; }
+    public string? S3Bucket { get; set; }
+    public string S3Region { get; set; } = "us-east-1";
+    public string S3Prefix { get; set; } = "dockmanager-backups/";
+    public bool S3ForcePathStyle { get; set; } = true;
+
+    [JsonIgnore]
+    public string? S3AccessKeyEncrypted { get; set; }
+    [JsonIgnore]
+    public string? S3SecretKeyEncrypted { get; set; }
+
+    public bool NotifyOnFailure { get; set; } = true;
+    public bool NotifyOnSuccess { get; set; }
+
+    // Write-only fields accepted on PUT; cleared before persisting.
+    public string? BackupPassphrase { get; set; }
+    public string? S3AccessKey { get; set; }
+    public string? S3SecretKey { get; set; }
+
+    public bool HasBackupPassphrase => !string.IsNullOrWhiteSpace(BackupPassphraseEncrypted);
+    public bool HasS3Credentials => !string.IsNullOrWhiteSpace(S3AccessKeyEncrypted) && !string.IsNullOrWhiteSpace(S3SecretKeyEncrypted);
+
+    public DateTimeOffset? LastRunAt { get; set; }
+    public string? LastStatus { get; set; }
+    public string? LastError { get; set; }
+    public string? LastFile { get; set; }
+    public long? LastBytes { get; set; }
+    public string? LastS3Key { get; set; }
 }
 
 public sealed class StoredConfig

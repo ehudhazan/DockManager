@@ -215,6 +215,9 @@ builder.Services.AddHostedService<SelfUpdateWorker>();
 builder.Services.AddSingleton<AcmeChallengeStore>();
 builder.Services.AddSingleton<AcmeClient>();
 builder.Services.AddHostedService<AcmeRenewalWorker>();
+builder.Services.AddHttpClient("s3", c => c.Timeout = TimeSpan.FromMinutes(5));
+builder.Services.AddSingleton<ScheduledBackupService>();
+builder.Services.AddHostedService<ScheduledBackupWorker>();
 builder.Services.AddSingleton<NetworkMetricsTracker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<NetworkMetricsTracker>());
 builder.Services.AddSingleton<HostMetricsCollector>();
@@ -2230,6 +2233,16 @@ system.MapPut("/acme", async (HttpContext ctx) =>
     var body = await ctx.Request.ReadFromJsonAsync<AcmeConfig>(cancellationToken: ctx.RequestAborted);
     if (body is null) return Results.BadRequest();
     var existing = await store.GetConfigObjectAsync("acme", new AcmeConfig(), ctx.RequestAborted);
+    body.ChallengeType = string.Equals(body.ChallengeType, "dns-01", StringComparison.OrdinalIgnoreCase) ? "dns-01" : "http-01";
+    body.DnsPropagationSeconds = Math.Clamp(body.DnsPropagationSeconds <= 0 ? 30 : body.DnsPropagationSeconds, 5, 300);
+    body.DnsApiKeyEncrypted = !string.IsNullOrWhiteSpace(body.DnsApiKey)
+        ? vault.ProtectSecret(body.DnsApiKey.Trim())
+        : existing.DnsApiKeyEncrypted;
+    body.DnsApiSecretEncrypted = !string.IsNullOrWhiteSpace(body.DnsApiSecret)
+        ? vault.ProtectSecret(body.DnsApiSecret.Trim())
+        : existing.DnsApiSecretEncrypted;
+    body.DnsApiKey = null;
+    body.DnsApiSecret = null;
     body.LastError = existing.LastError;
     body.LastIssuedAt = existing.LastIssuedAt;
     await store.SetConfigObjectAsync("acme", body, ctx.RequestAborted);
@@ -2239,7 +2252,7 @@ system.MapPut("/acme", async (HttpContext ctx) =>
         ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
         Action = "acme.config",
         Target = body.Domain,
-        Detail = $"enabled={body.Enabled}, staging={body.UseStaging}",
+        Detail = $"enabled={body.Enabled}, challenge={body.ChallengeType}, provider={body.DnsProvider}, staging={body.UseStaging}",
         Timestamp = DateTimeOffset.UtcNow
     }, ctx.RequestAborted);
     return Results.Json(new { saved = true, directory = AcmeClient.DirectoryFor(body) });
@@ -2723,6 +2736,82 @@ system.MapPost("/restore", async (HttpContext ctx, IHostApplicationLifetime life
     {
         try { Directory.Delete(tempDir, recursive: true); } catch { }
     }
+}).RequireAuthorization("eh-admin");
+
+// ── Scheduled & Off-Site Backups (optional, off by default) ──────────────────
+system.MapGet("/backup/schedule", async (ScheduledBackupService sched, CancellationToken ct) =>
+{
+    var config = await sched.GetConfigAsync(ct);
+    var files = SystemBackupService.ListScheduledFiles(config.LocalDirectory);
+    return Results.Json(new { config, files });
+}).RequireAuthorization("eh-admin");
+
+system.MapPut("/backup/schedule", async (HttpContext ctx, ScheduledBackupService sched, CancellationToken ct) =>
+{
+    var body = await ctx.Request.ReadFromJsonAsync<ScheduledBackupConfig>(cancellationToken: ct);
+    if (body is null) return Results.BadRequest(new { error = "Invalid backup schedule payload." });
+    var saved = await sched.SaveConfigAsync(body, ct);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "system.backup.schedule",
+        Target = "schedule",
+        Detail = $"enabled={saved.Enabled}, interval={saved.IntervalMinutes}m, retention={saved.RetentionCount}, s3={saved.S3Enabled}",
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { saved = true, config = saved });
+}).RequireAuthorization("eh-admin");
+
+system.MapPost("/backup/schedule/run", async (HttpContext ctx, ScheduledBackupService sched, CancellationToken ct) =>
+{
+    var result = await sched.RunNowAsync(ActorKind.WebUi, ctx.User.FindFirst(EhClaims.Username)?.Value, ct);
+    return result.Success ? Results.Json(result) : Results.BadRequest(result);
+}).RequireAuthorization("eh-admin");
+
+system.MapPost("/backup/schedule/test-s3", async (HttpContext ctx, ScheduledBackupService sched, CancellationToken ct) =>
+{
+    ScheduledBackupConfig? draft = null;
+    try { draft = await ctx.Request.ReadFromJsonAsync<ScheduledBackupConfig>(cancellationToken: ct); } catch { }
+    var (ok, message) = await sched.TestS3Async(draft, ct);
+    return Results.Json(new { ok, message });
+}).RequireAuthorization("eh-admin");
+
+system.MapGet("/backup/files", async (ScheduledBackupService sched, CancellationToken ct) =>
+{
+    var cfg = await sched.GetConfigAsync(ct);
+    return Results.Json(new { files = SystemBackupService.ListScheduledFiles(cfg.LocalDirectory) });
+}).RequireAuthorization("eh-admin");
+
+system.MapGet("/backup/files/{name}", async (string name, ScheduledBackupService sched, CancellationToken ct) =>
+{
+    if (!name.StartsWith("dockmanager-sched-", StringComparison.Ordinal) || !name.EndsWith(".zip", StringComparison.Ordinal))
+        return Results.BadRequest(new { error = "Invalid backup filename." });
+    var cfg = await sched.GetConfigAsync(ct);
+    var resolved = SystemBackupService.ResolveBackupPath(name, cfg.LocalDirectory);
+    if (resolved is null || !File.Exists(resolved)) return Results.NotFound(new { error = "Backup file not found." });
+    var bytes = await File.ReadAllBytesAsync(resolved, ct);
+    return Results.File(bytes, "application/zip", Path.GetFileName(resolved));
+}).RequireAuthorization("eh-admin");
+
+system.MapDelete("/backup/files/{name}", async (string name, HttpContext ctx, ScheduledBackupService sched, CancellationToken ct) =>
+{
+    if (!name.StartsWith("dockmanager-sched-", StringComparison.Ordinal) || !name.EndsWith(".zip", StringComparison.Ordinal))
+        return Results.BadRequest(new { error = "Invalid backup filename." });
+    if (await RequireStepUpResultAsync(ctx, $"delete scheduled backup '{name}'", ct) is { } stepUp) return stepUp;
+    var cfg = await sched.GetConfigAsync(ct);
+    var resolved = SystemBackupService.ResolveBackupPath(name, cfg.LocalDirectory);
+    if (resolved is null || !File.Exists(resolved)) return Results.NotFound(new { error = "Backup file not found." });
+    File.Delete(resolved);
+    await store.AddAuditAsync(new AuditLog
+    {
+        Actor = ActorKind.WebUi,
+        ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+        Action = "system.backup.delete",
+        Target = name,
+        Timestamp = DateTimeOffset.UtcNow
+    }, ct);
+    return Results.Json(new { deleted = true, name });
 }).RequireAuthorization("eh-admin");
 
 // ── Stacks ───────────────────────────────────────────────────────────────────
@@ -4692,6 +4781,75 @@ volumes.MapDelete("/{name}", async (string name, HttpContext ctx, CancellationTo
         Timestamp = DateTimeOffset.UtcNow
     }, ct);
     return Results.Ok(new { removed = true, name });
+});
+
+volumes.MapGet("/{name}/files", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var path = ctx.Request.Query["path"].FirstOrDefault() ?? "/";
+    var client = await ClientForAsync(ctx, ct);
+    try
+    {
+        var entries = await client.ListVolumeFilesAsync(name, path, ct);
+        return Results.Json(new { volume = name, path, entries });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+volumes.MapGet("/{name}/backup", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var client = await ClientForAsync(ctx, ct);
+    try
+    {
+        var bytes = await client.ExportVolumeTarGzAsync(name, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "volume.backup",
+            Target = name,
+            Detail = $"{bytes.Length} bytes",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        var safeName = string.Concat(name.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_'));
+        return Results.File(bytes, "application/gzip", $"{safeName}-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.tar.gz");
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+volumes.MapPost("/{name}/restore", async (string name, HttpContext ctx, CancellationToken ct) =>
+{
+    var bodySizeFeature = ctx.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (bodySizeFeature is { IsReadOnly: false }) bodySizeFeature.MaxRequestBodySize = 256L * 1024 * 1024;
+    if (await RequireStepUpResultAsync(ctx, $"restore volume '{name}'", ct) is { } stepUp) return stepUp;
+    var client = await ClientForAsync(ctx, ct);
+    var fileName = ctx.Request.Query["filename"].FirstOrDefault() ?? "";
+    var isGzip = fileName.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)
+        || fileName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase)
+        || (ctx.Request.ContentType?.Contains("gzip", StringComparison.OrdinalIgnoreCase) ?? false);
+    try
+    {
+        await client.ImportVolumeTarAsync(name, ctx.Request.Body, isGzip, ct);
+        await store.AddAuditAsync(new AuditLog
+        {
+            Actor = ActorKind.WebUi,
+            ActorDetail = ctx.User.FindFirst(EhClaims.Username)?.Value,
+            Action = "volume.restore",
+            Target = name,
+            Detail = isGzip ? "tar.gz restored" : "tar restored",
+            Timestamp = DateTimeOffset.UtcNow
+        }, ct);
+        return Results.Json(new { restored = true, name });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
 });
 
 volumes.MapPost("/prune", async (HttpContext ctx, CancellationToken ct) =>

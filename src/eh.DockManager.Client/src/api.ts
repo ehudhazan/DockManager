@@ -58,6 +58,9 @@ import type {
   StackYamlRestoreResponse,
   SystemInfo,
   SystemSettings,
+  ScheduledBackupConfig,
+  ScheduledBackupFileInfo,
+  ScheduledBackupRunResult,
   TarEntryInfo,
   TeamInfo,
   TerminalSessionCreateRequest,
@@ -541,6 +544,24 @@ export const api = {
     post<{ dryRun?: boolean; count?: number; reclaimableBytes?: number; volumes?: { name: string; sizeBytes: number }[]; VolumesDeleted?: string[]; SpaceReclaimed?: number }>(
       `/api/volumes/prune?confirm=${confirm}${hostId ? `&hostId=${hostId}` : ''}`
     ),
+  volumeFiles: (name: string, path = '/', hostId?: number) =>
+    get<{ volume: string; path: string; entries: TarEntryInfo[] }>(
+      `/api/volumes/${encodeURIComponent(name)}/files?path=${encodeURIComponent(path)}${hostId ? `&hostId=${hostId}` : ''}`
+    ),
+  volumeBackupUrl: (name: string, hostId?: number) =>
+    `/api/volumes/${encodeURIComponent(name)}/backup${hostId ? `?hostId=${hostId}` : ''}`,
+  restoreVolume: (name: string, file: File, hostId?: number) => {
+    const qs = new URLSearchParams({ filename: file.name });
+    if (hostId) qs.set('hostId', String(hostId));
+    return req<{ restored: boolean; name: string }>(
+      `/api/volumes/${encodeURIComponent(name)}/restore?${qs.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: file
+      }
+    );
+  },
   networks: (hostId?: number) =>
     get<DockerNetworkInfo[]>(`/api/networks${hostId ? `?hostId=${hostId}` : ''}`),
   createNetwork: (payload: { name: string; driver?: string; internal?: boolean; attachable?: boolean; subnet?: string; gateway?: string }, hostId?: number) =>
@@ -810,6 +831,18 @@ export const api = {
     }>(`/api/events/recent${suffix}`);
   },
   backupUrl: '/api/system/backup',
+  backupSchedule: () =>
+    get<{ config: ScheduledBackupConfig; files: ScheduledBackupFileInfo[] }>('/api/system/backup/schedule'),
+  saveBackupSchedule: (payload: Partial<ScheduledBackupConfig>) =>
+    put<{ saved: boolean; config: ScheduledBackupConfig }>('/api/system/backup/schedule', payload),
+  runScheduledBackup: () =>
+    post<ScheduledBackupRunResult>('/api/system/backup/schedule/run'),
+  testBackupS3: (draft?: Partial<ScheduledBackupConfig>) =>
+    post<{ ok: boolean; message: string }>('/api/system/backup/schedule/test-s3', draft ?? {}),
+  backupFileDownloadUrl: (name: string) =>
+    `/api/system/backup/files/${encodeURIComponent(name)}`,
+  deleteBackupFile: (name: string) =>
+    del<{ deleted: boolean; name: string }>(`/api/system/backup/files/${encodeURIComponent(name)}`),
   createSystemBackup: (opts?: { pin?: boolean; passphrase?: string; includePki?: boolean }) =>
     reqBlob('/api/system/backup', {
       method: 'POST',

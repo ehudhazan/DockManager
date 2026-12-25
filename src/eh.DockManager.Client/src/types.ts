@@ -498,8 +498,61 @@ export interface AcmeConfig {
   directoryUrl: string;
   domain: string;
   useStaging: boolean;
+  challengeType?: 'http-01' | 'dns-01' | string;
+  dnsProvider?: 'cloudflare' | 'route53' | 'duckdns' | 'digitalocean' | 'porkbun' | 'webhook' | string;
+  dnsPropagationSeconds?: number;
+  dnsZoneId?: string | null;
+  dnsRegion?: string | null;
+  dnsWebhookUrl?: string | null;
+  dnsApiKey?: string;
+  dnsApiSecret?: string;
+  hasDnsApiKey?: boolean;
+  hasDnsApiSecret?: boolean;
   lastError?: string | null;
   lastIssuedAt?: string | null;
+}
+
+export interface ScheduledBackupConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  retentionCount: number;
+  localDirectory?: string | null;
+  includeVault: boolean;
+  includePki: boolean;
+  s3Enabled: boolean;
+  s3Endpoint?: string | null;
+  s3Bucket?: string | null;
+  s3Region: string;
+  s3Prefix: string;
+  s3ForcePathStyle: boolean;
+  notifyOnFailure: boolean;
+  notifyOnSuccess: boolean;
+  backupPassphrase?: string;
+  s3AccessKey?: string;
+  s3SecretKey?: string;
+  hasBackupPassphrase?: boolean;
+  hasS3Credentials?: boolean;
+  lastRunAt?: string | null;
+  lastStatus?: string | null;
+  lastError?: string | null;
+  lastFile?: string | null;
+  lastBytes?: number | null;
+  lastS3Key?: string | null;
+}
+
+export interface ScheduledBackupFileInfo {
+  name: string;
+  bytes: number;
+  createdAt: string;
+}
+
+export interface ScheduledBackupRunResult {
+  success: boolean;
+  fileName?: string | null;
+  bytes: number;
+  s3Key?: string | null;
+  prunedCount: number;
+  error?: string | null;
 }
 
 export interface AcmeSettings {

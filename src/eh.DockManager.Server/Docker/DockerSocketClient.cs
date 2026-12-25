@@ -8,6 +8,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Models;
 using eh.DockManager.Server.Security;
@@ -852,6 +853,118 @@ public sealed class DockerSocketClient : IDisposable
         }
         return entries;
     }
+
+    /// <summary>
+    /// Creates an unstarted ephemeral container mounting <paramref name="volumeName"/> at <c>/vol</c>, runs
+    /// <paramref name="action"/> against Docker's <c>/archive</c> API, and always removes the helper container.
+    /// Works completely offline with any locally present image (no shell or image pull needed).
+    /// </summary>
+    private async Task<T> WithVolumeHelperContainerAsync<T>(string volumeName, Func<string, Task<T>> action,
+        CancellationToken ct)
+    {
+        using var imgs = await ListImagesAsync(ct).ConfigureAwait(false);
+        string? imageRef = null;
+        if (imgs.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var img in imgs.RootElement.EnumerateArray())
+            {
+                if (img.TryGetProperty("Id", out var idEl) && !string.IsNullOrWhiteSpace(idEl.GetString()))
+                {
+                    imageRef = idEl.GetString();
+                    break;
+                }
+            }
+        }
+        if (string.IsNullOrWhiteSpace(imageRef))
+            throw new InvalidOperationException("At least one local Docker image is required to mount the volume archive helper.");
+
+        var helperName = $"eh-dockmanager-vol-{Guid.NewGuid():N}"[..32];
+        var config = new JsonObject
+        {
+            ["Image"] = imageRef,
+            ["Cmd"] = new JsonArray { "/bin/true" },
+            ["Labels"] = new JsonObject
+            {
+                ["eh.portal.enable"] = "false",
+                ["eh.dockmanager.internal"] = "volume-helper"
+            },
+            ["HostConfig"] = new JsonObject
+            {
+                ["Binds"] = new JsonArray { $"{volumeName}:/vol" }
+            }
+        };
+        var helperId = await CreateContainerAsync(helperName, config.ToJsonString(), ct).ConfigureAwait(false);
+        try
+        {
+            return await action(helperId).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { await RemoveContainerAsync(helperId, force: true, volumes: false, CancellationToken.None).ConfigureAwait(false); }
+            catch { /* best effort cleanup */ }
+        }
+    }
+
+    /// <summary>Lists immediate children at <paramref name="subPath"/> inside a Docker named volume.</summary>
+    public Task<List<TarEntryInfo>> ListVolumeFilesAsync(string volumeName, string subPath = "/", CancellationToken ct = default)
+    {
+        var clean = (subPath ?? "/").Trim().Trim('/');
+        var containerPath = clean.Length == 0 ? "/vol" : "/vol/" + clean;
+        return WithVolumeHelperContainerAsync(volumeName, async id =>
+        {
+            var raw = await ListArchiveAsync(id, containerPath, ct).ConfigureAwait(false);
+            return raw.Select(e =>
+            {
+                var rel = e.Name.StartsWith("/vol", StringComparison.Ordinal) ? e.Name[4..] : e.Name;
+                if (string.IsNullOrEmpty(rel)) rel = "/";
+                return e with { Name = rel };
+            }).ToList();
+        }, ct);
+    }
+
+    /// <summary>Streams a gzip-compressed tar backup of a Docker named volume (bounded to 256 MB).</summary>
+    public Task<byte[]> ExportVolumeTarGzAsync(string volumeName, CancellationToken ct = default,
+        long maxBytes = 256L * 1024 * 1024)
+        => WithVolumeHelperContainerAsync(volumeName, async id =>
+        {
+            await using var tarStream = await GetArchiveAsync(id, "/vol/.", ct).ConfigureAwait(false);
+            using var ms = new MemoryStream();
+            await using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+            {
+                await CopyBoundedAsync(tarStream, gz, maxBytes, ct).ConfigureAwait(false);
+            }
+            return ms.ToArray();
+        }, ct);
+
+    /// <summary>Restores a <c>.tar</c> or <c>.tar.gz</c> archive into a Docker named volume.</summary>
+    public Task ImportVolumeTarAsync(string volumeName, Stream archiveStream, bool isGzip, CancellationToken ct = default,
+        long maxBytes = 256L * 1024 * 1024)
+        => WithVolumeHelperContainerAsync(volumeName, async id =>
+        {
+            using var buffered = new MemoryStream();
+            if (isGzip)
+            {
+                await using var gz = new System.IO.Compression.GZipStream(archiveStream, System.IO.Compression.CompressionMode.Decompress, leaveOpen: true);
+                await CopyBoundedAsync(gz, buffered, maxBytes, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await CopyBoundedAsync(archiveStream, buffered, maxBytes, ct).ConfigureAwait(false);
+            }
+            buffered.Position = 0;
+            using var content = new StreamContent(buffered);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-tar");
+            using var req = new HttpRequestMessage(HttpMethod.Put,
+                Url($"/containers/{Uri.EscapeDataString(id)}/archive?path=%2Fvol"));
+            req.Content = content;
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                throw new DockerApiException(resp.StatusCode, "volume:restore", body);
+            }
+            return true;
+        }, ct);
 
     /// <summary>Reads a single file from inside a container (works on stopped containers, bounded to maxBytes).</summary>
     public async Task<byte[]> ReadArchiveFileAsync(string containerId, string filePath, CancellationToken ct = default,

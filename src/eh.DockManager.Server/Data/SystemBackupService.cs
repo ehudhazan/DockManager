@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using eh.DockManager.Server.Ai;
 using eh.DockManager.Server.Models;
 using eh.DockManager.Server.Security;
 
@@ -461,14 +462,376 @@ public static class SystemBackupService
     }
 
     /// <summary>Resolves a backup path strictly inside <see cref="BackupDirectory"/> to prevent path traversal.</summary>
-    public static string? ResolveBackupPath(string path)
+    public static string? ResolveBackupPath(string path, string? overrideDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
-        var root = Path.GetFullPath(BackupDirectory);
+        var root = Path.GetFullPath(string.IsNullOrWhiteSpace(overrideDirectory) ? BackupDirectory : overrideDirectory.Trim());
         var rootWithSep = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
         var candidate = Path.IsPathRooted(path)
             ? Path.GetFullPath(path)
             : Path.GetFullPath(Path.Combine(root, path));
         return candidate.StartsWith(rootWithSep, StringComparison.Ordinal) ? candidate : null;
+    }
+
+    /// <summary>Enforces retention on local scheduled backup archives (<c>dockmanager-sched-*.zip</c>).</summary>
+    public static int EnforceScheduledRetention(string directory, int retentionCount)
+    {
+        if (!Directory.Exists(directory)) return 0;
+        var keep = Math.Clamp(retentionCount, 1, 90);
+        var files = Directory.EnumerateFiles(directory, "dockmanager-sched-*.zip")
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .ToList();
+        var deleted = 0;
+        for (var i = keep; i < files.Count; i++)
+        {
+            try { File.Delete(files[i]); deleted++; } catch { }
+        }
+        return deleted;
+    }
+
+    public static List<ScheduledBackupFileInfo> ListScheduledFiles(string? directory = null)
+    {
+        var dir = string.IsNullOrWhiteSpace(directory) ? BackupDirectory : directory.Trim();
+        if (!Directory.Exists(dir)) return new();
+        return Directory.EnumerateFiles(dir, "dockmanager-sched-*.zip")
+            .Select(path => new FileInfo(path))
+            .OrderByDescending(f => f.LastWriteTimeUtc)
+            .Select(f => new ScheduledBackupFileInfo(f.Name, f.Length, new DateTimeOffset(f.LastWriteTimeUtc, TimeSpan.Zero)))
+            .ToList();
+    }
+}
+
+public sealed record ScheduledBackupFileInfo(string Name, long Bytes, DateTimeOffset CreatedAt);
+
+public sealed record ScheduledBackupRunResult(
+    bool Success,
+    string? FileName,
+    long Bytes,
+    string? S3Key,
+    int PrunedCount,
+    string? Error);
+
+/// <summary>
+/// Pure-C# S3-compatible uploader using <see cref="AwsSigV4Signer"/> (AWS S3, Cloudflare R2, MinIO, Backblaze B2).
+/// Zero external AWS SDK NuGets required.
+/// </summary>
+public static class S3BackupUploader
+{
+    public static Uri BuildObjectUri(ScheduledBackupConfig config, string objectKey)
+    {
+        var bucket = (config.S3Bucket ?? string.Empty).Trim().Trim('/');
+        if (string.IsNullOrWhiteSpace(bucket))
+            throw new InvalidOperationException("S3 bucket is required.");
+        var region = string.IsNullOrWhiteSpace(config.S3Region) ? "us-east-1" : config.S3Region.Trim();
+        var cleanKey = objectKey.TrimStart('/');
+        var encodedKey = string.Join('/', cleanKey.Split('/').Select(Uri.EscapeDataString));
+
+        if (!string.IsNullOrWhiteSpace(config.S3Endpoint))
+        {
+            var ep = config.S3Endpoint.Trim().TrimEnd('/');
+            if (!ep.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                && !ep.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                ep = "https://" + ep;
+            return config.S3ForcePathStyle
+                ? new Uri($"{ep}/{Uri.EscapeDataString(bucket)}/{encodedKey}")
+                : InsertSubdomain(new Uri(ep), bucket, encodedKey);
+        }
+        return new Uri($"https://{bucket}.s3.{region}.amazonaws.com/{encodedKey}");
+    }
+
+    private static Uri InsertSubdomain(Uri baseUri, string bucket, string encodedKey)
+    {
+        var builder = new UriBuilder(baseUri)
+        {
+            Host = $"{bucket}.{baseUri.Host}",
+            Path = "/" + encodedKey
+        };
+        return builder.Uri;
+    }
+
+    public static async Task UploadFileAsync(
+        HttpClient http,
+        ScheduledBackupConfig config,
+        string accessKey,
+        string secretKey,
+        string objectKey,
+        byte[] payload,
+        CancellationToken ct)
+    {
+        var uri = BuildObjectUri(config, objectKey);
+        var region = string.IsNullOrWhiteSpace(config.S3Region) ? "us-east-1" : config.S3Region.Trim();
+        using var req = new HttpRequestMessage(HttpMethod.Put, uri)
+        {
+            Content = new ByteArrayContent(payload)
+        };
+        req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/zip");
+        AwsSigV4Signer.SignRequest(req, payload, region, "s3", accessKey, secretKey);
+        using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var snippet = body.Length > 300 ? body[..300] : body;
+            throw new InvalidOperationException($"S3 upload failed ({(int)resp.StatusCode}): {snippet}");
+        }
+    }
+
+    public static async Task<(bool Ok, string Message)> TestConnectionAsync(
+        HttpClient http,
+        ScheduledBackupConfig config,
+        string accessKey,
+        string secretKey,
+        CancellationToken ct)
+    {
+        var uri = BuildObjectUri(config, "");
+        var region = string.IsNullOrWhiteSpace(config.S3Region) ? "us-east-1" : config.S3Region.Trim();
+        using var req = new HttpRequestMessage(HttpMethod.Head, uri);
+        AwsSigV4Signer.SignRequest(req, Array.Empty<byte>(), region, "s3", accessKey, secretKey);
+        using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.IsSuccessStatusCode) return (true, $"Connected to bucket '{config.S3Bucket}' ({(int)resp.StatusCode}).");
+        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        return (false, $"Bucket HEAD returned {(int)resp.StatusCode} {resp.ReasonPhrase}{(string.IsNullOrWhiteSpace(body) ? "" : ": " + body[..Math.Min(body.Length, 200)])}");
+    }
+}
+
+/// <summary>Executes on-demand and scheduled local + S3-compatible backups.</summary>
+public sealed class ScheduledBackupService
+{
+    public const string ConfigKey = "system.backup.schedule";
+
+    private readonly SqliteWalStore _store;
+    private readonly CryptoVault _crypto;
+    private readonly VaultService _vaultService;
+    private readonly VaultBackupService _vaultBackup;
+    private readonly IHttpClientFactory _http;
+    private readonly IEventNotifier _notifier;
+    private readonly ILogger<ScheduledBackupService> _log;
+    private readonly SemaphoreSlim _runLock = new(1, 1);
+
+    public ScheduledBackupService(
+        SqliteWalStore store,
+        CryptoVault crypto,
+        VaultService vaultService,
+        VaultBackupService vaultBackup,
+        IHttpClientFactory http,
+        IEventNotifier notifier,
+        ILogger<ScheduledBackupService> log)
+    {
+        _store = store;
+        _crypto = crypto;
+        _vaultService = vaultService;
+        _vaultBackup = vaultBackup;
+        _http = http;
+        _notifier = notifier;
+        _log = log;
+    }
+
+    public Task<ScheduledBackupConfig> GetConfigAsync(CancellationToken ct = default)
+        => _store.GetConfigObjectAsync(ConfigKey, new ScheduledBackupConfig(), ct);
+
+    public async Task<ScheduledBackupConfig> SaveConfigAsync(ScheduledBackupConfig incoming, CancellationToken ct = default)
+    {
+        var existing = await GetConfigAsync(ct).ConfigureAwait(false);
+        incoming.IntervalMinutes = Math.Clamp(incoming.IntervalMinutes <= 0 ? 1440 : incoming.IntervalMinutes, 15, 43200);
+        incoming.RetentionCount = Math.Clamp(incoming.RetentionCount <= 0 ? 7 : incoming.RetentionCount, 1, 90);
+        incoming.S3Region = string.IsNullOrWhiteSpace(incoming.S3Region) ? "us-east-1" : incoming.S3Region.Trim();
+        incoming.S3Prefix = string.IsNullOrWhiteSpace(incoming.S3Prefix) ? "dockmanager-backups/" : incoming.S3Prefix.Trim();
+
+        incoming.BackupPassphraseEncrypted = !string.IsNullOrWhiteSpace(incoming.BackupPassphrase)
+            ? _crypto.ProtectSecret(incoming.BackupPassphrase.Trim())
+            : existing.BackupPassphraseEncrypted;
+        incoming.S3AccessKeyEncrypted = !string.IsNullOrWhiteSpace(incoming.S3AccessKey)
+            ? _crypto.ProtectSecret(incoming.S3AccessKey.Trim())
+            : existing.S3AccessKeyEncrypted;
+        incoming.S3SecretKeyEncrypted = !string.IsNullOrWhiteSpace(incoming.S3SecretKey)
+            ? _crypto.ProtectSecret(incoming.S3SecretKey.Trim())
+            : existing.S3SecretKeyEncrypted;
+
+        // Never store plaintext secrets.
+        incoming.BackupPassphrase = null;
+        incoming.S3AccessKey = null;
+        incoming.S3SecretKey = null;
+
+        // Preserve runtime status fields.
+        incoming.LastRunAt = existing.LastRunAt;
+        incoming.LastStatus = existing.LastStatus;
+        incoming.LastError = existing.LastError;
+        incoming.LastFile = existing.LastFile;
+        incoming.LastBytes = existing.LastBytes;
+        incoming.LastS3Key = existing.LastS3Key;
+
+        await _store.SetConfigObjectAsync(ConfigKey, incoming, ct).ConfigureAwait(false);
+        return incoming;
+    }
+
+    public async Task<(bool Ok, string Message)> TestS3Async(ScheduledBackupConfig? draft, CancellationToken ct = default)
+    {
+        var existing = await GetConfigAsync(ct).ConfigureAwait(false);
+        var cfg = draft ?? existing;
+        var ak = !string.IsNullOrWhiteSpace(cfg.S3AccessKey) ? cfg.S3AccessKey.Trim() : Decrypt(existing.S3AccessKeyEncrypted);
+        var sk = !string.IsNullOrWhiteSpace(cfg.S3SecretKey) ? cfg.S3SecretKey.Trim() : Decrypt(existing.S3SecretKeyEncrypted);
+        if (string.IsNullOrWhiteSpace(ak) || string.IsNullOrWhiteSpace(sk))
+            return (false, "S3 Access Key and Secret Key are required.");
+        try
+        {
+            return await S3BackupUploader.TestConnectionAsync(_http.CreateClient("s3"), cfg, ak, sk, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<ScheduledBackupRunResult> RunNowAsync(ActorKind actor, string? actorDetail, CancellationToken ct = default)
+    {
+        await _runLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var cfg = await GetConfigAsync(ct).ConfigureAwait(false);
+            var dir = string.IsNullOrWhiteSpace(cfg.LocalDirectory) ? SystemBackupService.BackupDirectory : cfg.LocalDirectory.Trim();
+            Directory.CreateDirectory(dir);
+
+            var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss");
+            var fileName = $"dockmanager-sched-{stamp}.zip";
+            var destPath = Path.Combine(dir, fileName);
+            string? s3Key = null;
+
+            try
+            {
+                var pass = cfg.IncludeVault ? Decrypt(cfg.BackupPassphraseEncrypted) : null;
+                if (cfg.IncludeVault && string.IsNullOrWhiteSpace(pass))
+                    throw new InvalidOperationException("IncludeVault is enabled but no backup passphrase is saved.");
+
+                await SystemBackupService.CreateBackupZipAsync(
+                    _store, destPath, ct,
+                    cfg.IncludeVault ? _crypto : null,
+                    cfg.IncludeVault ? _vaultBackup : null,
+                    pass,
+                    cfg.IncludeVault && cfg.IncludePki).ConfigureAwait(false);
+
+                var bytes = new FileInfo(destPath).Length;
+
+                if (cfg.S3Enabled)
+                {
+                    var ak = Decrypt(cfg.S3AccessKeyEncrypted);
+                    var sk = Decrypt(cfg.S3SecretKeyEncrypted);
+                    if (string.IsNullOrWhiteSpace(ak) || string.IsNullOrWhiteSpace(sk))
+                        throw new InvalidOperationException("S3 off-site backup is enabled but credentials are missing.");
+                    var prefix = (cfg.S3Prefix ?? "dockmanager-backups/").Trim().TrimStart('/');
+                    if (prefix.Length > 0 && !prefix.EndsWith('/')) prefix += "/";
+                    s3Key = prefix + fileName;
+                    var payload = await File.ReadAllBytesAsync(destPath, ct).ConfigureAwait(false);
+                    await S3BackupUploader.UploadFileAsync(_http.CreateClient("s3"), cfg, ak, sk, s3Key, payload, ct)
+                        .ConfigureAwait(false);
+                }
+
+                var pruned = SystemBackupService.EnforceScheduledRetention(dir, cfg.RetentionCount);
+                cfg.LastRunAt = DateTimeOffset.UtcNow;
+                cfg.LastStatus = "ok";
+                cfg.LastError = null;
+                cfg.LastFile = fileName;
+                cfg.LastBytes = bytes;
+                cfg.LastS3Key = s3Key;
+                await _store.SetConfigObjectAsync(ConfigKey, cfg, ct).ConfigureAwait(false);
+
+                await _store.AddAuditAsync(new AuditLog
+                {
+                    Actor = actor,
+                    ActorDetail = actorDetail,
+                    Action = "system.backup.scheduled",
+                    Target = fileName,
+                    Detail = $"{bytes} bytes, pruned={pruned}{(s3Key is not null ? $", s3={s3Key}" : "")}",
+                    Success = true,
+                    Timestamp = DateTimeOffset.UtcNow
+                }, ct).ConfigureAwait(false);
+
+                if (cfg.NotifyOnSuccess)
+                {
+                    await _notifier.NotifyAsync("backup.completed", "Scheduled backup completed",
+                        $"Created {fileName} ({bytes / 1024} KB){(s3Key is not null ? $" and uploaded to s3://{cfg.S3Bucket}/{s3Key}" : "")}.",
+                        ct).ConfigureAwait(false);
+                }
+
+                return new ScheduledBackupRunResult(true, fileName, bytes, s3Key, pruned, null);
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Scheduled backup failed.");
+                cfg.LastRunAt = DateTimeOffset.UtcNow;
+                cfg.LastStatus = "failed";
+                cfg.LastError = ex.Message;
+                await _store.SetConfigObjectAsync(ConfigKey, cfg, ct).ConfigureAwait(false);
+
+                await _store.AddAuditAsync(new AuditLog
+                {
+                    Actor = actor,
+                    ActorDetail = actorDetail,
+                    Action = "system.backup.scheduled",
+                    Target = fileName,
+                    Detail = ex.Message,
+                    Success = false,
+                    Timestamp = DateTimeOffset.UtcNow
+                }, ct).ConfigureAwait(false);
+
+                if (cfg.NotifyOnFailure)
+                {
+                    await _notifier.NotifyAsync("backup.failed", "Scheduled backup failed", ex.Message, ct)
+                        .ConfigureAwait(false);
+                }
+
+                return new ScheduledBackupRunResult(false, null, 0, null, 0, ex.Message);
+            }
+        }
+        finally
+        {
+            _runLock.Release();
+        }
+    }
+
+    private string Decrypt(string? encrypted)
+    {
+        if (string.IsNullOrWhiteSpace(encrypted)) return string.Empty;
+        try { return _crypto.UnprotectSecret(encrypted).Trim(); }
+        catch { return string.Empty; }
+    }
+}
+
+/// <summary>Background worker that triggers <see cref="ScheduledBackupService"/> when enabled and due.</summary>
+public sealed class ScheduledBackupWorker : BackgroundService
+{
+    private readonly ScheduledBackupService _svc;
+    private readonly ILogger<ScheduledBackupWorker> _log;
+
+    public ScheduledBackupWorker(ScheduledBackupService svc, ILogger<ScheduledBackupWorker> log)
+    {
+        _svc = svc;
+        _log = log;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try { await Task.Delay(TimeSpan.FromMinutes(2), stoppingToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                var cfg = await _svc.GetConfigAsync(stoppingToken).ConfigureAwait(false);
+                if (cfg.Enabled)
+                {
+                    var interval = TimeSpan.FromMinutes(Math.Clamp(cfg.IntervalMinutes <= 0 ? 1440 : cfg.IntervalMinutes, 15, 43200));
+                    var due = cfg.LastRunAt is null || DateTimeOffset.UtcNow - cfg.LastRunAt.Value >= interval;
+                    if (due)
+                        await _svc.RunNowAsync(ActorKind.System, "scheduler", stoppingToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log.LogWarning(ex, "ScheduledBackupWorker tick error.");
+            }
+
+            try { await Task.Delay(TimeSpan.FromMinutes(5), stoppingToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
     }
 }

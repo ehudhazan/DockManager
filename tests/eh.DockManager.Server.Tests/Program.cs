@@ -3920,6 +3920,52 @@ try
         await Task.CompletedTask;
     });
 
+    await TestAsync("60. ACME DNS-01 helpers, S3 backup URI/SigV4 & scheduled backup retention", async () =>
+    {
+        // RFC 8555 DNS-01 digest & wildcard FQDN stripping
+        var fqdn1 = AcmeClient.BuildAcmeChallengeFqdn("*.home.example.com");
+        var fqdn2 = AcmeClient.BuildAcmeChallengeFqdn("home.example.com.");
+        Assert(fqdn1 == "_acme-challenge.home.example.com" && fqdn2 == "_acme-challenge.home.example.com",
+            $"Unexpected DNS-01 FQDN: {fqdn1} / {fqdn2}");
+        var digest = AcmeClient.ComputeDns01Digest("evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA.nP1L4xRgvHCWWrajika64d1X22_9V-4L0x0b0f-K2xM");
+        Assert(!string.IsNullOrWhiteSpace(digest) && !digest.Contains('=') && !digest.Contains('+') && !digest.Contains('/'),
+            "DNS-01 digest must be valid base64url");
+        Assert(AcmeDns01Solver.ExtractRootDomain("*.sub.example.com") == "example.com",
+            "ExtractRootDomain must strip wildcard and subdomain");
+
+        // S3 URI builder (AWS default & custom path-style endpoint)
+        var awsUri = S3BackupUploader.BuildObjectUri(new ScheduledBackupConfig
+        {
+            S3Bucket = "my-bucket",
+            S3Region = "eu-west-1"
+        }, "dockmanager-backups/test.zip");
+        Assert(awsUri.ToString() == "https://my-bucket.s3.eu-west-1.amazonaws.com/dockmanager-backups/test.zip",
+            $"Unexpected AWS S3 URI: {awsUri}");
+
+        var r2Uri = S3BackupUploader.BuildObjectUri(new ScheduledBackupConfig
+        {
+            S3Endpoint = "https://minio.local:9000",
+            S3Bucket = "homelab",
+            S3ForcePathStyle = true
+        }, "backups/a.zip");
+        Assert(r2Uri.ToString() == "https://minio.local:9000/homelab/backups/a.zip",
+            $"Unexpected path-style S3 URI: {r2Uri}");
+
+        // Scheduled retention enforcement
+        var retDir = Path.Combine(tempRoot, "sched-ret");
+        Directory.CreateDirectory(retDir);
+        for (var i = 0; i < 5; i++)
+        {
+            var f = Path.Combine(retDir, $"dockmanager-sched-2026120{i}-000000.zip");
+            await File.WriteAllTextAsync(f, "zip");
+            File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddDays(-5 + i));
+        }
+        var deleted = SystemBackupService.EnforceScheduledRetention(retDir, 2);
+        var remaining = SystemBackupService.ListScheduledFiles(retDir);
+        Assert(deleted == 3 && remaining.Count == 2,
+            $"Expected 3 deleted and 2 retained, got deleted={deleted}, remaining={remaining.Count}");
+    });
+
     Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
     Environment.ExitCode = failed == 0 ? 0 : 1;
 }

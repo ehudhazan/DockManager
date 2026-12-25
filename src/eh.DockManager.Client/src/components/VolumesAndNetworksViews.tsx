@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
-import type { DockerContainerSummary, DockerNetworkInfo, DockerVolumeInfo, ViewKey } from '../types';
+import type { DockerContainerSummary, DockerNetworkInfo, DockerVolumeInfo, TarEntryInfo, ViewKey } from '../types';
 import {
   ConfirmButton,
   EmptyState,
@@ -43,6 +43,29 @@ export function VolumesView({
   const [pruningPreview, setPruningPreview] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.volumes', 0);
+  const [browseVolume, setBrowseVolume] = useState<string | null>(null);
+  const [browsePath, setBrowsePath] = useState('/');
+  const [browseEntries, setBrowseEntries] = useState<TarEntryInfo[]>([]);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<string | null>(null);
+  const [restoreFile, setRestoreFile] = useState<File | null>(null);
+  const [restoring, setRestoring] = useState(false);
+
+  const loadVolumeFiles = useCallback((volName: string, path: string) => {
+    setBrowseLoading(true);
+    setBrowseError(null);
+    api.volumeFiles(volName, path, activeHost)
+      .then((res) => {
+        setBrowsePath(res.path || path);
+        setBrowseEntries(res.entries ?? []);
+      })
+      .catch((e) => {
+        setBrowseEntries([]);
+        setBrowseError((e as Error).message);
+      })
+      .finally(() => setBrowseLoading(false));
+  }, [activeHost]);
 
   const load = useCallback(() => {
     api.volumes(activeHost).then((r) => setVolumes(r.volumes ?? [])).catch(() => setVolumes([]));
@@ -212,19 +235,49 @@ export function VolumesView({
                   {v.refCount >= 0 ? v.refCount : '—'}
                 </td>
                 <td className="px-3 py-2 text-right">
-                  <ConfirmButton
-                    label="Remove"
-                    confirmLabel={`Remove ${v.name}`}
-                    onConfirm={async () => {
-                      try {
-                        await api.removeVolume(v.name, true, activeHost);
-                        notify(`Removed volume ${v.name}`, 'success');
-                        load();
-                      } catch (e) {
-                        notify((e as Error).message, 'error');
-                      }
-                    }}
-                  />
+                  <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs"
+                      onClick={() => {
+                        setBrowseVolume(v.name);
+                        setBrowsePath('/');
+                        loadVolumeFiles(v.name, '/');
+                      }}
+                    >
+                      <Icon name="folder" className="h-3.5 w-3.5" /> Browse
+                    </button>
+                    <a
+                      className="btn-ghost px-2 py-1 text-xs"
+                      href={api.volumeBackupUrl(v.name, activeHost)}
+                      download
+                    >
+                      <Icon name="download" className="h-3.5 w-3.5" /> Backup
+                    </a>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs"
+                      onClick={() => {
+                        setRestoreTarget(v.name);
+                        setRestoreFile(null);
+                      }}
+                    >
+                      <Icon name="upload" className="h-3.5 w-3.5" /> Restore
+                    </button>
+                    <ConfirmButton
+                      label="Remove"
+                      confirmLabel={`Remove ${v.name}`}
+                      onConfirm={async () => {
+                        try {
+                          await api.removeVolume(v.name, true, activeHost);
+                          notify(`Removed volume ${v.name}`, 'success');
+                          load();
+                        } catch (e) {
+                          notify((e as Error).message, 'error');
+                        }
+                      }}
+                    />
+                  </div>
                 </td>
               </tr>
             ))}
@@ -263,6 +316,32 @@ export function VolumesView({
                 }}
               />
             </div>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <button
+                type="button"
+                className="btn-ghost px-2 py-1 text-xs"
+                onClick={() => {
+                  setBrowseVolume(v.name);
+                  setBrowsePath('/');
+                  loadVolumeFiles(v.name, '/');
+                }}
+              >
+                <Icon name="folder" className="h-3.5 w-3.5" /> Browse
+              </button>
+              <a className="btn-ghost px-2 py-1 text-xs" href={api.volumeBackupUrl(v.name, activeHost)} download>
+                <Icon name="download" className="h-3.5 w-3.5" /> Backup
+              </a>
+              <button
+                type="button"
+                className="btn-ghost px-2 py-1 text-xs"
+                onClick={() => {
+                  setRestoreTarget(v.name);
+                  setRestoreFile(null);
+                }}
+              >
+                <Icon name="upload" className="h-3.5 w-3.5" /> Restore
+              </button>
+            </div>
           </div>
         ))}
       </div>
@@ -273,6 +352,123 @@ export function VolumesView({
           title={volumes.length === 0 ? 'No volumes on this host' : 'No volumes match your filter'}
           hint="Create a volume above or deploy a Compose stack."
         />
+      )}
+
+      {browseVolume && (
+        <Modal title={`Volume files: ${browseVolume}`} onClose={() => setBrowseVolume(null)} wide>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1 font-mono">
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => loadVolumeFiles(browseVolume, '/')}
+                >
+                  /
+                </button>
+                {browsePath.split('/').filter(Boolean).map((seg, idx, arr) => {
+                  const target = '/' + arr.slice(0, idx + 1).join('/');
+                  return (
+                    <span key={target} className="inline-flex items-center gap-1">
+                      <span className="text-slate-500">/</span>
+                      <button
+                        type="button"
+                        className="btn-ghost px-1.5 py-0.5 text-xs"
+                        onClick={() => loadVolumeFiles(browseVolume, target)}
+                      >
+                        {seg}
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="btn-ghost px-2 py-1 text-xs"
+                disabled={browseLoading}
+                onClick={() => loadVolumeFiles(browseVolume, browsePath)}
+              >
+                <Icon name={browseLoading ? 'loader' : 'refreshCw'} className={`h-3.5 w-3.5${browseLoading ? ' animate-spin' : ''}`} /> Refresh
+              </button>
+            </div>
+            {browseError && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-xs text-rose-200">{browseError}</div>
+            )}
+            <div className="max-h-96 overflow-auto rounded-xl border border-ink-800 bg-ink-950/60 divide-y divide-ink-800">
+              {browseEntries.map((entry) => (
+                <div key={entry.name} className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs">
+                  <div className="min-w-0 flex items-center gap-2">
+                    <Icon name={entry.isDirectory ? 'folder' : 'file'} className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    {entry.isDirectory ? (
+                      <button
+                        type="button"
+                        className="truncate font-mono text-accent hover:underline"
+                        onClick={() => loadVolumeFiles(browseVolume, entry.name)}
+                      >
+                        {entry.name.split('/').filter(Boolean).pop() || entry.name}
+                      </button>
+                    ) : (
+                      <span className="truncate font-mono text-slate-200">
+                        {entry.name.split('/').filter(Boolean).pop() || entry.name}
+                      </span>
+                    )}
+                  </div>
+                  <span className="shrink-0 tabular-nums text-slate-400">
+                    {entry.isDirectory ? 'dir' : formatBytes(entry.size)}
+                  </span>
+                </div>
+              ))}
+              {!browseLoading && browseEntries.length === 0 && !browseError && (
+                <div className="p-4 text-center text-xs text-slate-400">Directory is empty.</div>
+              )}
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {restoreTarget && (
+        <Modal title={`Restore volume: ${restoreTarget}`} onClose={() => setRestoreTarget(null)}>
+          <div className="space-y-3 text-xs">
+            <p className="text-slate-300">
+              Upload a <code>.tar</code> or <code>.tar.gz</code> archive to extract into volume{' '}
+              <strong className="font-mono">{restoreTarget}</strong>. Existing files with matching paths will be overwritten.
+            </p>
+            <input
+              type="file"
+              accept=".tar,.tar.gz,.tgz"
+              className="block w-full text-xs text-slate-300 file:mr-3 file:rounded-lg file:border file:border-ink-700 file:bg-ink-900 file:px-3 file:py-1.5 file:text-xs file:text-slate-200"
+              onChange={(e) => setRestoreFile(e.target.files?.[0] ?? null)}
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" disabled={restoring} onClick={() => setRestoreTarget(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={!restoreFile || restoring}
+                onClick={async () => {
+                  if (!restoreFile) return;
+                  setRestoring(true);
+                  try {
+                    await api.restoreVolume(restoreTarget, restoreFile, activeHost);
+                    notify(`Restored archive into volume ${restoreTarget}`, 'success');
+                    setRestoreTarget(null);
+                    setRestoreFile(null);
+                    load();
+                  } catch (e) {
+                    notify((e as Error).message, 'error');
+                  } finally {
+                    setRestoring(false);
+                  }
+                }}
+              >
+                {restoring && <Icon name="loader" className="h-3.5 w-3.5 animate-spin" />}
+                {restoring ? 'Restoring…' : 'Restore archive'}
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
 
       {prunePreview && (

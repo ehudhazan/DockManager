@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using eh.DockManager.Server.Ai;
 using eh.DockManager.Server.Data;
 using eh.DockManager.Server.Models;
 
@@ -44,13 +45,28 @@ public sealed class AcmeClient
 
     private readonly AcmeChallengeStore _challenges;
     private readonly IHttpClientFactory _http;
+    private readonly CryptoVault? _vault;
     private readonly ILogger<AcmeClient> _log;
 
-    public AcmeClient(AcmeChallengeStore challenges, IHttpClientFactory http, ILogger<AcmeClient> log)
+    public AcmeClient(AcmeChallengeStore challenges, IHttpClientFactory http, ILogger<AcmeClient> log,
+        CryptoVault? vault = null)
     {
         _challenges = challenges;
         _http = http;
+        _vault = vault;
         _log = log;
+    }
+
+    /// <summary>Computes the RFC 8555 DNS-01 TXT record value: base64url(SHA256(token + "." + thumbprint)).</summary>
+    public static string ComputeDns01Digest(string keyAuthorization)
+        => Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(keyAuthorization)));
+
+    /// <summary>Normalizes a domain (stripping leading wildcard <c>*.</c>) into its <c>_acme-challenge.</c> FQDN.</summary>
+    public static string BuildAcmeChallengeFqdn(string domain)
+    {
+        var clean = (domain ?? string.Empty).Trim().Trim('.').ToLowerInvariant();
+        if (clean.StartsWith("*.", StringComparison.Ordinal)) clean = clean[2..];
+        return "_acme-challenge." + clean;
     }
 
     public static string DirectoryFor(AcmeConfig config)
@@ -157,30 +173,70 @@ public sealed class AcmeClient
             orderPost.Response.Dispose();
             var order = orderPost.Json!;
 
-            // ── HTTP-01 challenges ──────────────────────────────────────────
+            // ── Challenges (http-01 or optional dns-01) ─────────────────────
+            var useDns01 = string.Equals(config.ChallengeType, "dns-01", StringComparison.OrdinalIgnoreCase);
+            var dnsSolver = useDns01 ? new AcmeDns01Solver(_http, _vault, _log) : null;
             foreach (var authorizationUrl in order["authorizations"]!.AsArray())
             {
                 var authzUrl = authorizationUrl!.GetValue<string>();
                 var authz = (await PostAsync(authzUrl, accountUrl, null, postAsGet: true).ConfigureAwait(false)).Json!;
+                if (string.Equals(authz["status"]?.GetValue<string>(), "valid", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var identifierValue = authz["identifier"]?["value"]?.GetValue<string>() ?? primary;
+                var wantType = useDns01 ? "dns-01" : "http-01";
                 var challenge = authz["challenges"]!.AsArray()
-                    .FirstOrDefault(c => c!["type"]?.GetValue<string>() == "http-01")
-                    ?? throw new InvalidOperationException("The CA offered no http-01 challenge.");
+                    .FirstOrDefault(c => c!["type"]?.GetValue<string>() == wantType)
+                    ?? throw new InvalidOperationException(useDns01
+                        ? $"The CA offered no dns-01 challenge for {identifierValue}."
+                        : $"The CA offered no http-01 challenge for {identifierValue}. (Wildcard domains require dns-01.)");
                 var token = challenge["token"]!.GetValue<string>();
-                _challenges.Set(token, token + "." + thumbprint);
-                _log.LogInformation("ACME http-01 challenge ready at {Prefix}{Token}.", Http01Prefix, token);
-                try
+                var keyAuth = token + "." + thumbprint;
+
+                if (useDns01)
                 {
-                    await PostAsync(challenge["url"]!.GetValue<string>(), accountUrl, new JsonObject())
+                    var txtValue = ComputeDns01Digest(keyAuth);
+                    var fqdn = BuildAcmeChallengeFqdn(identifierValue);
+                    var cleanupHandle = await dnsSolver!.PresentAsync(config, identifierValue, fqdn, txtValue, ct)
                         .ConfigureAwait(false);
-                    var status = await WaitForAuthorizationAsync(PostAsync, authzUrl, accountUrl, ct).ConfigureAwait(false);
-                    if (status != "valid")
-                        return new AcmeIssueResult(false, null, null, dnsNames, null,
-                            $"Authorization for {authz["identifier"]?["value"]?.GetValue<string>()} ended '{status}'. " +
-                            "Check that the domain resolves publicly and port 80 reaches this server.");
+                    var waitSec = Math.Clamp(config.DnsPropagationSeconds <= 0 ? 30 : config.DnsPropagationSeconds, 5, 300);
+                    _log.LogInformation("ACME dns-01 TXT record published for {Fqdn} via {Provider}; waiting {Seconds}s for propagation.",
+                        fqdn, config.DnsProvider, waitSec);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(waitSec), ct).ConfigureAwait(false);
+                        await PostAsync(challenge["url"]!.GetValue<string>(), accountUrl, new JsonObject())
+                            .ConfigureAwait(false);
+                        var status = await WaitForAuthorizationAsync(PostAsync, authzUrl, accountUrl, ct).ConfigureAwait(false);
+                        if (status != "valid")
+                            return new AcmeIssueResult(false, null, null, dnsNames, null,
+                                $"DNS-01 authorization for {identifierValue} ended '{status}'. " +
+                                $"Verify {config.DnsProvider} credentials/zone and increase propagation delay if needed.");
+                    }
+                    finally
+                    {
+                        try { await dnsSolver.CleanupAsync(config, identifierValue, fqdn, txtValue, cleanupHandle, ct).ConfigureAwait(false); }
+                        catch (Exception ex) { _log.LogWarning(ex, "ACME dns-01 cleanup failed for {Fqdn}.", fqdn); }
+                    }
                 }
-                finally
+                else
                 {
-                    _challenges.Remove(token);
+                    _challenges.Set(token, keyAuth);
+                    _log.LogInformation("ACME http-01 challenge ready at {Prefix}{Token}.", Http01Prefix, token);
+                    try
+                    {
+                        await PostAsync(challenge["url"]!.GetValue<string>(), accountUrl, new JsonObject())
+                            .ConfigureAwait(false);
+                        var status = await WaitForAuthorizationAsync(PostAsync, authzUrl, accountUrl, ct).ConfigureAwait(false);
+                        if (status != "valid")
+                            return new AcmeIssueResult(false, null, null, dnsNames, null,
+                                $"Authorization for {identifierValue} ended '{status}'. " +
+                                "Check that the domain resolves publicly and port 80 reaches this server.");
+                    }
+                    finally
+                    {
+                        _challenges.Remove(token);
+                    }
                 }
             }
 
@@ -371,5 +427,312 @@ public sealed class AcmeRenewalWorker : BackgroundService
             config.LastIssuedAt = DateTimeOffset.UtcNow;
         }
         await _store.SetConfigObjectAsync("acme", config, ct).ConfigureAwait(false);
+    }
+}
+
+/// <summary>
+/// Built-in ACME DNS-01 TXT record solver with zero external NuGet dependencies.
+/// Supports Cloudflare, AWS Route 53 (SigV4), DuckDNS, DigitalOcean, Porkbun, and Generic HTTP Webhook.
+/// </summary>
+public sealed class AcmeDns01Solver
+{
+    private readonly IHttpClientFactory _http;
+    private readonly CryptoVault? _vault;
+    private readonly ILogger _log;
+
+    public AcmeDns01Solver(IHttpClientFactory http, CryptoVault? vault, ILogger log)
+    {
+        _http = http;
+        _vault = vault;
+        _log = log;
+    }
+
+    private string Decrypt(string? encrypted, string? fallbackPlain)
+    {
+        if (!string.IsNullOrWhiteSpace(fallbackPlain)) return fallbackPlain.Trim();
+        if (string.IsNullOrWhiteSpace(encrypted)) return string.Empty;
+        if (_vault is null) return string.Empty;
+        try { return _vault.UnprotectSecret(encrypted).Trim(); }
+        catch { return string.Empty; }
+    }
+
+    public async Task<string?> PresentAsync(AcmeConfig config, string domain, string fqdn, string txtValue, CancellationToken ct)
+    {
+        var provider = (config.DnsProvider ?? "cloudflare").Trim().ToLowerInvariant();
+        var apiKey = Decrypt(config.DnsApiKeyEncrypted, config.DnsApiKey);
+        var apiSecret = Decrypt(config.DnsApiSecretEncrypted, config.DnsApiSecret);
+        var client = _http.CreateClient("acme");
+
+        return provider switch
+        {
+            "cloudflare" => await PresentCloudflareAsync(client, config, domain, fqdn, txtValue, apiKey, ct).ConfigureAwait(false),
+            "route53" => await PresentRoute53Async(client, config, fqdn, txtValue, apiKey, apiSecret, "UPSERT", ct).ConfigureAwait(false),
+            "duckdns" => await PresentDuckDnsAsync(client, domain, txtValue, apiKey, clear: false, ct).ConfigureAwait(false),
+            "digitalocean" => await PresentDigitalOceanAsync(client, domain, fqdn, txtValue, apiKey, ct).ConfigureAwait(false),
+            "porkbun" => await PresentPorkbunAsync(client, domain, fqdn, txtValue, apiKey, apiSecret, ct).ConfigureAwait(false),
+            "webhook" => await CallWebhookAsync(client, config, "present", domain, fqdn, txtValue, apiSecret, ct).ConfigureAwait(false),
+            _ => throw new InvalidOperationException($"Unsupported ACME DNS-01 provider '{provider}'.")
+        };
+    }
+
+    public async Task CleanupAsync(AcmeConfig config, string domain, string fqdn, string txtValue, string? handle, CancellationToken ct)
+    {
+        var provider = (config.DnsProvider ?? "cloudflare").Trim().ToLowerInvariant();
+        var apiKey = Decrypt(config.DnsApiKeyEncrypted, config.DnsApiKey);
+        var apiSecret = Decrypt(config.DnsApiSecretEncrypted, config.DnsApiSecret);
+        var client = _http.CreateClient("acme");
+
+        switch (provider)
+        {
+            case "cloudflare":
+                if (!string.IsNullOrWhiteSpace(handle) && handle.Contains(':'))
+                {
+                    var parts = handle.Split(':', 2);
+                    using var req = new HttpRequestMessage(HttpMethod.Delete,
+                        $"https://api.cloudflare.com/client/v4/zones/{parts[0]}/dns_records/{parts[1]}");
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
+                    using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+                }
+                break;
+            case "route53":
+                await PresentRoute53Async(client, config, fqdn, txtValue, apiKey, apiSecret, "DELETE", ct).ConfigureAwait(false);
+                break;
+            case "duckdns":
+                await PresentDuckDnsAsync(client, domain, txtValue, apiKey, clear: true, ct).ConfigureAwait(false);
+                break;
+            case "digitalocean":
+                if (!string.IsNullOrWhiteSpace(handle) && handle.Contains(':'))
+                {
+                    var parts = handle.Split(':', 2);
+                    using var req = new HttpRequestMessage(HttpMethod.Delete,
+                        $"https://api.digitalocean.com/v2/domains/{Uri.EscapeDataString(parts[0])}/records/{parts[1]}");
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
+                    using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+                }
+                break;
+            case "porkbun":
+                if (!string.IsNullOrWhiteSpace(handle) && handle.Contains(':'))
+                {
+                    var parts = handle.Split(':', 2);
+                    var payload = new JsonObject { ["apikey"] = apiKey, ["secretapikey"] = apiSecret };
+                    using var req = new HttpRequestMessage(HttpMethod.Post,
+                        $"https://api.porkbun.com/api/json/v3/dns/delete/{Uri.EscapeDataString(parts[0])}/{parts[1]}")
+                    {
+                        Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
+                    };
+                    using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+                }
+                break;
+            case "webhook":
+                await CallWebhookAsync(client, config, "cleanup", domain, fqdn, txtValue, apiSecret, ct).ConfigureAwait(false);
+                break;
+        }
+    }
+
+    public static string ExtractRootDomain(string domain)
+    {
+        var clean = (domain ?? string.Empty).Trim().Trim('.').ToLowerInvariant();
+        if (clean.StartsWith("*.", StringComparison.Ordinal)) clean = clean[2..];
+        var parts = clean.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length <= 2) return clean;
+        return $"{parts[^2]}.{parts[^1]}";
+    }
+
+    private static string RelativeRecordName(string fqdn, string rootDomain)
+    {
+        var suffix = "." + rootDomain;
+        return fqdn.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+            ? fqdn[..^suffix.Length]
+            : fqdn;
+    }
+
+    private async Task<string> PresentCloudflareAsync(HttpClient client, AcmeConfig config, string domain,
+        string fqdn, string txtValue, string apiToken, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(apiToken))
+            throw new InvalidOperationException("Cloudflare API token is required for DNS-01.");
+        var zoneId = config.DnsZoneId?.Trim();
+        if (string.IsNullOrWhiteSpace(zoneId))
+        {
+            var root = ExtractRootDomain(domain);
+            using var zReq = new HttpRequestMessage(HttpMethod.Get,
+                $"https://api.cloudflare.com/client/v4/zones?name={Uri.EscapeDataString(root)}&status=active");
+            zReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiToken);
+            using var zResp = await client.SendAsync(zReq, ct).ConfigureAwait(false);
+            var zBody = await zResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!zResp.IsSuccessStatusCode)
+                throw new InvalidOperationException($"Cloudflare zone lookup failed ({(int)zResp.StatusCode}): {zBody}");
+            var zJson = JsonNode.Parse(zBody);
+            zoneId = zJson?["result"]?.AsArray().FirstOrDefault()?["id"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(zoneId))
+                throw new InvalidOperationException($"Could not resolve Cloudflare Zone ID for '{root}'. Specify Zone ID explicitly.");
+        }
+
+        var body = new JsonObject
+        {
+            ["type"] = "TXT",
+            ["name"] = fqdn,
+            ["content"] = txtValue,
+            ["ttl"] = 120
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post,
+            $"https://api.cloudflare.com/client/v4/zones/{zoneId}/dns_records")
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiToken);
+        using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+        var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Cloudflare TXT create failed ({(int)resp.StatusCode}): {text}");
+        var recordId = JsonNode.Parse(text)?["result"]?["id"]?.GetValue<string>() ?? string.Empty;
+        _log.LogInformation("Cloudflare TXT record {RecordId} created for {Fqdn}.", recordId, fqdn);
+        return $"{zoneId}:{recordId}";
+    }
+
+    private async Task<string?> PresentRoute53Async(HttpClient client, AcmeConfig config, string fqdn,
+        string txtValue, string accessKey, string secretKey, string action, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(accessKey) || string.IsNullOrWhiteSpace(secretKey))
+            throw new InvalidOperationException("AWS Access Key ID and Secret Access Key are required for Route 53 DNS-01.");
+        var zoneId = (config.DnsZoneId ?? string.Empty).Trim().Replace("/hostedzone/", "", StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(zoneId))
+            throw new InvalidOperationException("Route 53 Hosted Zone ID is required for DNS-01.");
+
+        var fqdnDot = fqdn.EndsWith('.') ? fqdn : fqdn + ".";
+        var xml = $"""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ChangeResourceRecordSetsRequest xmlns="https://route53.amazonaws.com/doc/2013-04-01/">
+              <ChangeBatch>
+                <Changes>
+                  <Change>
+                    <Action>{action}</Action>
+                    <ResourceRecordSet>
+                      <Name>{System.Security.SecurityElement.Escape(fqdnDot)}</Name>
+                      <Type>TXT</Type>
+                      <TTL>60</TTL>
+                      <ResourceRecords>
+                        <ResourceRecord><Value>"{System.Security.SecurityElement.Escape(txtValue)}"</Value></ResourceRecord>
+                      </ResourceRecords>
+                    </ResourceRecordSet>
+                  </Change>
+                </Changes>
+              </ChangeBatch>
+            </ChangeResourceRecordSetsRequest>
+            """;
+        var bodyBytes = Encoding.UTF8.GetBytes(xml);
+        var url = $"https://route53.amazonaws.com/2013-04-01/hostedzone/{Uri.EscapeDataString(zoneId)}/rrset/";
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new ByteArrayContent(bodyBytes)
+        };
+        req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml");
+        AwsSigV4Signer.SignRequest(req, bodyBytes, string.IsNullOrWhiteSpace(config.DnsRegion) ? "us-east-1" : config.DnsRegion.Trim(),
+            "route53", accessKey, secretKey);
+        using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+        var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Route 53 {action} failed ({(int)resp.StatusCode}): {text}");
+        return zoneId;
+    }
+
+    private static async Task<string?> PresentDuckDnsAsync(HttpClient client, string domain, string txtValue,
+        string token, bool clear, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            throw new InvalidOperationException("DuckDNS token is required for DNS-01.");
+        var clean = domain.Trim().Trim('.').ToLowerInvariant();
+        if (clean.StartsWith("*.", StringComparison.Ordinal)) clean = clean[2..];
+        var sub = clean.EndsWith(".duckdns.org", StringComparison.OrdinalIgnoreCase)
+            ? clean[..^".duckdns.org".Length]
+            : clean.Split('.')[0];
+        var url = clear
+            ? $"https://www.duckdns.org/update?domains={Uri.EscapeDataString(sub)}&token={Uri.EscapeDataString(token)}&txt=removed&clear=true"
+            : $"https://www.duckdns.org/update?domains={Uri.EscapeDataString(sub)}&token={Uri.EscapeDataString(token)}&txt={Uri.EscapeDataString(txtValue)}";
+        using var resp = await client.GetAsync(url, ct).ConfigureAwait(false);
+        var text = (await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false)).Trim();
+        if (!resp.IsSuccessStatusCode || !text.StartsWith("OK", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"DuckDNS update failed: {text}");
+        return sub;
+    }
+
+    private static async Task<string> PresentDigitalOceanAsync(HttpClient client, string domain, string fqdn,
+        string txtValue, string token, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            throw new InvalidOperationException("DigitalOcean API token is required for DNS-01.");
+        var root = ExtractRootDomain(domain);
+        var rel = RelativeRecordName(fqdn, root);
+        var body = new JsonObject { ["type"] = "TXT", ["name"] = rel, ["data"] = txtValue, ["ttl"] = 60 };
+        using var req = new HttpRequestMessage(HttpMethod.Post,
+            $"https://api.digitalocean.com/v2/domains/{Uri.EscapeDataString(root)}/records")
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+        var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"DigitalOcean TXT create failed ({(int)resp.StatusCode}): {text}");
+        var id = JsonNode.Parse(text)?["domain_record"]?["id"]?.ToString() ?? string.Empty;
+        return $"{root}:{id}";
+    }
+
+    private static async Task<string> PresentPorkbunAsync(HttpClient client, string domain, string fqdn,
+        string txtValue, string apiKey, string secretKey, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(secretKey))
+            throw new InvalidOperationException("Porkbun API Key and Secret API Key are required for DNS-01.");
+        var root = ExtractRootDomain(domain);
+        var rel = RelativeRecordName(fqdn, root);
+        var body = new JsonObject
+        {
+            ["apikey"] = apiKey,
+            ["secretapikey"] = secretKey,
+            ["name"] = rel,
+            ["type"] = "TXT",
+            ["content"] = txtValue,
+            ["ttl"] = "600"
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post,
+            $"https://api.porkbun.com/api/json/v3/dns/create/{Uri.EscapeDataString(root)}")
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+        var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Porkbun TXT create failed ({(int)resp.StatusCode}): {text}");
+        var id = JsonNode.Parse(text)?["id"]?.ToString() ?? string.Empty;
+        return $"{root}:{id}";
+    }
+
+    private static async Task<string?> CallWebhookAsync(HttpClient client, AcmeConfig config, string action,
+        string domain, string fqdn, string txtValue, string bearerSecret, CancellationToken ct)
+    {
+        var url = config.DnsWebhookUrl?.Trim();
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+            throw new InvalidOperationException("A valid http(s) DNS-01 webhook URL is required.");
+        var payload = new JsonObject
+        {
+            ["action"] = action,
+            ["domain"] = domain,
+            ["fqdn"] = fqdn,
+            ["value"] = txtValue
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post, uri)
+        {
+            Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        if (!string.IsNullOrWhiteSpace(bearerSecret))
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", bearerSecret);
+        using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            throw new InvalidOperationException($"DNS-01 webhook ({action}) failed ({(int)resp.StatusCode}): {text}");
+        }
+        return fqdn;
     }
 }

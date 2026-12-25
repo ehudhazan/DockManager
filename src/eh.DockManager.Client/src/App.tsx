@@ -24,6 +24,7 @@ import { VaultView } from './components/VaultView';
 import { MoveToVaultModal, detectPlaintextEnvHints } from './components/MoveToVaultModal';
 import { StackYamlHistoryPanel } from './components/StackYamlHistoryPanel';
 import { VolumesView, NetworksView } from './components/VolumesAndNetworksViews';
+import { ScheduledBackupPanel } from './components/ScheduledBackupPanel';
 import { MySessionsPanel, RbacRolesPanel, RbacTeamsPanel, AdminUserSessionsPanel } from './components/SessionAndRbacPanels';
 import { splitScopeTokens } from './components/scopeUtils';
 import {
@@ -13819,6 +13820,14 @@ function SettingsView({
   const [acmeEmail, setAcmeEmail] = useState('');
   const [acmeEnabled, setAcmeEnabled] = useState(false);
   const [acmeStaging, setAcmeStaging] = useState(false);
+  const [acmeChallengeType, setAcmeChallengeType] = useState<'http-01' | 'dns-01'>('http-01');
+  const [acmeDnsProvider, setAcmeDnsProvider] = useState('cloudflare');
+  const [acmeDnsPropagation, setAcmeDnsPropagation] = useState(30);
+  const [acmeDnsZoneId, setAcmeDnsZoneId] = useState('');
+  const [acmeDnsRegion, setAcmeDnsRegion] = useState('us-east-1');
+  const [acmeDnsWebhookUrl, setAcmeDnsWebhookUrl] = useState('');
+  const [acmeDnsApiKey, setAcmeDnsApiKey] = useState('');
+  const [acmeDnsApiSecret, setAcmeDnsApiSecret] = useState('');
   const [acmeBusy, setAcmeBusy] = useState(false);
   const [acmeMessage, setAcmeMessage] = useState<{ tone: 'ok' | 'bad' | 'warn'; text: string } | null>(null);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
@@ -13844,6 +13853,14 @@ function SettingsView({
         setAcmeEmail(value.config.email);
         setAcmeEnabled(value.config.enabled);
         setAcmeStaging(value.config.useStaging);
+        setAcmeChallengeType(value.config.challengeType === 'dns-01' ? 'dns-01' : 'http-01');
+        setAcmeDnsProvider(value.config.dnsProvider || 'cloudflare');
+        setAcmeDnsPropagation(value.config.dnsPropagationSeconds ?? 30);
+        setAcmeDnsZoneId(value.config.dnsZoneId ?? '');
+        setAcmeDnsRegion(value.config.dnsRegion ?? 'us-east-1');
+        setAcmeDnsWebhookUrl(value.config.dnsWebhookUrl ?? '');
+        setAcmeDnsApiKey('');
+        setAcmeDnsApiSecret('');
       })
       .catch(() => undefined);
   }, []);
@@ -13875,7 +13892,15 @@ function SettingsView({
         email: acmeEmail,
         domain: acmeDomain,
         useStaging: acmeStaging,
-        directoryUrl: acme?.config.directoryUrl ?? ''
+        directoryUrl: acme?.config.directoryUrl ?? '',
+        challengeType: acmeChallengeType,
+        dnsProvider: acmeDnsProvider,
+        dnsPropagationSeconds: acmeDnsPropagation,
+        dnsZoneId: acmeDnsZoneId.trim() || null,
+        dnsRegion: acmeDnsRegion.trim() || null,
+        dnsWebhookUrl: acmeDnsWebhookUrl.trim() || null,
+        dnsApiKey: acmeDnsApiKey.trim() || undefined,
+        dnsApiSecret: acmeDnsApiSecret.trim() || undefined
       });
       notify('Let’s Encrypt settings saved', 'success');
       loadAcme();
@@ -14075,16 +14100,102 @@ function SettingsView({
 
       <Section
         title="Let’s Encrypt (automatic HTTPS)"
-        info="Requests a publicly trusted certificate over ACME v2 with an http-01 challenge. The domain must resolve publicly and inbound TCP/80 must reach this server. Renewal runs automatically ~30 days before expiry."
+        info="Requests a publicly trusted certificate over ACME v2 using either HTTP-01 (requires inbound TCP/80) or optional DNS-01 (supports *.wildcard and private LAN-only domains without opening port 80). Renewal runs automatically ~30 days before expiry."
       >
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Domain(s)" hint="Comma-separated; the first is the CN. Example: home.example.com,cloud.example.com">
-            <input className="input font-mono" value={acmeDomain} onChange={(e) => setAcmeDomain(e.target.value)} placeholder="home.example.com" />
+          <Field label="Domain(s)" hint={acmeChallengeType === 'dns-01' ? 'Comma-separated; supports wildcards with DNS-01, e.g. home.example.com,*.home.example.com' : 'Comma-separated; the first is the CN. Example: home.example.com,cloud.example.com'}>
+            <input className="input font-mono" value={acmeDomain} onChange={(e) => setAcmeDomain(e.target.value)} placeholder={acmeChallengeType === 'dns-01' ? 'home.example.com,*.home.example.com' : 'home.example.com'} />
           </Field>
           <Field label="Contact email" hint="Used by the CA for expiry notices.">
             <input className="input" value={acmeEmail} onChange={(e) => setAcmeEmail(e.target.value)} placeholder="you@example.com" />
           </Field>
         </div>
+        <div className="mt-3 grid gap-3 sm:grid-cols-3">
+          <Field label="Challenge type" hint="DNS-01 enables wildcard certs and private LAN HTTPS without port 80.">
+            <select
+              className="input text-xs"
+              value={acmeChallengeType}
+              onChange={(e) => setAcmeChallengeType(e.target.value === 'dns-01' ? 'dns-01' : 'http-01')}
+            >
+              <option value="http-01">HTTP-01 (port 80, default)</option>
+              <option value="dns-01">DNS-01 (wildcard &amp; LAN-only)</option>
+            </select>
+          </Field>
+          {acmeChallengeType === 'dns-01' && (
+            <>
+              <Field label="DNS provider">
+                <select
+                  className="input text-xs"
+                  value={acmeDnsProvider}
+                  onChange={(e) => setAcmeDnsProvider(e.target.value)}
+                >
+                  <option value="cloudflare">Cloudflare</option>
+                  <option value="route53">AWS Route 53 (SigV4)</option>
+                  <option value="duckdns">DuckDNS</option>
+                  <option value="digitalocean">DigitalOcean</option>
+                  <option value="porkbun">Porkbun</option>
+                  <option value="webhook">Generic HTTP Webhook</option>
+                </select>
+              </Field>
+              <Field label="Propagation delay (s)" hint="Wait 5–300s after publishing TXT record.">
+                <input
+                  type="number"
+                  min={5}
+                  max={300}
+                  className="input text-xs"
+                  value={acmeDnsPropagation}
+                  onChange={(e) => setAcmeDnsPropagation(Math.max(5, Math.min(300, Number(e.target.value) || 30)))}
+                />
+              </Field>
+            </>
+          )}
+        </div>
+        {acmeChallengeType === 'dns-01' && (
+          <div className="mt-3 grid gap-3 rounded-xl border border-ink-800 bg-ink-900/40 p-3 sm:grid-cols-2">
+            {acmeDnsProvider === 'webhook' ? (
+              <Field label="Webhook URL" hint="POST { action: 'present'|'cleanup', domain, fqdn, value }">
+                <input className="input font-mono text-xs" value={acmeDnsWebhookUrl} onChange={(e) => setAcmeDnsWebhookUrl(e.target.value)} placeholder="https://dns-hook.example.com/acme" />
+              </Field>
+            ) : (
+              <Field
+                label={acmeDnsProvider === 'route53' ? 'AWS Access Key ID' : acmeDnsProvider === 'porkbun' ? 'Porkbun API Key' : 'API Token'}
+                hint={acme?.config.hasDnsApiKey ? 'Saved (encrypted). Leave blank to keep.' : 'Stored encrypted at rest.'}
+              >
+                <input
+                  type="password"
+                  className="input font-mono text-xs"
+                  value={acmeDnsApiKey}
+                  onChange={(e) => setAcmeDnsApiKey(e.target.value)}
+                  placeholder={acme?.config.hasDnsApiKey ? '•••••••• (saved)' : 'Enter token / key…'}
+                />
+              </Field>
+            )}
+            {(acmeDnsProvider === 'route53' || acmeDnsProvider === 'porkbun' || acmeDnsProvider === 'webhook') && (
+              <Field
+                label={acmeDnsProvider === 'route53' ? 'AWS Secret Access Key' : acmeDnsProvider === 'porkbun' ? 'Porkbun Secret API Key' : 'Optional Bearer Secret'}
+                hint={acme?.config.hasDnsApiSecret ? 'Saved (encrypted). Leave blank to keep.' : 'Stored encrypted at rest.'}
+              >
+                <input
+                  type="password"
+                  className="input font-mono text-xs"
+                  value={acmeDnsApiSecret}
+                  onChange={(e) => setAcmeDnsApiSecret(e.target.value)}
+                  placeholder={acme?.config.hasDnsApiSecret ? '•••••••• (saved)' : 'Enter secret…'}
+                />
+              </Field>
+            )}
+            {(acmeDnsProvider === 'cloudflare' || acmeDnsProvider === 'route53') && (
+              <Field label={acmeDnsProvider === 'route53' ? 'Hosted Zone ID (required)' : 'Zone ID (optional)'} hint={acmeDnsProvider === 'cloudflare' ? 'Auto-detected from root domain if blank.' : 'e.g. Z1234567890ABC'}>
+                <input className="input font-mono text-xs" value={acmeDnsZoneId} onChange={(e) => setAcmeDnsZoneId(e.target.value)} placeholder="Zone ID…" />
+              </Field>
+            )}
+            {acmeDnsProvider === 'route53' && (
+              <Field label="AWS Region">
+                <input className="input font-mono text-xs" value={acmeDnsRegion} onChange={(e) => setAcmeDnsRegion(e.target.value)} placeholder="us-east-1" />
+              </Field>
+            )}
+          </div>
+        )}
         <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
           <label className="flex items-center gap-2">
             <Toggle checked={acmeEnabled} onChange={setAcmeEnabled} label="Let’s Encrypt enabled" /> Enabled
@@ -14161,7 +14272,9 @@ function SettingsView({
       )}
 
       {tab === 'backup' && (
-      <Section title="Backup & Restore" info="Download a consistent SQLite + compose stack backup zip (optionally encrypted with Vault + master key + PKI for full cross-host disaster recovery), or restore All vs Vault Only.">
+      <div className="space-y-4">
+      <ScheduledBackupPanel notify={notify} />
+      <Section title="Manual Backup & Restore" info="Download a consistent SQLite + compose stack backup zip (optionally encrypted with Vault + master key + PKI for full cross-host disaster recovery), or restore All vs Vault Only.">
         <div className="grid gap-4 lg:grid-cols-2">
           <div className="space-y-2 rounded-lg border border-ink-800 bg-ink-900/50 p-3 text-xs">
             <div className="font-semibold text-slate-200">Create Full System Backup ("All")</div>
@@ -14316,6 +14429,7 @@ function SettingsView({
           </div>
         </div>
       </Section>
+      </div>
       )}
     </div>
   );

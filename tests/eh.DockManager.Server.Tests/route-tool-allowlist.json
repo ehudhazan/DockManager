@@ -247,6 +247,16 @@
     "POST /api/stacks/{name}/yaml-history/{id:long}/restore": "Interactive browser Stack YAML revision restore in Stacks editor (excluded from MCP; MCP uses save_stack).",
     "DELETE /api/stacks/{name}/yaml-history/{id:long}": "Stack YAML history item deletion is intentionally excluded from MCP by security policy (browser admin UI only).",
     "DELETE /api/stacks/{name}/yaml-history": "Stack YAML history purge is intentionally excluded from MCP by security policy (browser admin UI with TOTP step-up).",
-    "GET /api/containers/{id}/top": "Read-only running container process snapshot for UI Processes panel (MCP agents use exec_command or get_container_stats)."
+    "GET /api/containers/{id}/top": "Read-only running container process snapshot for UI Processes panel (MCP agents use exec_command or get_container_stats).",
+    "GET /api/system/backup/schedule": "Scheduled and off-site S3 backup configuration view for browser admin UI (excluded from MCP by security policy).",
+    "PUT /api/system/backup/schedule": "Scheduled and off-site S3 backup configuration with encrypted credentials/passphrase (excluded from MCP by security policy).",
+    "POST /api/system/backup/schedule/run": "Manual trigger for scheduled backup with S3/Vault credentials (excluded from MCP by security policy).",
+    "POST /api/system/backup/schedule/test-s3": "Interactive S3 bucket connectivity probe using draft or stored credentials (excluded from MCP).",
+    "GET /api/system/backup/files": "List retained local scheduled backup archives for browser admin UI (excluded from MCP).",
+    "GET /api/system/backup/files/{name}": "Binary ZIP download of a retained scheduled backup for browser admin UI (excluded from MCP).",
+    "DELETE /api/system/backup/files/{name}": "Delete retained scheduled backup requiring TOTP step-up (excluded from MCP by security policy).",
+    "GET /api/volumes/{name}/files": "Interactive browser volume file browser via ephemeral archive helper (excluded from MCP).",
+    "GET /api/volumes/{name}/backup": "Binary tar.gz volume backup download for browser admin UI (excluded from MCP).",
+    "POST /api/volumes/{name}/restore": "Binary tar/tar.gz volume restore upload requiring TOTP step-up (excluded from MCP)."
   }
 }

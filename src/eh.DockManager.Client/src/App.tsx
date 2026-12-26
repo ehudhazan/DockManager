@@ -570,8 +570,18 @@ export default function App() {
     api.systemSettings()
       .then((s) => { if (!cancelled) setServerDefaults({ theme: s.defaultTheme }); })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    let cancelled = false;
+    let inFlight = false;
     const loadAlerts = () => {
-      if (!pageVisibleRef.current) return;
+      if (!pageVisibleRef.current || inFlight) return;
+      inFlight = true;
       api.systemAlerts()
         .then((r) => {
           if (cancelled) return;
@@ -583,15 +593,24 @@ export default function App() {
             setMenuStatus((prev) => (JSON.stringify(prev) === JSON.stringify(r.status) ? prev : r.status!));
           }
         })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+        });
     };
     loadAlerts();
-    const timer = window.setInterval(loadAlerts, 60_000);
+    const intervalMs = menuPrefs.liveResources ? 5_000 : 60_000;
+    const timer = window.setInterval(loadAlerts, intervalMs);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') loadAlerts();
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
     };
-  }, [isAdmin]);
+  }, [isAdmin, menuPrefs.liveResources]);
 
   const alertSig = useCallback((a: import('./types').SystemAlertItem) => `${a.id}|${a.title}|${a.detail}`, []);
   const readAlertSet = useMemo(() => new Set(readAlertSigs), [readAlertSigs]);

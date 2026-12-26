@@ -13133,8 +13133,8 @@ async function showBrowserPushNotification(title: string, body: string, tag?: st
   }
   const options: NotificationOptions = {
     body,
-    icon: '/icon-192.png',
-    badge: '/icon-192.png',
+    icon: new URL('/icon-192.png', window.location.origin).href,
+    badge: new URL('/notification-badge.png', window.location.origin).href,
     tag: tag || 'ehdm-push'
   };
   try {

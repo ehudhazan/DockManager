@@ -34,18 +34,32 @@ export function AppTemplatesModal({
 
   useEffect(load, []);
 
-  const categories = useMemo(
-    () => ['All', ...Array.from(new Set(templates.map((t) => t.category))).sort()],
-    [templates]
-  );
+  const queryMatched = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return templates;
+    return templates.filter((t) =>
+      `${t.name} ${t.description} ${t.category} ${t.id}`.toLowerCase().includes(q)
+    );
+  }, [templates, query]);
+
+  const categories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of templates) {
+      counts.set(t.category, 0);
+    }
+    for (const t of queryMatched) {
+      counts.set(t.category, (counts.get(t.category) ?? 0) + 1);
+    }
+    const sorted = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b));
+    return [
+      { name: 'All', count: queryMatched.length },
+      ...sorted.map((name) => ({ name, count: counts.get(name) ?? 0 }))
+    ];
+  }, [templates, queryMatched]);
 
   const filtered = useMemo(
-    () =>
-      templates.filter((t) => {
-        if (category !== 'All' && t.category !== category) return false;
-        return `${t.name} ${t.description} ${t.category}`.toLowerCase().includes(query.trim().toLowerCase());
-      }),
-    [templates, category, query]
+    () => (category === 'All' ? queryMatched : queryMatched.filter((t) => t.category === category)),
+    [queryMatched, category]
   );
 
   const pickTemplate = (tpl: AppTemplateItem) => {
@@ -71,52 +85,120 @@ export function AppTemplatesModal({
     }
   };
 
+  const hasFilters = category !== 'All' || query.trim().length > 0;
+
   return (
     <Modal title="App Template Catalog" onClose={onClose} wide>
       {!selected ? (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              className="input min-w-[12rem] flex-1 text-xs"
-              placeholder="Search templates (e.g. Jellyfin, Grafana, Postgres)…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <div className="flex flex-wrap gap-1">
-              {categories.map((c) => (
+          <div className="space-y-2">
+            <div className="relative w-full">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="search"
+                className="input w-full pl-9 pr-9 text-xs"
+                placeholder="Search templates (e.g. Zabbix, Jellyfin, Grafana, Postgres)…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              {query && (
                 <button
-                  key={c}
                   type="button"
-                  onClick={() => setCategory(c)}
-                  className={classNames(
-                    'rounded-full border px-2.5 py-1 text-xs',
-                    category === c
-                      ? 'border-accent/60 bg-accent/20 text-white'
-                      : 'border-ink-800 bg-ink-900 text-slate-400 hover:text-slate-200'
-                  )}
+                  aria-label="Clear search"
+                  onClick={() => setQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:bg-ink-800 hover:text-slate-200"
                 >
-                  {c}
+                  <Icon name="x" className="h-3.5 w-3.5" />
                 </button>
-              ))}
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Template categories">
+              {categories.map(({ name: c, count }) => {
+                const active = category === c;
+                return (
+                  <button
+                    key={c}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setCategory(c)}
+                    className={classNames(
+                      'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                      active
+                        ? 'border-accent/60 bg-accent/20 text-white'
+                        : 'border-ink-800 bg-ink-900/80 text-slate-400 hover:border-ink-700 hover:text-slate-200',
+                      !active && count === 0 && 'opacity-50'
+                    )}
+                  >
+                    <span>{c}</span>
+                    <span
+                      className={classNames(
+                        'rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums',
+                        active ? 'bg-accent/30 text-sky-100' : 'bg-ink-800 text-slate-300'
+                      )}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span className="tabular-nums">
+                Showing <strong className="text-slate-200">{filtered.length}</strong> of {templates.length} template{templates.length === 1 ? '' : 's'}
+                {category !== 'All' ? ` in ${category}` : ''}
+              </span>
+              {hasFilters && (
+                <button
+                  type="button"
+                  onClick={() => { setCategory('All'); setQuery(''); }}
+                  className="text-accent hover:underline"
+                >
+                  Reset filters
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="grid max-h-[52vh] gap-2.5 overflow-auto sm:grid-cols-2">
-            {filtered.map((tpl) => (
-              <button
-                key={tpl.id}
-                type="button"
-                onClick={() => pickTemplate(tpl)}
-                className="card group flex flex-col items-start gap-1.5 p-3 text-left transition-colors hover:border-accent/50"
-              >
-                <div className="flex w-full items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-fg-primary group-hover:text-accent">{tpl.name}</span>
-                  <span className="badge border border-ink-700 bg-ink-900 text-[10px] text-slate-300">{tpl.category}</span>
-                </div>
-                <p className="text-xs text-slate-400">{tpl.description}</p>
-              </button>
-            ))}
-          </div>
+          {filtered.length > 0 ? (
+            <div className="grid max-h-[50vh] gap-2.5 overflow-auto pr-0.5 sm:grid-cols-2 lg:grid-cols-3">
+              {filtered.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => pickTemplate(tpl)}
+                  className="card group flex flex-col items-start gap-2 p-3 text-left transition-colors hover:border-accent/50"
+                >
+                  <div className="flex w-full items-start justify-between gap-2">
+                    <span className="text-sm font-semibold leading-snug text-fg-primary group-hover:text-accent">{tpl.name}</span>
+                    <span className="badge shrink-0 border border-ink-700 bg-ink-900 text-[10px] text-slate-300">{tpl.category}</span>
+                  </div>
+                  <p className="line-clamp-2 text-xs leading-relaxed text-slate-400">{tpl.description}</p>
+                  <div className="mt-auto flex w-full items-center justify-between gap-2 pt-1 text-[10px] text-slate-400">
+                    <span className="truncate font-mono text-slate-500">{tpl.defaultStackName}</span>
+                    <span className="shrink-0 text-slate-300 group-hover:text-accent">
+                      {tpl.variables.length} var{tpl.variables.length === 1 ? '' : 's'} →
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-ink-800 bg-ink-900/40 py-10 text-center text-xs text-slate-400">
+              <span>No templates match the current filter.</span>
+              {hasFilters && (
+                <button
+                  type="button"
+                  className="btn-ghost text-xs"
+                  onClick={() => { setCategory('All'); setQuery(''); }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-end gap-2 border-t border-ink-800 pt-3">
             <div className="min-w-[14rem] flex-1">

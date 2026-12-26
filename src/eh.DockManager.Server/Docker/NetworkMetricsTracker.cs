@@ -401,6 +401,8 @@ public sealed class NetworkMetricsTracker : BackgroundService
     }
 
     /// <summary>Host-level summary for the dashboard and the network view.</summary>
+    public int GetTrackedContainerCount() => _containerMetricHistory.Count;
+
     public NetworkSummaryResponse GetHostNetworkSummary(long? hostId)
     {
         var samples = ReadHistory(_hostHistory, hostId?.ToString(CultureInfo.InvariantCulture) ?? "default", hostId is null);

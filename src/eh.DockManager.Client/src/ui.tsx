@@ -69,11 +69,13 @@ export function formatRelative(input: string | number | null | undefined): strin
 // ────────────────────────────────────────────────────────────────────────────
 function statusTone(status: string): string {
   const value = status.toLowerCase();
+  if (/(update available|admin)/.test(value))
+    return 'tone-info';
   if (/(running|online|healthy|active|ready|succeeded|up|deployed|bound|public|current)/.test(value))
     return 'tone-ok';
   if (/(paused|starting|pending|degraded|provisioning|creating|restarting|warning|sso|idle|stopped|exited)/.test(value))
     return 'tone-warn';
-  if (/(failed|error|dead|unhealthy|offline|crash|admin|down)/.test(value))
+  if (/(failed|error|dead|unhealthy|offline|crash|down)/.test(value))
     return 'tone-bad';
   return 'tone-neutral';
 }
@@ -1033,7 +1035,8 @@ export function ConfirmButton({
   busy = false,
   disabled = false,
   iconOnly = false,
-  title
+  title,
+  tone = 'danger'
 }: {
   label: string;
   confirmLabel?: string;
@@ -1045,6 +1048,7 @@ export function ConfirmButton({
   disabled?: boolean;
   iconOnly?: boolean;
   title?: string;
+  tone?: 'danger' | 'primary';
 }) {
   const [armed, setArmed] = useState(false);
   const [pending, setPending] = useState(false);
@@ -1069,12 +1073,14 @@ export function ConfirmButton({
   const isBusy = busy || pending;
   const isDisabled = disabled || isBusy;
 
+  const activeBtnClass = tone === 'primary' ? 'btn-primary px-2.5 py-1 text-xs' : 'btn-danger px-2 py-1 text-xs';
+
   if (isBusy) {
     const activeLabel = busyLabel ?? label;
     return (
       <button
         type="button"
-        className={classNames('btn-danger px-2 py-1 text-xs', className)}
+        className={classNames(activeBtnClass, className)}
         disabled
         aria-busy="true"
         title={title ?? activeLabel}
@@ -1090,7 +1096,7 @@ export function ConfirmButton({
     return (
       <button
         type="button"
-        className={classNames('btn-danger px-2 py-1 text-xs', className)}
+        className={classNames(activeBtnClass, className)}
         disabled={isDisabled}
         title={confirmLabel}
         aria-label={confirmLabel}
@@ -1111,7 +1117,7 @@ export function ConfirmButton({
           }
         }}
       >
-        <Icon name="alertTriangle" className="h-3.5 w-3.5" />
+        <Icon name={tone === 'primary' ? icon : 'alertTriangle'} className="h-3.5 w-3.5" />
         {!iconOnly && confirmLabel}
       </button>
     );

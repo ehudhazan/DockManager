@@ -1783,6 +1783,23 @@ export interface GitHubCommitEntry {
   url: string;
 }
 
+export interface SystemMenuStatus {
+  vaultSealed: boolean;
+  updateAvailable: boolean;
+  totalStacks?: number;
+  degradedStacks: number;
+  portalApps?: number;
+  downApps: number;
+  pendingUsers: number;
+  certExpiringSoon: boolean;
+  totalHosts?: number;
+  errorHosts?: number;
+  runningContainers?: number;
+  hostCpuPercent?: number | null;
+  hostMemPercent?: number | null;
+  hostHighLoad?: boolean;
+}
+
 export interface GitHubChangelogResponse {
   repo: string;
   repoUrl: string;

@@ -2069,22 +2069,9 @@ system.MapGet("/recommendations", async (HttpContext ctx, CancellationToken ct) 
     return Results.Json(await recommendations.GetRecommendationsAsync(view, hostId, target, ct));
 }).RequireAuthorization("eh-admin");
 
-system.MapGet("/alerts", async (PortalUptimeMonitor uptimeMonitor, ScheduledBackupService backupSvc, ScheduledCveScanService cveSvc, CancellationToken ct) =>
+system.MapGet("/alerts", async (PortalUptimeMonitor uptimeMonitor, ScheduledBackupService backupSvc, ScheduledCveScanService cveSvc, SelfUpdateService selfUpdateSvc, HostMetricsCollector hostCollector, CancellationToken ct) =>
 {
     var alerts = new List<object>();
-
-    if (vaultService.IsSealed)
-    {
-        alerts.Add(new
-        {
-            id = "vault-sealed",
-            severity = "warn",
-            title = "Secret Vault is sealed",
-            detail = "Stacks requiring Tier-2 secrets or unmaterialized tmpfs secrets cannot start until unsealed.",
-            view = "vault",
-            aiPrompt = "The Secret Vault is currently sealed. Explain what is affected and how to safely unseal it."
-        });
-    }
 
     var pendingUsers = (await store.GetUsersAsync(ct)).Count(u => u.Role == UserRole.Pending);
     if (pendingUsers > 0)
@@ -2102,7 +2089,8 @@ system.MapGet("/alerts", async (PortalUptimeMonitor uptimeMonitor, ScheduledBack
 
     var certInfo = certificateManager.GetServerCertificateInfo();
     var daysLeft = (certInfo.NotAfter - DateTimeOffset.UtcNow).TotalDays;
-    if (daysLeft < 14)
+    var certExpiringSoon = daysLeft < 14;
+    if (certExpiringSoon)
     {
         alerts.Add(new
         {
@@ -2115,10 +2103,14 @@ system.MapGet("/alerts", async (PortalUptimeMonitor uptimeMonitor, ScheduledBack
         });
     }
 
-    foreach (var st in await store.GetStacksAsync(ct))
+    var allStacks = await store.GetStacksAsync(ct);
+    var totalStacks = allStacks.Count;
+    var degradedStacks = 0;
+    foreach (var st in allStacks)
     {
         if (st.State == StackState.Degraded || !string.IsNullOrWhiteSpace(st.LastError))
         {
+            degradedStacks++;
             alerts.Add(new
             {
                 id = $"stack-{st.Name}",
@@ -2132,8 +2124,10 @@ system.MapGet("/alerts", async (PortalUptimeMonitor uptimeMonitor, ScheduledBack
         }
     }
 
+    var downApps = 0;
     foreach (var up in uptimeMonitor.GetSummaries().Where(s => !s.Up))
     {
+        downApps++;
         alerts.Add(new
         {
             id = $"uptime-{up.Subdomain}",
@@ -2173,7 +2167,38 @@ system.MapGet("/alerts", async (PortalUptimeMonitor uptimeMonitor, ScheduledBack
         });
     }
 
-    return Results.Json(new { alerts });
+    var suCfg = await selfUpdateSvc.GetConfigAsync(ct);
+    var allHosts = await store.GetDockerHostsAsync(ct);
+    var totalHosts = allHosts.Count(h => h.Enabled);
+    var errorHosts = allHosts.Count(h => h.Enabled && !string.IsNullOrWhiteSpace(h.LastError));
+    var portalApps = (await store.GetPortalAppsAsync(ct)).Count(a => !a.Hidden);
+    var runningContainers = networkTracker.GetTrackedContainerCount();
+
+    var localHostId = await hostCollector.ResolveTargetHostIdAsync(null, ct);
+    var latestHostSample = hostCollector.GetLatest(localHostId);
+    double? hostCpuPercent = latestHostSample?.Cpu is not null ? Math.Round(latestHostSample.Cpu.Total, 1) : null;
+    double? hostMemPercent = latestHostSample?.Mem is not null ? Math.Round(latestHostSample.Mem.UsedPercent, 1) : null;
+    var hostHighLoad = (hostCpuPercent ?? 0) >= 85 || (hostMemPercent ?? 0) >= 85;
+
+    var status = new
+    {
+        vaultSealed = vaultService.IsSealed,
+        updateAvailable = suCfg.UpdateAvailable,
+        totalStacks,
+        degradedStacks,
+        portalApps,
+        downApps,
+        pendingUsers,
+        certExpiringSoon,
+        totalHosts,
+        errorHosts,
+        runningContainers,
+        hostCpuPercent,
+        hostMemPercent,
+        hostHighLoad
+    };
+
+    return Results.Json(new { alerts, status });
 }).RequireAuthorization("eh-admin");
 
 // Aggregate dashboard: overall totals for the selected host, a per-container table, and one

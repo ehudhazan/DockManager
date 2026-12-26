@@ -37,7 +37,9 @@ function outcomeBadgeTone(entry: UpdateHistoryEntry): string {
     return 'bg-red-950/60 text-red-300 border-red-900/60';
   if (entry.outcome === 'updated' || entry.outcome === 'no_update')
     return 'bg-emerald-950/60 text-emerald-300 border-emerald-800/60';
-  if (entry.outcome === 'update_available' || entry.outcome === 'rolled_back')
+  if (entry.outcome === 'update_available')
+    return 'bg-sky-950/60 text-sky-300 border-sky-800/60';
+  if (entry.outcome === 'rolled_back')
     return 'bg-amber-950/60 text-amber-300 border-amber-800/60';
   return 'bg-ink-800/80 text-slate-300 border-ink-700';
 }

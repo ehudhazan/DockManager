@@ -112,6 +112,7 @@ import type {
   StackUpdateCheckResult,
   StackYamlRevision,
   SystemInfo,
+  SystemMenuStatus,
   SystemSettings,
   TarEntryInfo,
   TeamInfo,
@@ -324,6 +325,8 @@ export default function App() {
   const [eventsOpen, setEventsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [systemAlerts, setSystemAlerts] = useState<import('./types').SystemAlertItem[]>([]);
+  const [menuStatus, setMenuStatus] = useState<SystemMenuStatus | null>(null);
+  const [readAlertSigs, setReadAlertSigs] = usePersistentState<string[]>('ehdm.alerts.read', []);
   const [serverDefaults, setServerDefaults] = useState<{ theme?: ThemeMode }>({});
   const { mode: themeMode, setMode: setThemeMode } = useTheme(serverDefaults.theme);
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistentState<boolean>('ehdm.sidebar.collapsed', false);
@@ -415,6 +418,7 @@ export default function App() {
   }, []);
 
   const standalone = typeof window !== 'undefined' && window.matchMedia('(display-mode: standalone)').matches;
+  const [menuPrefs] = usePersistentState<MenuIndicatorPrefs>('ehdm.menu.indicators', DEFAULT_MENU_INDICATOR_PREFS);
 
   const installApp = useCallback(async () => {
     if (installPrompt) {
@@ -574,6 +578,9 @@ export default function App() {
           setSystemAlerts((prev) =>
             prev.length === next.length && JSON.stringify(prev) === JSON.stringify(next) ? prev : next
           );
+          if (r.status) {
+            setMenuStatus((prev) => (JSON.stringify(prev) === JSON.stringify(r.status) ? prev : r.status!));
+          }
         })
         .catch(() => undefined);
     };
@@ -584,6 +591,20 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, [isAdmin]);
+
+  const alertSig = useCallback((a: import('./types').SystemAlertItem) => `${a.id}|${a.title}|${a.detail}`, []);
+  const readAlertSet = useMemo(() => new Set(readAlertSigs), [readAlertSigs]);
+  const unreadAlertCount = useMemo(
+    () => systemAlerts.filter((a) => !readAlertSet.has(alertSig(a))).length,
+    [systemAlerts, readAlertSet, alertSig]
+  );
+  const toggleAlertRead = useCallback((a: import('./types').SystemAlertItem) => {
+    const sig = alertSig(a);
+    setReadAlertSigs((prev) => (prev.includes(sig) ? prev.filter((s) => s !== sig) : [...prev, sig]));
+  }, [alertSig, setReadAlertSigs]);
+  const markAllAlertsRead = useCallback(() => {
+    setReadAlertSigs(systemAlerts.map(alertSig));
+  }, [systemAlerts, alertSig, setReadAlertSigs]);
 
   const openTerminal = useCallback<OpenTerminal>((title, url) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -668,6 +689,7 @@ export default function App() {
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
         onOpenSelfUpdate={() => navigate('updates')}
+        menuStatus={menuStatus}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -685,7 +707,7 @@ export default function App() {
           terminalOpen={terminalOpen}
           onOpenTerminals={() => setTerminalOpen(true)}
           onOpenEvents={() => setEventsOpen(true)}
-          alertCount={systemAlerts.length}
+          alertCount={unreadAlertCount}
           themeMode={themeMode}
           onSetTheme={setThemeMode}
           onOpenAi={() => setAiOpen((o) => !o)}
@@ -867,6 +889,7 @@ export default function App() {
         themeMode={themeMode}
         onSetTheme={setThemeMode}
         onOpenAi={() => setAiOpen(true)}
+        menuStatus={menuStatus}
       />
 
       {commandOpen && (
@@ -971,6 +994,10 @@ export default function App() {
           onClose={() => setEventsOpen(false)}
           notify={notify}
           alerts={systemAlerts}
+          readSignatures={readAlertSet}
+          alertSignature={alertSig}
+          onToggleRead={toggleAlertRead}
+          onMarkAllRead={markAllAlertsRead}
           onNavigate={navigate}
           onAskAi={(prompt) => openAskAi(prompt)}
           onOpenAudit={() => {
@@ -1103,6 +1130,116 @@ function Splash({ message }: { message: string }) {
   );
 }
 
+interface MenuIndicatorPrefs {
+  stateAndIssues: boolean;
+  counters: boolean;
+  liveResources: boolean;
+}
+
+const DEFAULT_MENU_INDICATOR_PREFS: MenuIndicatorPrefs = {
+  stateAndIssues: true,
+  counters: false,
+  liveResources: false
+};
+
+interface NavStateBadge {
+  label: string;
+  tone: 'ok' | 'warn' | 'bad' | 'info' | 'muted';
+  icon?: IconName;
+  title: string;
+}
+
+function getNavStateBadge(
+  key: CanonicalViewKey,
+  status?: SystemMenuStatus | null,
+  prefs: MenuIndicatorPrefs = DEFAULT_MENU_INDICATOR_PREFS
+): NavStateBadge | null {
+  if (!status) return null;
+
+  if (key === 'vault' && prefs.stateAndIssues) {
+    return status.vaultSealed
+      ? { label: 'Sealed', tone: 'warn', icon: 'lock', title: 'Secret Vault is sealed (locked)' }
+      : { label: 'Open', tone: 'ok', icon: 'unlock', title: 'Secret Vault is unsealed' };
+  }
+
+  if (key === 'updates' && prefs.stateAndIssues && status.updateAvailable) {
+    return { label: 'New', tone: 'info', title: 'A newer DockManager version is available' };
+  }
+
+  if (key === 'stacks') {
+    if (prefs.stateAndIssues && status.degradedStacks > 0) {
+      return { label: String(status.degradedStacks), tone: 'bad', title: `${status.degradedStacks} stack(s) need attention` };
+    }
+    if (prefs.counters && typeof status.totalStacks === 'number' && status.totalStacks > 0) {
+      return { label: String(status.totalStacks), tone: 'muted', title: `${status.totalStacks} Compose stack(s)` };
+    }
+  }
+
+  if (key === 'portal') {
+    if (prefs.stateAndIssues && status.downApps > 0) {
+      return { label: String(status.downApps), tone: 'bad', title: `${status.downApps} portal app(s) down` };
+    }
+    if (prefs.counters && typeof status.portalApps === 'number' && status.portalApps > 0) {
+      return { label: String(status.portalApps), tone: 'muted', title: `${status.portalApps} published portal app(s)` };
+    }
+  }
+
+  if (key === 'containers' && prefs.counters && typeof status.runningContainers === 'number') {
+    return { label: String(status.runningContainers), tone: 'muted', title: `${status.runningContainers} running container(s)` };
+  }
+
+  if (key === 'monitor') {
+    const cpu = status.hostCpuPercent;
+    const mem = status.hostMemPercent;
+    const summary = cpu != null && mem != null ? `Host CPU ${cpu.toFixed(0)}% · RAM ${mem.toFixed(0)}%` : 'Host telemetry';
+    if (prefs.stateAndIssues && status.hostHighLoad) {
+      return {
+        label: cpu != null ? `${Math.round(cpu)}%` : 'High',
+        tone: 'warn',
+        title: `High host load — ${summary}`
+      };
+    }
+    if (prefs.liveResources && cpu != null) {
+      return { label: `${Math.round(cpu)}%`, tone: 'muted', title: summary };
+    }
+  }
+
+  if (key === 'hosts') {
+    if (prefs.stateAndIssues && (status.errorHosts ?? 0) > 0) {
+      return { label: '!', tone: 'warn', title: `${status.errorHosts} Docker host(s) reporting an error` };
+    }
+    if (prefs.counters && typeof status.totalHosts === 'number' && status.totalHosts > 0) {
+      return { label: String(status.totalHosts), tone: 'muted', title: `${status.totalHosts} enabled Docker host(s)` };
+    }
+  }
+
+  if (key === 'access' && prefs.stateAndIssues && status.pendingUsers > 0) {
+    return { label: String(status.pendingUsers), tone: 'info', title: `${status.pendingUsers} pending user(s) awaiting approval` };
+  }
+
+  if (key === 'settings' && prefs.stateAndIssues && status.certExpiringSoon) {
+    return { label: 'TLS', tone: 'warn', title: 'TLS certificate expires soon' };
+  }
+
+  return null;
+}
+
+function navBadgeToneClass(tone: NavStateBadge['tone']): string {
+  if (tone === 'bad') return 'border-rose-500/40 bg-rose-500/15 text-rose-300';
+  if (tone === 'warn') return 'border-amber-500/40 bg-amber-500/15 text-amber-300';
+  if (tone === 'ok') return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300';
+  if (tone === 'muted') return 'border-ink-700/80 bg-ink-900/70 text-slate-400';
+  return 'border-sky-500/40 bg-sky-500/15 text-sky-300';
+}
+
+function navDotToneClass(tone: NavStateBadge['tone']): string {
+  if (tone === 'bad') return 'bg-rose-400';
+  if (tone === 'warn') return 'bg-amber-400';
+  if (tone === 'ok') return 'bg-emerald-400';
+  if (tone === 'muted') return 'bg-slate-500';
+  return 'bg-sky-400';
+}
+
 function Sidebar({
   view,
   setView,
@@ -1112,7 +1249,8 @@ function Sidebar({
   appVersion,
   collapsed,
   onToggleCollapse,
-  onOpenSelfUpdate
+  onOpenSelfUpdate,
+  menuStatus
 }: {
   view: CanonicalViewKey;
   setView: (v: CanonicalViewKey) => void;
@@ -1123,7 +1261,9 @@ function Sidebar({
   collapsed: boolean;
   onToggleCollapse: () => void;
   onOpenSelfUpdate: () => void;
+  menuStatus?: SystemMenuStatus | null;
 }) {
+  const [menuPrefs] = usePersistentState<MenuIndicatorPrefs>('ehdm.menu.indicators', DEFAULT_MENU_INDICATOR_PREFS);
   return (
     <aside
       className={classNames(
@@ -1161,23 +1301,43 @@ function Sidebar({
               {!collapsed && (
                 <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">{group}</div>
               )}
-              {items.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setView(item.key)}
-                  aria-current={view === item.key ? 'page' : undefined}
-                  title={collapsed ? item.label : undefined}
-                  className={classNames(
-                    'flex items-center rounded-xl border border-transparent py-2 text-sm transition-all duration-150',
-                    collapsed ? 'justify-center px-2' : 'gap-3 px-3',
-                    view === item.key ? 'dm-nav-active font-medium text-fg-primary' : 'text-fg-muted hover:bg-ink-800/55 hover:text-fg-primary'
-                  )}
-                >
-                  <Icon name={item.icon} className="h-4 w-4 shrink-0" />
-                  {!collapsed && item.label}
-                </button>
-              ))}
+              {items.map((item) => {
+                const badge = getNavStateBadge(item.key, menuStatus, menuPrefs);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setView(item.key)}
+                    aria-current={view === item.key ? 'page' : undefined}
+                    title={collapsed ? (badge ? `${item.label} — ${badge.title}` : item.label) : badge?.title}
+                    className={classNames(
+                      'relative flex items-center rounded-xl border border-transparent py-2 text-sm transition-all duration-150',
+                      collapsed ? 'justify-center px-2' : 'gap-3 px-3',
+                      view === item.key ? 'dm-nav-active font-medium text-fg-primary' : 'text-fg-muted hover:bg-ink-800/55 hover:text-fg-primary'
+                    )}
+                  >
+                    <Icon name={item.icon} className="h-4 w-4 shrink-0" />
+                    {!collapsed && <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>}
+                    {!collapsed && badge && (
+                      <span
+                        className={classNames(
+                          'inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-none',
+                          navBadgeToneClass(badge.tone)
+                        )}
+                      >
+                        {badge.icon && <Icon name={badge.icon} className="h-2.5 w-2.5" />}
+                        {badge.label}
+                      </span>
+                    )}
+                    {collapsed && badge && (
+                      <span
+                        className={classNames('absolute right-1.5 top-1.5 h-2 w-2 rounded-full', navDotToneClass(badge.tone))}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                );
+              })}
             </div>
           );
         })}
@@ -1519,7 +1679,8 @@ function BottomNav({
   appVersion,
   themeMode,
   onSetTheme,
-  onOpenAi
+  onOpenAi,
+  menuStatus
 }: {
   view: CanonicalViewKey;
   setView: (v: CanonicalViewKey) => void;
@@ -1534,6 +1695,7 @@ function BottomNav({
   themeMode: ThemeMode;
   onSetTheme: (m: ThemeMode) => void;
   onOpenAi: () => void;
+  menuStatus?: SystemMenuStatus | null;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const primary = PRIMARY_MOBILE.map((key) => nav.find((item) => item.key === key)).filter(Boolean) as NavItem[];
@@ -1591,6 +1753,7 @@ function BottomNav({
           themeMode={themeMode}
           onSetTheme={onSetTheme}
           onOpenAi={() => { setMoreOpen(false); onOpenAi(); }}
+          menuStatus={menuStatus}
         />
       )}
     </>
@@ -1611,7 +1774,8 @@ function MoreSheet({
   appVersion,
   themeMode,
   onSetTheme,
-  onOpenAi
+  onOpenAi,
+  menuStatus
 }: {
   nav: NavItem[];
   view: CanonicalViewKey;
@@ -1627,8 +1791,10 @@ function MoreSheet({
   themeMode: ThemeMode;
   onSetTheme: (m: ThemeMode) => void;
   onOpenAi: () => void;
+  menuStatus?: SystemMenuStatus | null;
 }) {
   const standalone = typeof window !== 'undefined' && window.matchMedia('(display-mode: standalone)').matches;
+  const [menuPrefs] = usePersistentState<MenuIndicatorPrefs>('ehdm.menu.indicators', DEFAULT_MENU_INDICATOR_PREFS);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   useDialogA11y(sheetRef, onClose);
 
@@ -1682,20 +1848,35 @@ function MoreSheet({
               <div key={group}>
                 <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">{group}</div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  {items.map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => onNavigate(item.key)}
-                      className={classNames(
-                        'flex flex-col items-center gap-1.5 rounded-xl border p-2.5 text-center text-[11px]',
-                        view === item.key ? 'border-accent-soft/50 bg-accent-muted/40 text-fg-primary' : 'border-ink-800 bg-ink-850/60 text-fg-secondary'
-                      )}
-                    >
-                      <Icon name={item.icon} className="h-5 w-5" />
-                      <span className="line-clamp-2 max-w-full leading-tight">{item.label}</span>
-                    </button>
-                  ))}
+                  {items.map((item) => {
+                    const badge = getNavStateBadge(item.key, menuStatus, menuPrefs);
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => onNavigate(item.key)}
+                        className={classNames(
+                          'relative flex flex-col items-center gap-1.5 rounded-xl border p-2.5 text-center text-[11px]',
+                          view === item.key ? 'border-accent-soft/50 bg-accent-muted/40 text-fg-primary' : 'border-ink-800 bg-ink-850/60 text-fg-secondary'
+                        )}
+                      >
+                        {badge && (
+                          <span
+                            className={classNames(
+                              'absolute right-1.5 top-1.5 inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[9px] font-semibold leading-none',
+                              navBadgeToneClass(badge.tone)
+                            )}
+                            title={badge.title}
+                          >
+                            {badge.icon && <Icon name={badge.icon} className="h-2.5 w-2.5" />}
+                            {badge.label}
+                          </span>
+                        )}
+                        <Icon name={item.icon} className="h-5 w-5" />
+                        <span className="line-clamp-2 max-w-full leading-tight">{item.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -9911,6 +10092,7 @@ function ContainerInspector({
   const [cveResult, setCveResult] = useState<CveScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
   const [logTimestamps, setLogTimestamps] = usePersistentState<boolean>('ehdm.logs.timestamps', true);
+  const [menuPrefs, setMenuPrefs] = usePersistentState<MenuIndicatorPrefs>('ehdm.menu.indicators', DEFAULT_MENU_INDICATOR_PREFS);
 
   logsPausedRef.current = logsPaused;
 
@@ -15451,6 +15633,7 @@ function SelfUpdateSection({ notify }: { notify: Notify }) {
         </button>
         {status?.updateAvailable && (
           <ConfirmButton
+            tone="primary"
             icon="downloadCloud"
             label="Update now"
             confirmLabel="Confirm self-update"
@@ -15603,6 +15786,7 @@ function DisplaySettings() {
   const [containerRefresh, setContainerRefresh] = usePersistentState<number>('ehdm.refresh.containers', 5);
   const [stackRefresh, setStackRefresh] = usePersistentState<number>('ehdm.refresh.stacks', 30);
   const [logTimestamps, setLogTimestamps] = usePersistentState<boolean>('ehdm.logs.timestamps', true);
+  const [menuPrefs, setMenuPrefs] = usePersistentState<MenuIndicatorPrefs>('ehdm.menu.indicators', DEFAULT_MENU_INDICATOR_PREFS);
 
   return (
     <Section
@@ -15635,6 +15819,54 @@ function DisplaySettings() {
       <p className="mt-1 text-[11px] text-slate-400">
         Applies to container logs and stack service logs. Turn it off for a cleaner view; you can still toggle it per session.
       </p>
+
+      <div className="mt-5 border-t border-ink-800 pt-4">
+        <div className="text-xs font-semibold uppercase tracking-wide text-slate-300">Sidebar &amp; Menu Indicators</div>
+        <p className="mt-0.5 text-[11px] text-slate-400">
+          Choose what appears on the main menu. Powered by existing in-memory caches with zero extra CPU or Docker load.
+        </p>
+        <div className="mt-3 space-y-2.5">
+          <label className="flex items-start gap-2.5 text-sm">
+            <Toggle
+              checked={menuPrefs.stateAndIssues}
+              onChange={(v) => setMenuPrefs({ ...menuPrefs, stateAndIssues: v })}
+              label="State and issue badges"
+            />
+            <span>
+              <span className="font-medium text-slate-200">State &amp; issue badges</span>
+              <span className="block text-[11px] text-slate-400">
+                Vault Sealed/Open, available App Updates, degraded stacks, down apps, pending users, TLS expiry, host errors &amp; high load.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 text-sm">
+            <Toggle
+              checked={menuPrefs.counters}
+              onChange={(v) => setMenuPrefs({ ...menuPrefs, counters: v })}
+              label="Live item counters"
+            />
+            <span>
+              <span className="font-medium text-slate-200">Live counters</span>
+              <span className="block text-[11px] text-slate-400">
+                Subtle count pills for running Containers, Compose Stacks, published Portal apps, and enabled Hosts.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2.5 text-sm">
+            <Toggle
+              checked={menuPrefs.liveResources}
+              onChange={(v) => setMenuPrefs({ ...menuPrefs, liveResources: v })}
+              label="Live host CPU percentage"
+            />
+            <span>
+              <span className="font-medium text-slate-200">Live host CPU % on Monitor</span>
+              <span className="block text-[11px] text-slate-400">
+                Shows the latest host CPU percentage directly on the Monitor menu item even when load is normal.
+              </span>
+            </span>
+          </label>
+        </div>
+      </div>
     </Section>
   );
 }
@@ -16296,6 +16528,10 @@ function EventsDrawerModal({
   notify,
   onOpenAudit,
   alerts = [],
+  readSignatures,
+  alertSignature,
+  onToggleRead,
+  onMarkAllRead,
   onNavigate,
   onAskAi
 }: {
@@ -16303,10 +16539,21 @@ function EventsDrawerModal({
   notify: Notify;
   onOpenAudit: () => void;
   alerts?: import('./types').SystemAlertItem[];
+  readSignatures?: Set<string>;
+  alertSignature?: (a: import('./types').SystemAlertItem) => string;
+  onToggleRead?: (a: import('./types').SystemAlertItem) => void;
+  onMarkAllRead?: () => void;
   onNavigate?: (view: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
   onAskAi?: (prompt: string) => void;
 }) {
-  const [drawerTab, setDrawerTab] = useState<'alerts' | 'events'>(alerts.length > 0 ? 'alerts' : 'events');
+  const isRead = useCallback(
+    (a: import('./types').SystemAlertItem) => Boolean(readSignatures && alertSignature && readSignatures.has(alertSignature(a))),
+    [readSignatures, alertSignature]
+  );
+  const unreadAlerts = useMemo(() => alerts.filter((a) => !isRead(a)), [alerts, isRead]);
+  const readAlerts = useMemo(() => alerts.filter((a) => isRead(a)), [alerts, isRead]);
+  const [showRead, setShowRead] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'alerts' | 'events'>(unreadAlerts.length > 0 ? 'alerts' : 'events');
   const [events, setEvents] = useState<RecentEventItem[]>([]);
   const [level, setLevel] = useState('');
   const [kind, setKind] = useState('');
@@ -16330,6 +16577,8 @@ function EventsDrawerModal({
     if (drawerTab === 'events') load();
   }, [drawerTab, load]);
 
+  const visibleAlerts = showRead ? alerts : unreadAlerts;
+
   return (
     <Modal title="Alerts & Recent Activity" onClose={onClose} wide>
       <div className="space-y-3">
@@ -16337,60 +16586,112 @@ function EventsDrawerModal({
           value={drawerTab}
           onChange={setDrawerTab}
           tabs={[
-            { key: 'alerts', label: 'Active Alerts', badge: alerts.length > 0 ? alerts.length : undefined, icon: 'alertTriangle' },
+            { key: 'alerts', label: 'Active Alerts', badge: unreadAlerts.length > 0 ? unreadAlerts.length : undefined, icon: 'alertTriangle' },
             { key: 'events', label: 'Recent Events (7d)', icon: 'bell' }
           ]}
         />
 
         {drawerTab === 'alerts' && (
           <div className="space-y-2">
-            {alerts.length === 0 ? (
-              <EmptyState icon="check" title="All clear" hint="No active health, certificate, Vault, backup, or stack alerts." />
-            ) : (
-              alerts.map((al) => (
-                <div
-                  key={al.id}
-                  className={classNames(
-                    'flex flex-wrap items-start justify-between gap-2 rounded-xl border p-3 text-xs',
-                    al.severity === 'bad'
-                      ? 'border-rose-500/35 bg-rose-500/10'
-                      : al.severity === 'warn'
-                        ? 'border-amber-500/35 bg-amber-500/10'
-                        : 'border-sky-500/35 bg-sky-500/10'
+            {(unreadAlerts.length > 0 || readAlerts.length > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1 text-xs">
+                <span className="text-slate-400">
+                  {unreadAlerts.length} unread{readAlerts.length > 0 ? ` · ${readAlerts.length} read` : ''}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {readAlerts.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs"
+                      onClick={() => setShowRead((v) => !v)}
+                    >
+                      <Icon name={showRead ? 'eyeOff' : 'eye'} className="h-3.5 w-3.5" />
+                      {showRead ? 'Hide read' : `Show read (${readAlerts.length})`}
+                    </button>
                   )}
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-semibold text-fg-primary">{al.title}</div>
-                    <div className="text-slate-300">{al.detail}</div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {onNavigate && (
-                      <button
-                        type="button"
-                        className="btn-primary px-2.5 py-1 text-xs"
-                        onClick={() => {
-                          onNavigate(al.view, { tab: al.tab, stack: al.stack });
-                          onClose();
-                        }}
-                      >
-                        Go to fix
-                      </button>
-                    )}
-                    {onAskAi && al.aiPrompt && (
-                      <button
-                        type="button"
-                        className="btn-ghost px-2.5 py-1 text-xs text-accent"
-                        onClick={() => {
-                          onAskAi(al.aiPrompt!);
-                          onClose();
-                        }}
-                      >
-                        <Icon name="sparkles" className="h-3.5 w-3.5" /> Ask AI
-                      </button>
-                    )}
-                  </div>
+                  {unreadAlerts.length > 0 && onMarkAllRead && (
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-xs"
+                      onClick={onMarkAllRead}
+                    >
+                      <Icon name="check" className="h-3.5 w-3.5" /> Mark all read
+                    </button>
+                  )}
                 </div>
-              ))
+              </div>
+            )}
+
+            {visibleAlerts.length === 0 ? (
+              <EmptyState
+                icon="check"
+                title={readAlerts.length > 0 ? 'All alerts marked read' : 'All clear'}
+                hint={
+                  readAlerts.length > 0
+                    ? `${readAlerts.length} dismissed alert(s) hidden. Click "Show read" above to review them.`
+                    : 'No active health, certificate, backup, or stack alerts.'
+                }
+              />
+            ) : (
+              visibleAlerts.map((al) => {
+                const alreadyRead = isRead(al);
+                return (
+                  <div
+                    key={al.id}
+                    className={classNames(
+                      'flex flex-wrap items-start justify-between gap-2 rounded-xl border p-3 text-xs transition-opacity',
+                      alreadyRead && 'opacity-65',
+                      al.severity === 'bad'
+                        ? 'border-rose-500/35 bg-rose-500/10'
+                        : al.severity === 'warn'
+                          ? 'border-amber-500/35 bg-amber-500/10'
+                          : 'border-sky-500/35 bg-sky-500/10'
+                    )}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-semibold text-fg-primary">{al.title}</div>
+                      <div className="text-slate-300">{al.detail}</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {onToggleRead && (
+                        <button
+                          type="button"
+                          className="btn-ghost px-2.5 py-1 text-xs"
+                          onClick={() => onToggleRead(al)}
+                          title={alreadyRead ? 'Mark as unread' : 'Mark as read and clear bell badge'}
+                        >
+                          <Icon name={alreadyRead ? 'rotateCcw' : 'check'} className="h-3.5 w-3.5" />
+                          {alreadyRead ? 'Unread' : 'Mark read'}
+                        </button>
+                      )}
+                      {onNavigate && (
+                        <button
+                          type="button"
+                          className="btn-primary px-2.5 py-1 text-xs"
+                          onClick={() => {
+                            onNavigate(al.view, { tab: al.tab, stack: al.stack });
+                            onClose();
+                          }}
+                        >
+                          Go to fix
+                        </button>
+                      )}
+                      {onAskAi && al.aiPrompt && (
+                        <button
+                          type="button"
+                          className="btn-ghost px-2.5 py-1 text-xs text-accent"
+                          onClick={() => {
+                            onAskAi(al.aiPrompt!);
+                            onClose();
+                          }}
+                        >
+                          <Icon name="sparkles" className="h-3.5 w-3.5" /> Ask AI
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
             )}
           </div>
         )}

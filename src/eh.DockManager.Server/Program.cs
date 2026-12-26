@@ -7281,8 +7281,8 @@ internal static class DashboardAggregator
     private static readonly Dictionary<string, (DateTimeOffset At, Dictionary<string, (long SizeRw, long SizeRootFs)> Sizes)> SizeCache = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<string>> InFlight = new();
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan DfTtl = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan SizeTtl = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DfTtl = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan SizeTtl = TimeSpan.FromSeconds(120);
     // Strictly greater than NetworkMetricsTracker's 30 s cadence so Dashboard reuses warm samples
     // instead of triggering redundant Docker /stats?stream=0 fan-outs.
     private static readonly TimeSpan WarmMetricTtl = TimeSpan.FromSeconds(45);

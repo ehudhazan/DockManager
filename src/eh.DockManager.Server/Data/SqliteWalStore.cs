@@ -42,7 +42,7 @@ public sealed class SqliteWalStore
         var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(ct).ConfigureAwait(false);
         await using var pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;";
+        pragma.CommandText = "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA temp_store = MEMORY;";
         await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         return conn;
     }
@@ -2274,15 +2274,72 @@ public sealed class SqliteWalStore
     public Task PruneEventsOlderThanAsync(DateTimeOffset cutoff, CancellationToken ct = default)
         => ExecAsync("DELETE FROM Events WHERE Timestamp < $c", ct, ("$c", Iso(cutoff)));
 
+    private static readonly Docker.HostCapabilities CompactHistoryCapabilities = new(
+        "Persisted",
+        new Docker.CapabilityField(true), new Docker.CapabilityField(true), new Docker.CapabilityField(true),
+        new Docker.CapabilityField(true), new Docker.CapabilityField(true), new Docker.CapabilityField(false, "n/a"),
+        new Docker.CapabilityField(true), new Docker.CapabilityField(true), new Docker.CapabilityField(false, "n/a"),
+        new Docker.CapabilityField(false, "n/a"));
+
+    private static string SerializeCompactHostSample(Docker.HostMetricsSample sample)
+    {
+        // Strip high-cardinality processes, mounts, identity, verbose capability paths, and Docker veth*
+        // interfaces so persisted time-series rows stay ~80% smaller and avoid SQLite WAL checkpoint I/O spikes.
+        IReadOnlyList<Docker.HostNetworkSample>? compactNet = null;
+        if (sample.Network is { Count: > 0 } net)
+        {
+            var physical = net.Where(n => n.Role == "physical").ToList();
+            compactNet = physical.Count > 0
+                ? physical
+                : net.Where(n => n.Role != "loopback" && n.Role != "veth").ToList();
+        }
+        var compact = sample with
+        {
+            Capabilities = CompactHistoryCapabilities,
+            Processes = null,
+            Mounts = null,
+            Identity = null,
+            Network = compactNet
+        };
+        return System.Text.Json.JsonSerializer.Serialize(compact);
+    }
+
     public Task InsertHostSampleAsync(string table, long hostId, DateTimeOffset ts, Docker.HostMetricsSample sample, CancellationToken ct = default)
     {
         var safeTable = table == "host_samples_1m" ? "host_samples_1m" : "host_samples_10s";
-        // Strip high-cardinality process/mount/identity snapshots when persisting time-series history.
-        var compact = sample with { Processes = null, Mounts = null, Identity = null };
-        var json = System.Text.Json.JsonSerializer.Serialize(compact);
+        var json = SerializeCompactHostSample(sample);
         return ExecAsync(
             $"INSERT OR REPLACE INTO {safeTable}(HostId, Timestamp, Payload) VALUES($h, $ts, $p)",
             ct, ("$h", hostId), ("$ts", Iso(ts)), ("$p", json));
+    }
+
+    public async Task InsertHostSamplesBatchAsync(
+        IReadOnlyList<(string Table, long HostId, DateTimeOffset Ts, Docker.HostMetricsSample Sample)> batch,
+        CancellationToken ct = default)
+    {
+        if (batch.Count == 0) return;
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenAsync(ct).ConfigureAwait(false);
+            await using var tx = conn.BeginTransaction();
+            foreach (var (table, hostId, ts, sample) in batch)
+            {
+                var safeTable = table == "host_samples_1m" ? "host_samples_1m" : "host_samples_10s";
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = $"INSERT OR REPLACE INTO {safeTable}(HostId, Timestamp, Payload) VALUES($h, $ts, $p)";
+                cmd.Parameters.AddWithValue("$h", hostId);
+                cmd.Parameters.AddWithValue("$ts", Iso(ts));
+                cmd.Parameters.AddWithValue("$p", SerializeCompactHostSample(sample));
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
     }
 
     public async Task<List<Docker.HostMetricsSample>> QueryHostSamplesAsync(string table, long hostId, DateTimeOffset since, CancellationToken ct = default)

@@ -2372,9 +2372,9 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
         {controlsOpen && (
           <>
             <div className="flex flex-wrap items-center gap-3">
-              <div className="relative min-w-[14rem] flex-1">
+              <div className="relative w-full sm:min-w-[14rem] sm:flex-1">
                 <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                <input data-search-input className="input pl-9" placeholder="Search apps…" value={query} onChange={(e) => setQuery(e.target.value)} />
+                <input type="search" data-search-input className="input w-full pl-9" placeholder="Search apps…" value={query} onChange={(e) => setQuery(e.target.value)} />
               </div>
               <label className="flex items-center gap-2 text-xs text-slate-400">
                 <input type="checkbox" checked={liveMetrics} onChange={(e) => setLiveMetrics(e.target.checked)} />
@@ -2422,21 +2422,30 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
 
             {allCategoryNames.length > 1 && (
               <div className="flex flex-wrap items-center gap-1.5">
-                {['All', ...allCategoryNames].map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setActiveCategory(cat)}
-                    className={classNames(
-                      'rounded-full border px-3 py-1 text-xs transition-colors',
-                      activeCategory === cat
-                        ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
-                        : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
-                    )}
-                  >
-                    {cat}
-                  </button>
-                ))}
+                {['All', ...allCategoryNames].map((cat) => {
+                  const catCount = cat === 'All'
+                    ? (landing?.apps ?? []).length
+                    : (landing?.apps ?? []).filter((a) => (a.category || 'Apps') === cat).length;
+                  const active = activeCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setActiveCategory(cat)}
+                      className={classNames(
+                        'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors',
+                        active
+                          ? 'border-accent-soft/60 bg-accent-muted/40 text-white'
+                          : 'border-ink-800 bg-ink-900/60 text-slate-400 hover:text-slate-200'
+                      )}
+                    >
+                      <span>{cat}</span>
+                      <span className={classNames('rounded-full px-1.5 text-[10px] tabular-nums', active ? 'bg-accent/30 text-sky-100' : 'bg-ink-800 text-slate-300')}>
+                        {catCount}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </>
@@ -10544,22 +10553,26 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
       setDeployments((deploymentResult.items as Record<string, unknown>[]) ?? []);
       setServices((svcResult.items as Record<string, unknown>[]) ?? []);
       setHttpRoutes((routeResult.items as Record<string, unknown>[]) ?? []);
-      const resLoader = k8sResourceKind === 'statefulsets' ? api.statefulsets(active, namespace)
-        : k8sResourceKind === 'daemonsets' ? api.daemonsets(active, namespace)
-          : k8sResourceKind === 'jobs' ? api.jobs(active, namespace)
-            : k8sResourceKind === 'cronjobs' ? api.cronjobs(active, namespace)
-              : k8sResourceKind === 'configmaps' ? api.configmaps(active, namespace)
-                : k8sResourceKind === 'secrets' ? api.k8sSecrets(active, namespace).then((items) => ({ items }))
-                  : k8sResourceKind === 'ingresses' ? api.ingresses(active, namespace)
-                    : k8sResourceKind === 'nodes' ? api.nodes(active)
-                      : k8sResourceKind === 'pvcs' ? api.pvcs(active, namespace)
-                        : api.k8sEvents(active, namespace);
-      const resData = await resLoader.catch(() => ({ items: [] }));
-      setK8sResources((resData.items as Record<string, unknown>[]) ?? []);
     } catch (error) {
       notify((error as Error).message, 'error');
     }
-  }, [active, namespace, k8sResourceKind, notify]);
+  }, [active, namespace, notify]);
+
+  const loadK8sResources = useCallback(async () => {
+    if (active === null || viewTab !== 'resources') return;
+    const resLoader = k8sResourceKind === 'statefulsets' ? api.statefulsets(active, namespace)
+      : k8sResourceKind === 'daemonsets' ? api.daemonsets(active, namespace)
+        : k8sResourceKind === 'jobs' ? api.jobs(active, namespace)
+          : k8sResourceKind === 'cronjobs' ? api.cronjobs(active, namespace)
+            : k8sResourceKind === 'configmaps' ? api.configmaps(active, namespace)
+              : k8sResourceKind === 'secrets' ? api.k8sSecrets(active, namespace).then((items) => ({ items }))
+                : k8sResourceKind === 'ingresses' ? api.ingresses(active, namespace)
+                  : k8sResourceKind === 'nodes' ? api.nodes(active)
+                    : k8sResourceKind === 'pvcs' ? api.pvcs(active, namespace)
+                      : api.k8sEvents(active, namespace);
+    const resData = await resLoader.catch(() => ({ items: [] }));
+    setK8sResources((resData.items as Record<string, unknown>[]) ?? []);
+  }, [active, namespace, k8sResourceKind, viewTab]);
 
   const k8sPageVisible = usePageVisible();
 
@@ -10571,18 +10584,30 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
     return () => window.clearInterval(timer);
   }, [loadWorkloads, refresh, k8sPageVisible]);
 
+  useEffect(() => {
+    if (!k8sPageVisible || viewTab !== 'resources') return undefined;
+    void loadK8sResources();
+    if (refresh <= 0) return undefined;
+    const timer = window.setInterval(() => { void loadK8sResources(); }, refresh * 1000);
+    return () => window.clearInterval(timer);
+  }, [loadK8sResources, refresh, k8sPageVisible, viewTab]);
+
   // '*' is only a list filter; mutations fall back to 'default' only when an item lacks its own metadata.namespace.
   const workloadNamespace = namespace === '*' ? 'default' : namespace;
-  const q = query.trim().toLowerCase();
-  const matchesQuery = (item: Record<string, unknown>) => {
-    if (!q) return true;
-    const meta = item.metadata as Record<string, unknown> | undefined;
-    return `${String(meta?.name ?? '')} ${String(meta?.namespace ?? '')}`.toLowerCase().includes(q);
-  };
-  const filteredPods = pods.filter(matchesQuery);
-  const filteredDeployments = deployments.filter(matchesQuery);
-  const filteredServices = services.filter(matchesQuery);
-  const filteredRoutes = httpRoutes.filter(matchesQuery);
+  const { filteredPods, filteredDeployments, filteredServices, filteredRoutes } = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const matches = (item: Record<string, unknown>) => {
+      if (!q) return true;
+      const meta = item.metadata as Record<string, unknown> | undefined;
+      return `${String(meta?.name ?? '')} ${String(meta?.namespace ?? '')}`.toLowerCase().includes(q);
+    };
+    return {
+      filteredPods: pods.filter(matches),
+      filteredDeployments: deployments.filter(matches),
+      filteredServices: services.filter(matches),
+      filteredRoutes: httpRoutes.filter(matches)
+    };
+  }, [pods, deployments, services, httpRoutes, query]);
 
   return (
     <div className="space-y-4">
@@ -10644,7 +10669,7 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
       />
       {active !== null && (
         <div className="flex flex-wrap items-center gap-2">
-          <input className="input w-48 text-xs" placeholder="New namespace name" value={newNs} onChange={(e) => setNewNs(e.target.value)} />
+          <input className="input w-full text-xs sm:w-48" placeholder="New namespace name" value={newNs} onChange={(e) => setNewNs(e.target.value)} />
           <button
             type="button"
             className="btn-ghost px-2.5 py-1.5 text-xs"
@@ -11389,15 +11414,26 @@ function ImagesAndRegistriesView({
     }
   };
 
-  const filtered = images.filter((image) => {
-    const labels = image.Labels ? Object.keys(image.Labels).join(' ') : '';
-    const hint = imageHintName(image, containers) ?? '';
-    return `${imageTag(image) ?? ''} ${hint} ${imageShortId(image)} ${image.RepoTags?.join(' ') ?? ''} ${labels}`
-      .toLowerCase()
-      .includes(query.toLowerCase());
-  });
-  const totalBytes = images.reduce((sum, image) => sum + image.Size, 0);
-  const unused = images.filter((image) => usedBy(image) === 0).length;
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return images.filter((image) => {
+      if (!q) return true;
+      const labels = image.Labels ? Object.keys(image.Labels).join(' ') : '';
+      const hint = imageHintName(image, containers) ?? '';
+      return `${imageTag(image) ?? ''} ${hint} ${imageShortId(image)} ${image.RepoTags?.join(' ') ?? ''} ${labels}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [images, containers, query]);
+  const { totalBytes, unused } = useMemo(() => {
+    let bytes = 0;
+    let unusedCount = 0;
+    for (const image of images) {
+      bytes += image.Size;
+      if ((usage.get(image.Id) ?? 0) === 0) unusedCount += 1;
+    }
+    return { totalBytes: bytes, unused: unusedCount };
+  }, [images, usage]);
   const allFilteredSelected = filtered.length > 0 && filtered.every((image) => selected.has(image.Id));
 
   const toggleOne = (id: string) =>
@@ -11466,7 +11502,7 @@ function ImagesAndRegistriesView({
         />
       )}
 
-      <div className="grid sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-3">
         <StatTile label="Local Images" value={String(images.length)} icon="disc" compact />
         <StatTile label="Disk Footprint" value={formatBytes(totalBytes)} icon="hardDrive" tone="ok" compact />
         <StatTile label="Unused (Prunable)" value={String(unused)} icon="trash" tone={unused > 0 ? 'warn' : 'ok'} compact />
@@ -11484,7 +11520,7 @@ function ImagesAndRegistriesView({
           />
           {registries.length > 0 && (
             <select
-              className="input w-44 text-xs"
+              className="input w-full text-xs sm:w-44"
               value={pullRegistryId ?? ''}
               onChange={(e) => setPullRegistryId(e.target.value ? Number(e.target.value) : undefined)}
               aria-label="Registry credentials"
@@ -11524,10 +11560,10 @@ function ImagesAndRegistriesView({
         {pullProgress.length > 0 && <pre className="mt-3 max-h-44 overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-[11px] text-slate-300">{pullProgress.join('\n')}</pre>}
       </Section>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[10rem] flex-1">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+        <div className="relative w-full sm:min-w-[10rem] sm:flex-1">
           <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input data-search-input className="input pl-9" placeholder="Filter by repository, tag, ID or label…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input type="search" data-search-input className="input w-full pl-9" placeholder="Filter by repository, tag, ID or label…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
         <button className="btn-ghost" disabled={unused === 0} onClick={selectAllUnused}>
           <Icon name="check" className="h-4 w-4" /> Select unused ({unused})
@@ -15300,17 +15336,25 @@ function EventsDrawerModal({
   const [events, setEvents] = useState<RecentEventItem[]>([]);
   const [level, setLevel] = useState('');
   const [kind, setKind] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [debouncedKind, setDebouncedKind] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedKind(kind.trim()), 250);
+    return () => window.clearTimeout(t);
+  }, [kind]);
 
   const load = useCallback(() => {
     setLoading(true);
-    api.recentEvents({ limit: 100, level: level || undefined, kind: kind.trim() || undefined })
+    api.recentEvents({ limit: 100, level: level || undefined, kind: debouncedKind || undefined })
       .then((res) => setEvents(res.events))
       .catch((e) => notify((e as Error).message, 'error'))
       .finally(() => setLoading(false));
-  }, [level, kind, notify]);
+  }, [level, debouncedKind, notify]);
 
-  useEffect(load, [load]);
+  useEffect(() => {
+    if (drawerTab === 'events') load();
+  }, [drawerTab, load]);
 
   return (
     <Modal title="Alerts & Recent Activity" onClose={onClose} wide>
@@ -15387,7 +15431,8 @@ function EventsDrawerModal({
             <option value="error">error</option>
           </select>
           <input
-            className="input min-w-[10rem] flex-1"
+            type="search"
+            className="input w-full sm:min-w-[10rem] sm:flex-1"
             placeholder="Filter by kind or action (e.g. container, stack, volume)…"
             value={kind}
             onChange={(e) => setKind(e.target.value)}

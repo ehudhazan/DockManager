@@ -1,5 +1,5 @@
 // File: src/eh.DockManager.Client/src/components/VolumesAndNetworksViews.tsx
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import { Icon } from '../icons';
 import type { DockerContainerSummary, DockerNetworkInfo, DockerVolumeInfo, TarEntryInfo, ViewKey } from '../types';
@@ -81,11 +81,21 @@ export function VolumesView({
     return () => window.clearInterval(timer);
   }, [load, refresh, pageVisible]);
 
-  const filtered = volumes.filter((v) =>
-    `${v.name} ${v.driver} ${v.mountpoint}`.toLowerCase().includes(query.trim().toLowerCase())
+  const filtered = useMemo(
+    () => volumes.filter((v) =>
+      `${v.name} ${v.driver} ${v.mountpoint}`.toLowerCase().includes(query.trim().toLowerCase())
+    ),
+    [volumes, query]
   );
-  const totalBytes = volumes.reduce((sum, v) => sum + (v.sizeBytes > 0 ? v.sizeBytes : 0), 0);
-  const unusedCount = volumes.filter((v) => v.refCount === 0).length;
+  const { totalBytes, unusedCount } = useMemo(() => {
+    let bytes = 0;
+    let unused = 0;
+    for (const v of volumes) {
+      if (v.sizeBytes > 0) bytes += v.sizeBytes;
+      if (v.refCount === 0) unused += 1;
+    }
+    return { totalBytes: bytes, unusedCount: unused };
+  }, [volumes]);
 
   return (
     <div className="space-y-4">
@@ -121,7 +131,7 @@ export function VolumesView({
 
       <RecommendationsBar view="volumes" hostId={activeHost} onNavigate={setView} onAskAi={onAskAi} />
 
-      <div className="grid sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-3">
         <StatTile label="Total Volumes" value={String(volumes.length)} icon="hardDrive" compact />
         <StatTile label="Measured Size" value={formatBytes(totalBytes)} icon="database" tone="ok" compact />
         <StatTile
@@ -563,13 +573,23 @@ export function NetworksView({
     return () => window.clearInterval(timer);
   }, [load, refresh, pageVisible]);
 
-  const filtered = networks.filter((n) =>
-    `${n.Name} ${n.Driver} ${n.Scope} ${n.IPAM?.Config?.[0]?.Subnet ?? ''}`
-      .toLowerCase()
-      .includes(query.trim().toLowerCase())
+  const filtered = useMemo(
+    () => networks.filter((n) =>
+      `${n.Name} ${n.Driver} ${n.Scope} ${n.IPAM?.Config?.[0]?.Subnet ?? ''}`
+        .toLowerCase()
+        .includes(query.trim().toLowerCase())
+    ),
+    [networks, query]
   );
-  const attachedTotal = networks.reduce((sum, n) => sum + Object.keys(n.Containers ?? {}).length, 0);
-  const customCount = networks.filter((n) => !['bridge', 'host', 'none'].includes(n.Name)).length;
+  const { attachedTotal, customCount } = useMemo(() => {
+    let attached = 0;
+    let custom = 0;
+    for (const n of networks) {
+      attached += Object.keys(n.Containers ?? {}).length;
+      if (!['bridge', 'host', 'none'].includes(n.Name)) custom += 1;
+    }
+    return { attachedTotal: attached, customCount: custom };
+  }, [networks]);
 
   return (
     <div className="space-y-4">
@@ -605,7 +625,7 @@ export function NetworksView({
 
       <RecommendationsBar view="networks" hostId={activeHost} onNavigate={setView} onAskAi={onAskAi} />
 
-      <div className="grid sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-3">
         <StatTile label="Total Networks" value={String(networks.length)} icon="network" compact />
         <StatTile label="Custom Networks" value={String(customCount)} icon="layers" tone="ok" compact />
         <StatTile label="Attached Containers" value={String(attachedTotal)} icon="box" compact />

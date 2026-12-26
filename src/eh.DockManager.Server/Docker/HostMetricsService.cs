@@ -2350,6 +2350,8 @@ public sealed class HostMetricsCollector : BackgroundService
     {
         await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
         var lastPrune = DateTimeOffset.UtcNow;
+        var lastDbFlush = DateTimeOffset.UtcNow;
+        var pendingDbBatch = new List<(string Table, long HostId, DateTimeOffset Ts, HostMetricsSample Sample)>(32);
 
         // Best-effort startup sweep for any eh-dockmanager-mstat-* helper containers orphaned
         // by a prior crash, restart, or timeout (runs even when EHDM_HOST_MOUNT_HELPER=false).
@@ -2384,12 +2386,12 @@ public sealed class HostMetricsCollector : BackgroundService
                         if (!_last10s.TryGetValue(id, out var t10) || (now - t10).TotalSeconds >= 10)
                         {
                             _last10s[id] = now;
-                            await _store.InsertHostSampleAsync("host_samples_10s", id, now, sample, stoppingToken).ConfigureAwait(false);
+                            pendingDbBatch.Add(("host_samples_10s", id, now, sample));
                         }
                         if (!_last1m.TryGetValue(id, out var t1m) || (now - t1m).TotalSeconds >= 60)
                         {
                             _last1m[id] = now;
-                            await _store.InsertHostSampleAsync("host_samples_1m", id, now, sample, stoppingToken).ConfigureAwait(false);
+                            pendingDbBatch.Add(("host_samples_1m", id, now, sample));
                         }
 
                         var (_, rules) = await GetAlertRulesAsync(id, stoppingToken).ConfigureAwait(false);
@@ -2410,6 +2412,16 @@ public sealed class HostMetricsCollector : BackgroundService
                     }
                 }
 
+                // Flush buffered 10s/1m samples in ONE batched SQLite transaction every 60 seconds
+                // (short-range queries already merge the 10-minute in-memory ring buffer), eliminating
+                // per-10s disk writes and WAL checkpoint I/O spikes.
+                if (pendingDbBatch.Count > 0 && (DateTimeOffset.UtcNow - lastDbFlush).TotalSeconds >= 60)
+                {
+                    lastDbFlush = DateTimeOffset.UtcNow;
+                    await _store.InsertHostSamplesBatchAsync(pendingDbBatch, stoppingToken).ConfigureAwait(false);
+                    pendingDbBatch.Clear();
+                }
+
                 if ((DateTimeOffset.UtcNow - lastPrune).TotalHours >= 1)
                 {
                     lastPrune = DateTimeOffset.UtcNow;
@@ -2421,6 +2433,12 @@ public sealed class HostMetricsCollector : BackgroundService
 
             try { await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
+        }
+
+        if (pendingDbBatch.Count > 0)
+        {
+            try { await _store.InsertHostSamplesBatchAsync(pendingDbBatch, CancellationToken.None).ConfigureAwait(false); }
+            catch { /* best effort on shutdown */ }
         }
     }
 

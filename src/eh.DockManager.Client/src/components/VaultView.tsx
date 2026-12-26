@@ -549,10 +549,12 @@ export function VaultView({
           {/* Search & Filters */}
           <div className="card space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-0 flex-1 sm:min-w-[220px]">
+              <div className="relative w-full sm:min-w-[220px] sm:flex-1">
                 <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                 <input
-                  className="input pl-8 text-xs"
+                  type="search"
+                  data-search-input
+                  className="input w-full pl-8 text-xs"
                   placeholder="Search secrets by name, stack, container, tag…"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}

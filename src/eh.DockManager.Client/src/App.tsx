@@ -327,6 +327,7 @@ export default function App() {
   const [systemAlerts, setSystemAlerts] = useState<import('./types').SystemAlertItem[]>([]);
   const [menuStatus, setMenuStatus] = useState<SystemMenuStatus | null>(null);
   const [readAlertSigs, setReadAlertSigs] = usePersistentState<string[]>('ehdm.alerts.read', []);
+  const [devicePush] = usePersistentState<DevicePushPrefs>('ehdm.push.device', DEFAULT_DEVICE_PUSH_PREFS);
   const [serverDefaults, setServerDefaults] = useState<{ theme?: ThemeMode }>({});
   const { mode: themeMode, setMode: setThemeMode } = useTheme(serverDefaults.theme);
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistentState<boolean>('ehdm.sidebar.collapsed', false);
@@ -605,6 +606,34 @@ export default function App() {
   const markAllAlertsRead = useCallback(() => {
     setReadAlertSigs(systemAlerts.map(alertSig));
   }, [systemAlerts, alertSig, setReadAlertSigs]);
+
+  useEffect(() => {
+    if (!isAdmin || !devicePush.enabled) return undefined;
+    if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
+      return undefined;
+    }
+    const allowed = new Set(devicePush.events);
+    const es = new EventSource('/api/events/stream', { withCredentials: true });
+    const onPush = (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as { eventType?: string; title?: string; message?: string };
+        if (!data.eventType || !allowed.has(data.eventType)) return;
+        if (devicePush.onlyWhenHidden && typeof document !== 'undefined' && !document.hidden) return;
+        void showBrowserPushNotification(
+          data.title || 'eh.DockManager',
+          data.message || data.eventType,
+          data.eventType
+        );
+      } catch {
+        /* ignore malformed push payload */
+      }
+    };
+    es.addEventListener('push', onPush as EventListener);
+    return () => {
+      es.removeEventListener('push', onPush as EventListener);
+      es.close();
+    };
+  }, [isAdmin, devicePush.enabled, devicePush.events, devicePush.onlyWhenHidden]);
 
   const openTerminal = useCallback<OpenTerminal>((title, url) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -13141,6 +13170,228 @@ function maskWebhookEndpoint(hook: WebhookInfo): string {
   }
 }
 
+interface DevicePushPrefs {
+  enabled: boolean;
+  events: string[];
+  onlyWhenHidden: boolean;
+}
+
+const DEFAULT_DEVICE_PUSH_PREFS: DevicePushPrefs = {
+  enabled: false,
+  events: [...RECOMMENDED_NOTIFICATION_EVENTS],
+  onlyWhenHidden: false
+};
+
+async function showBrowserPushNotification(title: string, body: string, tag?: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
+    return false;
+  }
+  const options: NotificationOptions = {
+    body,
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    tag: tag || 'ehdm-push'
+  };
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.showNotification) {
+        await reg.showNotification(title, options);
+        return true;
+      }
+    }
+  } catch {
+    /* fall back to Window Notification */
+  }
+  try {
+    new Notification(title, options);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function DevicePushCard({ notify }: { notify: Notify }) {
+  const supported = typeof window !== 'undefined' && 'Notification' in window;
+  const [permission, setPermission] = useState<NotificationPermission>(
+    supported ? Notification.permission : 'denied'
+  );
+  const [prefs, setPrefs] = usePersistentState<DevicePushPrefs>('ehdm.push.device', DEFAULT_DEVICE_PUSH_PREFS);
+  const [testing, setTesting] = useState(false);
+
+  const selectedSet = useMemo(() => new Set(prefs.events), [prefs.events]);
+  const isActive = supported && prefs.enabled && permission === 'granted';
+
+  const handleToggle = async (next: boolean) => {
+    if (!supported) {
+      notify('This browser does not support native push notifications.', 'error');
+      return;
+    }
+    if (!next) {
+      setPrefs({ ...prefs, enabled: false });
+      notify('App push notifications paused on this device', 'info');
+      return;
+    }
+    let perm = Notification.permission;
+    if (perm === 'default') {
+      try {
+        perm = await Notification.requestPermission();
+      } catch {
+        perm = 'denied';
+      }
+    }
+    setPermission(perm);
+    if (perm !== 'granted') {
+      setPrefs({ ...prefs, enabled: false });
+      notify('Browser blocked notifications — allow notifications for this site in browser settings.', 'error');
+      return;
+    }
+    setPrefs({ ...prefs, enabled: true });
+    notify('App push notifications enabled on this device!', 'success');
+  };
+
+  const handleTest = async () => {
+    if (!supported) return;
+    let perm = Notification.permission;
+    if (perm === 'default') {
+      perm = await Notification.requestPermission();
+      setPermission(perm);
+    }
+    if (perm !== 'granted') {
+      notify('Please allow notifications in your browser first.', 'error');
+      return;
+    }
+    setTesting(true);
+    try {
+      const ok = await showBrowserPushNotification(
+        'eh.DockManager Test Push',
+        'App push notifications are working on this device.',
+        'ehdm-test'
+      );
+      if (ok) notify('Test push notification sent to this device', 'success');
+      else notify('Could not display browser notification — check OS Do Not Disturb / site permissions.', 'error');
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const toggleEvent = (eventId: string) => {
+    const next = new Set(prefs.events);
+    if (next.has(eventId)) next.delete(eventId);
+    else next.add(eventId);
+    setPrefs({ ...prefs, events: [...next] });
+  };
+
+  return (
+    <Section
+      title="This Device — App Push Notifications"
+      info="Native OS, desktop, and installed PWA notifications directly from DockManager — no Telegram bot or external server needed."
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={classNames(
+              'badge border text-[11px]',
+              isActive
+                ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                : permission === 'denied' && supported
+                  ? 'border-rose-500/35 bg-rose-500/15 text-rose-300'
+                  : 'border-ink-700 bg-ink-800 text-slate-300'
+            )}
+          >
+            {!supported
+              ? 'Not supported'
+              : permission === 'denied'
+                ? 'Blocked in browser'
+                : isActive
+                  ? 'Active on this device'
+                  : 'Off'}
+          </span>
+          <button
+            type="button"
+            className="btn-ghost px-2.5 py-1 text-xs"
+            disabled={!supported || testing}
+            onClick={() => void handleTest()}
+          >
+            <Icon name="send" className="h-3.5 w-3.5" /> {testing ? 'Sending…' : 'Test push'}
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-ink-800 bg-ink-900/50 p-3">
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+            <Toggle checked={isActive} onChange={(v) => void handleToggle(v)} label="Enable app push notifications on this device" />
+            <span>
+              <span className="font-semibold text-slate-100">Enable push notifications on this device</span>
+              <span className="block text-[11px] text-slate-400">
+                Works in this browser and installed PWA while open or in the background. For alerts when the browser is closed, add Telegram or ntfy below.
+              </span>
+            </span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+            <Toggle
+              checked={prefs.onlyWhenHidden}
+              onChange={(v) => setPrefs({ ...prefs, onlyWhenHidden: v })}
+              label="Only notify in background"
+            />
+            <span>Only when tab is in background</span>
+          </label>
+        </div>
+
+        {permission === 'denied' && supported && (
+          <Callout tone="warn" title="Notifications blocked by browser">
+            Click the lock/site-settings icon next to the URL bar, set Notifications to <strong>Allow</strong>, and reload this page.
+          </Callout>
+        )}
+
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">Events pushed to this device</span>
+              <span className="badge border border-ink-700 bg-ink-800 text-[11px] text-slate-200">
+                {selectedSet.size} / {ALL_NOTIFICATION_EVENTS.length}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setPrefs({ ...prefs, events: [...RECOMMENDED_NOTIFICATION_EVENTS] })}>
+                Recommended
+              </button>
+              <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setPrefs({ ...prefs, events: [...ALL_NOTIFICATION_EVENTS] })}>
+                Select all
+              </button>
+              <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setPrefs({ ...prefs, events: [] })}>
+                Clear
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {NOTIFICATION_EVENT_GROUPS.flatMap((g) => g.events).map((ev) => {
+              const checked = selectedSet.has(ev.id);
+              return (
+                <button
+                  key={ev.id}
+                  type="button"
+                  onClick={() => toggleEvent(ev.id)}
+                  title={ev.desc}
+                  className={classNames(
+                    'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition-colors',
+                    checked
+                      ? 'border-accent-soft/60 bg-accent-soft/15 text-slate-100'
+                      : 'border-ink-800 bg-ink-950/40 text-slate-400 hover:border-ink-700 hover:text-slate-200'
+                  )}
+                >
+                  {checked && <Icon name="check" className="h-3 w-3 text-accent-soft" />}
+                  <span>{ev.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
 function WebhookManager({ webhooks, reload, notify }: { webhooks: WebhookInfo[]; reload: () => void; notify: Notify }) {
   const emptyDraft = {
     id: 0,
@@ -13277,8 +13528,10 @@ function WebhookManager({ webhooks, reload, notify }: { webhooks: WebhookInfo[];
 
   return (
     <div className="space-y-4">
+      <DevicePushCard notify={notify} />
+
       <Section
-        title="Active Notification Channels"
+        title="External Notification Channels (Telegram, ntfy, Gotify, Discord, Slack)"
         info="Configure Telegram, ntfy, Gotify, Discord, Slack, or Generic HMAC webhooks to receive instant push notifications for DockManager events."
       >
         <div className="space-y-2.5">

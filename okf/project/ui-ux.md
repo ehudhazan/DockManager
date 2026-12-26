@@ -4,7 +4,7 @@ title: UI & UX conventions
 description: The design system, navigation model, and mobile behaviour of the eh.DockManager React client, including the icon set, info tooltips, clickable surfaces, and role-based views.
 tags: [ui, ux, frontend, react, design-system, mobile]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-26T10:50:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-26T11:02:00Z }
 sources:
   - id: client-src
     resource: ../../src/eh.DockManager.Client/src
@@ -185,7 +185,7 @@ mobile. This concept records the conventions so later changes stay consistent.[^
   tips describing the SP entity id and the IdP metadata URL.
 * **Passkey guidance.** The Passkeys section carries a callout explaining that browsers refuse
   WebAuthn on a certificate-error origin and pointing at the `ca.crt` download.
-* **Settings, Push Notifications & App Updates.** Settings (`#settings`) organizes **General & TLS**, **Notifications** (`?tab=webhooks`, with guided provider cards for Telegram Bot Token + Chat ID, ntfy, Gotify, Discord, Slack, and Generic HMAC, an 18-event categorized checklist with `Recommended`/`Select all`/`Clear` presets, and Edit/Enable/Pause/Test/Delete controls; `HostsView` links there from its header CTA), **Backup & Restore**, and **Display & System** under tabs. The Settings General & TLS section lists concise per-platform steps for trusting `ca.crt` (Windows / macOS / Linux / iOS / Android), warns to browse by hostname not IP, and configures **Let's Encrypt** automatic HTTPS — see [Let's Encrypt (ACME v2)](/project/lets-encrypt.md). App version checking, `KeepRollbackImages` (0–10, default 2), 1-click **Rollback**, step-up-guarded **Update now**, exact timestamps (`UpdateTimeline`), and daily/weekly/interval auto-update schedules live on **Activity & Updates → App Updates** (`#audit?tab=self-update`, legacy `#updates` alias), alongside the live GitHub-synced **Changelog** tab (`#audit?tab=changelog`).
+* **Settings, Push Notifications & App Updates.** Settings (`#settings`) organizes **General & TLS**, **Notifications** (`?tab=webhooks`, featuring **This Device — App Push Notifications** with 1-click browser/PWA `Notification` permission, `sw.js` `notificationclick` focus handler, SSE `push` stream delivery from `WebhookNotifier`, **Test push**, background-only toggle, and 18-event picker, PLUS external provider cards for Telegram Bot Token + Chat ID, ntfy, Gotify, Discord, Slack, and Generic HMAC with an 18-event categorized checklist and Edit/Enable/Pause/Test/Delete controls; `HostsView` links there from its header CTA), **Backup & Restore**, and **Display & System** under tabs. The Settings General & TLS section lists concise per-platform steps for trusting `ca.crt` (Windows / macOS / Linux / iOS / Android), warns to browse by hostname not IP, and configures **Let's Encrypt** automatic HTTPS — see [Let's Encrypt (ACME v2)](/project/lets-encrypt.md). App version checking, `KeepRollbackImages` (0–10, default 2), 1-click **Rollback**, step-up-guarded **Update now**, exact timestamps (`UpdateTimeline`), and daily/weekly/interval auto-update schedules live on the dedicated **Updates** page (`#updates`), alongside the live GitHub-synced **Changelog** tab (`#updates?tab=changelog`).
 * **Installable app (PWA).** `public/manifest.webmanifest` (name, `standalone`, **raster PNG icons**
   at 192/512 plus maskable variants and an SVG extra), a pass-through `public/sw.js` registered from
   `main.tsx`, a PNG `apple-touch-icon`, and the `apple-*` meta tags make the client installable. A

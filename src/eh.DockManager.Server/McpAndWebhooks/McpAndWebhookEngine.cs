@@ -4695,9 +4695,12 @@ public sealed class McpServer
     }
 }
 
+public sealed record AppPushEvent(long Seq, string EventType, string Title, string Message, DateTimeOffset Timestamp);
+
 /// <summary>
 /// Fan-out notifier with native payload formats for Discord, Telegram, Slack, Ntfy, Gotify and a
-/// generic HMAC-SHA256 webhook (<c>X-Hub-Signature-256</c>).
+/// generic HMAC-SHA256 webhook (<c>X-Hub-Signature-256</c>), plus an in-memory ring for live
+/// browser / PWA push notifications over SSE.
 /// </summary>
 public sealed class WebhookNotifier : IEventNotifier
 {
@@ -4705,6 +4708,33 @@ public sealed class WebhookNotifier : IEventNotifier
     private readonly IHttpClientFactory _http;
     private readonly CryptoVault _vault;
     private readonly ILogger<WebhookNotifier> _log;
+    private readonly object _pushLock = new();
+    private readonly Queue<AppPushEvent> _recentPushes = new();
+    private long _pushSeq;
+
+    public long LatestSeq { get { lock (_pushLock) return _pushSeq; } }
+
+    public IReadOnlyList<AppPushEvent> GetEventsSince(long afterSeq)
+    {
+        lock (_pushLock)
+        {
+            if (_recentPushes.Count == 0 || _pushSeq <= afterSeq) return Array.Empty<AppPushEvent>();
+            var list = new List<AppPushEvent>();
+            foreach (var ev in _recentPushes)
+                if (ev.Seq > afterSeq) list.Add(ev);
+            return list;
+        }
+    }
+
+    private void RecordAppPush(string eventType, string title, string message)
+    {
+        lock (_pushLock)
+        {
+            var seq = ++_pushSeq;
+            _recentPushes.Enqueue(new AppPushEvent(seq, eventType, title, message, DateTimeOffset.UtcNow));
+            while (_recentPushes.Count > 50) _recentPushes.Dequeue();
+        }
+    }
 
     public WebhookNotifier(SqliteWalStore store, IHttpClientFactory http, CryptoVault vault, ILogger<WebhookNotifier> log)
     {
@@ -4720,6 +4750,8 @@ public sealed class WebhookNotifier : IEventNotifier
     public async Task NotifyAsync(string eventType, string title, string message, object? payload,
         CancellationToken ct = default)
     {
+        RecordAppPush(eventType, title, message);
+
         var webhooks = await _store.GetWebhooksAsync(ct).ConfigureAwait(false);
         var targets = webhooks.Where(w => w.Enabled && EventMatches(w.Events, eventType)).ToList();
         if (targets.Count == 0) return;

@@ -245,10 +245,11 @@ docker run -d --name ehdm-agent --restart unless-stopped \
 
 ---
 
-## 🔔 Push Notifications (Telegram, ntfy, Discord, Slack)
+## 🔔 Push Notifications (This Device, Telegram, ntfy, Discord, Slack)
 
 Open **Settings → Notifications** (`#settings?tab=webhooks`) to configure push alerts in under a minute:
 
+- **This Device — Browser & PWA Push (1-click, zero setup):** Enable native OS/desktop/PWA push notifications directly on your current device with a 1-click toggle, **Test push**, background-only option, and selectable event chips — no Telegram bot or external server needed.
 - **Telegram (guided setup):**
   1. Message `@BotFather` on Telegram, run `/newbot`, and copy your **Bot Token**.
   2. Open your new bot and tap **Start**, then get your numeric **Chat ID** from `@userinfobot` (or a `-100...` group ID).

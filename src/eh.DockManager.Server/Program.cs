@@ -6554,10 +6554,10 @@ webhooks.MapPost("/{id:long}/test", async (long id, HttpContext ctx, Cancellatio
 });
 
 // ── Live provenance event feed (SSE) & recent ring ───────────────────────────
-app.MapGet("/api/events/stream", (HttpContext ctx, HostMetricsCollector hostCollector, CancellationToken ct) =>
+app.MapGet("/api/events/stream", (HttpContext ctx, HostMetricsCollector hostCollector, WebhookNotifier pushNotifier, CancellationToken ct) =>
 {
     long? hostMetricsId = long.TryParse(ctx.Request.Query["hostId"].FirstOrDefault(), out var hid) ? hid : null;
-    return TypedResults.ServerSentEvents(StreamingEndpoints.AuditAndHostEventsAsync(store, hostCollector, hostMetricsId, ct));
+    return TypedResults.ServerSentEvents(StreamingEndpoints.AuditAndHostEventsAsync(store, hostCollector, hostMetricsId, pushNotifier, ct));
 }).RequireAuthorization("eh-admin");
 
 app.MapGet("/api/events/recent", async (HttpContext ctx, EventRingBuffer ring, CancellationToken ct) =>
@@ -7346,12 +7346,13 @@ internal static class StreamingEndpoints
     }
 
     public static async IAsyncEnumerable<System.Net.ServerSentEvents.SseItem<string>> AuditAndHostEventsAsync(
-        SqliteWalStore store, HostMetricsCollector hostCollector, long? hostMetricsId,
+        SqliteWalStore store, HostMetricsCollector hostCollector, long? hostMetricsId, WebhookNotifier? pushNotifier,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         long lastId = 0;
         var initial = await store.GetAuditLogsAsync(1, ct).ConfigureAwait(false);
         if (initial.Count > 0) lastId = initial[0].Id;
+        long lastPushSeq = pushNotifier?.LatestSeq ?? 0;
 
         while (!ct.IsCancellationRequested)
         {
@@ -7380,6 +7381,22 @@ internal static class StreamingEndpoints
                     severity = enriched.Severity
                 }, Json);
                 yield return new System.Net.ServerSentEvents.SseItem<string>(payload);
+            }
+
+            if (pushNotifier is not null)
+            {
+                foreach (var push in pushNotifier.GetEventsSince(lastPushSeq))
+                {
+                    lastPushSeq = Math.Max(lastPushSeq, push.Seq);
+                    var pushJson = JsonSerializer.Serialize(new
+                    {
+                        eventType = push.EventType,
+                        title = push.Title,
+                        message = push.Message,
+                        timestamp = push.Timestamp
+                    }, Json);
+                    yield return new System.Net.ServerSentEvents.SseItem<string>(pushJson, "push");
+                }
             }
 
             if (hostMetricsId.HasValue)

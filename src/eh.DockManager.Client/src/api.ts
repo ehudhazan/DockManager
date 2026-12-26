@@ -24,6 +24,7 @@ import type {
   DockerImageSummary,
   DockerNetworkInfo,
   DockerVolumeInfo,
+  GitHubChangelogResponse,
   HostAlertRules,
   HostCapabilities,
   HostHistoryPoint,
@@ -258,6 +259,8 @@ export const api = {
 
   // ── System ──────────────────────────────────────────────────────────────
   systemInfo: () => get<SystemInfo>('/api/system/info'),
+  changelog: (refresh = false) =>
+    get<GitHubChangelogResponse>(`/api/system/changelog${refresh ? '?refresh=true' : ''}`),
   systemAlerts: () => get<{ alerts: SystemAlertItem[] }>('/api/system/alerts'),
   health: () => get<HealthInfo>('/api/system/health'),
   network: (hostId?: number) => get<NetworkSummary>(`/api/system/network${hostId ? `?hostId=${hostId}` : ''}`),

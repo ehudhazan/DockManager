@@ -1,390 +1,350 @@
+<div align="center">
+
 # eh.DockManager
 
-> **The hardened home-server & enterprise container/cluster control plane.**
-> A port-443 reverse proxy and app portal, multi-host Docker and multi-cluster Kubernetes
-> manager, health-guarded Compose auto-updater, and a built-in MCP server for agents —
-> shipped as one trimmed, single-file .NET 11 binary behind a distroless, read-only,
-> non-root container.
+**One lightweight container that replaces your reverse proxy, app portal, Docker/Kubernetes manager, auto-updater, secret vault, host monitor, CVE scanner, backup cron, and SSO proxy.**
 
-`eh.DockManager` puts every app on your network behind `https://<name>.<your-domain>`, presents
-them on a categorised landing portal, and gives you one place to run containers, Compose stacks
-and Kubernetes workloads. Every managed resource is stamped with its provenance, so a change
-made by the Web UI, the CLI, the auto-updater or an MCP agent looks and behaves the same.
+[![Docker Image](https://img.shields.io/docker/v/ehudhazan/dockmanager?sort=semver&label=Docker%20Hub&logo=docker&color=0ea5e9)](https://hub.docker.com/r/ehudhazan/dockmanager)
+[![Docker Pulls](https://img.shields.io/docker/pulls/ehudhazan/dockmanager?logo=docker&color=6366f1)](https://hub.docker.com/r/ehudhazan/dockmanager)
+[![.NET 11](https://img.shields.io/badge/.NET-11-512bd4?logo=dotnet)](https://dotnet.microsoft.com/)
+[![React 19](https://img.shields.io/badge/React-19-0ea5e9?logo=react)](https://react.dev/)
+[![MCP Tools](https://img.shields.io/badge/MCP_Tools-159-10b981)](https://modelcontextprotocol.io/)
+[![App Catalog](https://img.shields.io/badge/App_Templates-60-38bdf8)](#-ready-to-use-samples)
 
----
+[**Get Started in 60s**](#-get-started-in-60-seconds) · [**What's Built In**](#-whats-already-built-in-no-extra-containers-needed) · [**Copy-Paste Samples**](#-ready-to-use-samples) · [**Push Notifications**](#-push-notifications-telegram-ntfy-discord-slack) · [**AI & MCP**](#-ai-assistant--mcp-server-159-tools) · [**Docs**](#%EF%B8%8F-configuration--reference)
 
-## Table of contents
+<br/>
 
-- [Features](#features)
-- [Architecture](#architecture)
-- [Quick start](#quick-start)
-- [Configuration](#configuration)
-- [HTTPS & certificate trust](#https--certificate-trust)
-- [Authentication](#authentication)
-- [MCP server](#mcp-server)
-- [Development](#development)
-- [Building & publishing](#building--publishing)
-- [Project layout](#project-layout)
-- [Documentation](#documentation)
-- [License](#license)
+<img src="docs/images/hero-banner.svg" alt="eh.DockManager Desktop & Mobile Control Plane" width="100%"/>
+
+</div>
 
 ---
 
-## Features
+## ⚡ Get Started in 60 Seconds
 
-### Reverse proxy & app portal
-- **Port 443 entry point** for every app, with dynamic `Yarp.ReverseProxy` routes updated in
-  memory (no restarts) from Docker `/events` and Kubernetes watches.
-- **Auto-discovery** from container ports and `eh.portal.*` labels (`enable`, `subdomain`,
-  `name`, `icon`, `category`, `port`, `auth=public|sso|admin`, `autoscale=idle-15m`).
-- **Landing portal** of categorised app cards with search, live status, CPU/RAM sparklines, and
-  full in-place editing — hide, reorder, add manual external links, or bulk-add discovered apps.
-- **Scale-to-zero & Wake-on-LAN**: idle containers are stopped and woken (Docker start or an
-  IEEE 802.3 magic packet) while the request is held until the app is ready.
+### Option 1 — Docker Compose (Recommended)
 
-### Docker & Kubernetes
-- **Pure Unix-socket + mTLS Docker client** — local `/var/run/docker.sock`, or remote hosts over
-  mutually authenticated TLS. Single-binary **`--agent`** mode turns a remote host into an mTLS
-  endpoint.
-- **Multi-cluster Kubernetes** — import `kubeconfig` or raw token/certs, then manage pods,
-  deployments, services, ingresses/Gateway API `HTTPRoutes`, pod logs and pod exec.
-- **Container file browser** over `/containers/{id}/archive` (works on stopped and distroless
-  containers), and an **agentless CVE scanner** that reads the package database and queries
-  [OSV.dev](https://osv.dev).
-- **3-way converter**: `docker run` ↔ `docker-compose.yml` ↔ Kubernetes manifests.
-
-### Compose stacks & auto-update
-- Compose files stored as **real files on disk** (`/data/stacks/{name}/compose.yaml` + `.env`),
-  so manual `docker compose` CLI use stays fully compatible.
-- Secrets referenced as `${VAULT:NAME}` are encrypted at rest (AES-GCM) and injected in memory.
-- **Per-stack auto-updater** with a 25-second health guard and automatic rollback on crash or
-  unhealthy state, plus optional old-image pruning.
-- A **schema-aware YAML editor** with keyboard completions and line-accurate validation.
-
-### Security & operations
-- Five authentication methods, a built-in PKI with hot-swapped certificates, and optional
-  **Let's Encrypt (ACME v2)** for a publicly trusted certificate.
-- A 24-hour in-memory **network metrics** history (rates, 1h/24h totals, drops, errors, TCP
-  connection resets) and a dashboard that fans the per-container stats out cheaply.
-- **Multi-provider webhooks** (Discord, Telegram, Slack, Ntfy, Gotify, generic HMAC-SHA256).
-- **MCP server** at `/mcp` with scoped bearer keys and a 60-tool surface.
-- **Installable PWA** client with a command palette, mobile touch terminal bar and role-aware views.
-
----
-
-## Architecture
-
-| Layer | Technology |
-|-------|------------|
-| Server | **.NET 11** (`net11.0`) — trimmed, ReadyToRun composite, single-file, dynamic PGO, invariant globalization |
-| Client | **React 19 + TypeScript + Vite + Tailwind CSS** |
-| Proxy | `Yarp.ReverseProxy` 2.3.0 (dynamic `IProxyConfigProvider`) |
-| Persistence | **SQLite** (WAL) at `/data/dockmanager.db` via `Microsoft.Data.Sqlite` |
-| YAML | `YamlDotNet` 16.3.0 |
-| Auth | `Fido2.AspNet` 4.3.2, `Microsoft.AspNetCore.Authentication.OpenIdConnect`, `ITfoxtec.Identity.Saml2` 4.21.0 |
-| Kubernetes | `KubernetesClient` 18.0.13+ |
-| Container | Distroless, non-root (`uid 64198`), read-only rootfs, all capabilities dropped |
-
-The dependency set is a **closed, audited allowlist** — see
-[`PROMPT.md`](PROMPT.md) §1 and [`okf/project/stack-constraints.md`](okf/project/stack-constraints.md).
-`Docker.DotNet`, `Sustainsys.Saml2`, `Newtonsoft.Json` and third-party TOTP packages are banned;
-the TOTP implementation, the QR encoder and the ACME client are all vendored in-tree.
-
-**Listen ports**
-
-| Port | Purpose |
-|------|---------|
-| `80` | HTTP → HTTPS redirect |
-| `443` | Public/LAN app portal, reverse proxy, admin UI (TLS 1.2/1.3, HSTS) |
-| `8443` | Admin and mTLS API port |
-| `2376` | `--agent` mode: mTLS client-cert-validated Docker endpoint |
-
----
-
-## Quick start
-
-### Prerequisites
-- Docker Engine with the Compose plugin
-- A Linux host with `/var/run/docker.sock`
-- Ports `80`, `443` and `8443` free
-
-### 1. Prepare the host
-
-The image is distroless and runs as uid/gid **`64198`**. Docker creates a missing bind-mount
-directory as `root:root`, so the container cannot write `/data` unless you pre-create it:
+1. **Create a folder and prepare `./data` (runs as non-root UID `64198`):**
 
 ```bash
-git clone https://github.com/ehudhazan/eh.DockManager.git
-cd eh.DockManager
-
-mkdir -p data
+mkdir -p dockmanager/data && cd dockmanager
 sudo chown -R 64198:64198 data
+echo "DOCKER_GID=$(getent group docker | cut -d: -f3)" > .env
 ```
 
-### 2. Configure the environment
+2. **Save this `docker-compose.yml`:**
 
-```bash
-cp .env.example .env
+```yaml
+name: eh-dockmanager
+
+services:
+  eh-dockmanager:
+    image: ehudhazan/dockmanager:latest
+    container_name: eh-dockmanager
+    restart: unless-stopped
+    ports:
+      - "80:80"                                 # HTTP → HTTPS redirect & ACME HTTP-01
+      - "443:443"                               # App Portal, Reverse Proxy & Web UI
+      - "8443:8443"                             # Dedicated Admin & mTLS API
+      - "${EHDM_VAULT_PORT:-8444}:8444"         # Secret Vault Tier-2 mTLS pull API
+    volumes:
+      # Optional RAM tmpfs for Vault Tier-1 /run/secrets mounts (falls back to ./data/.run-secrets)
+      - ${EHDM_SECRETS_DIR:-/run/ehdm-secrets}:${EHDM_SECRETS_DIR:-/run/ehdm-secrets}:rw
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./data:/data
+      # Optional read-only host root for full Host Monitor telemetry (remove to opt out)
+      - type: bind
+        source: /
+        target: /host
+        read_only: true
+    group_add:
+      - "${DOCKER_GID:-999}"
+    environment:
+      EHDM_DATA_DIR: /data
+      EHDM_DOCKER_SOCKET: /var/run/docker.sock
+      EHDM_HOST_ROOT: /host
+      EHDM_PORTAL_DOMAIN: ${EHDM_PORTAL_DOMAIN:-dock.lan}
+      EHDM_LAN_IP: ${EHDM_LAN_IP:-}
+      EHDM_VAULT_PORT: ${EHDM_VAULT_PORT:-8444}
+      EHDM_SECRETS_DIR: ${EHDM_SECRETS_DIR:-/run/ehdm-secrets}
+      TZ: ${TZ:-UTC}
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fk https://127.0.0.1:443/api/system/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 ```
 
-Set at least `DOCKER_GID` to the host's docker group id so the container can read the socket:
-
-```bash
-getent group docker | cut -d: -f3   # e.g. 988
-```
-
-### 3. Start the stack
+3. **Launch it:**
 
 ```bash
 docker compose up -d
-docker compose ps                    # container is Up
-curl -sk https://127.0.0.1/api/system/health   # 200
 ```
 
-### 4. Sign in
-
-Open `https://<host>/` in a browser. The first run bootstraps an administrator when the users
-table is empty:
-
-- If `EHDM_ADMIN_PASSWORD` is set, that is the password.
-- If it is empty (the default), a random 16-byte password is generated and logged **once**:
+### Option 2 — Quick One-Liner Try-Out (`docker run`)
 
 ```bash
-docker logs eh-dockmanager | grep "Initial admin credentials"
+mkdir -p ./dm-data && sudo chown -R 64198:64198 ./dm-data
+docker run -d --name eh-dockmanager --restart unless-stopped \
+  -p 80:80 -p 443:443 -p 8443:8443 -p 8444:8444 \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v "$(pwd)/dm-data:/data" \
+  --group-add "$(getent group docker | cut -d: -f3)" \
+  -e EHDM_PORTAL_DOMAIN=dock.lan \
+  ehudhazan/dockmanager:latest
 ```
 
-> If the users table already exists, `EHDM_ADMIN_USER` / `EHDM_ADMIN_PASSWORD` have no effect —
-> they only seed the **first** admin. See
-> [`okf/project/deployment.md`](okf/project/deployment.md) for how to reset.
+### 🚀 Your First 3 Minutes After Launch
+
+1. Open **`https://<your-host-ip>`** (or `https://dock.lan`) in your browser and accept the auto-generated local TLS certificate on first visit.
+2. Create your **Admin account** on the setup wizard (or download `ca.crt` / enable **Let's Encrypt** under **Settings → General & TLS** for browser-trusted HTTPS & Passkeys).
+3. Try these 3 instant wins:
+   - **Deploy an app in 2 clicks:** Open **Stacks → Templates** and deploy any of the **60 curated stacks** (PostgreSQL, SQL Server, ClickHouse, Zabbix, Grafana, Ollama, Immich, etc.).
+   - **Set up Telegram push alerts:** Open **Settings → Notifications**, pick **Telegram**, paste your Bot Token + Chat ID, pick your events, and click **Test**.
+   - **Ask AI or press `Ctrl/⌘+K`:** Jump anywhere with the Command Palette, or open the **AI Assistant (`Ctrl/⌘+J`)** with your own OpenAI, Anthropic, Gemini, Bedrock, or Ollama key.
+
+> **Prefer building from source?**
+> ```bash
+> git clone https://github.com/ehudhazan/DockManager.git && cd DockManager
+> cp .env.example .env && mkdir -p data && sudo chown -R 64198:64198 data
+> docker compose up -d --build
+> ```
 
 ---
 
-### Kubernetes quick start
+## 🧩 What's Already Built In (No Extra Containers Needed)
 
-Production-ready Kubernetes manifests are provided under [`deploy/k8s/`](deploy/k8s/):
+Most homelab and self-hosted setups glue together 8–10 separate containers. **eh.DockManager ships all of these in a single ~200–250 MB container:**
 
-| Manifest | Kind | Purpose |
-|----------|------|---------|
-| [`01-configmap.yaml`](deploy/k8s/01-configmap.yaml) | `ConfigMap`, `Secret` | Core environment variables (`EHDM_*`) and optional admin password bootstrap |
-| [`02-pvc.yaml`](deploy/k8s/02-pvc.yaml) | `PersistentVolumeClaim` | 10Gi persistent volume for `/data` (SQLite WAL, keys, certs, stack YAML files) |
-| [`03-deployment.yaml`](deploy/k8s/03-deployment.yaml) | `Deployment` | Hardened distroless container (`uid 64198`, read-only rootfs, tmpfs `/tmp`, health probe) |
-| [`04-service.yaml`](deploy/k8s/04-service.yaml) | `Service` | ClusterIP service exposing ports 80 (HTTP), 443 (Portal/HTTPS), and 8443 (Admin API) |
-| [`05-ingress.yaml`](deploy/k8s/05-ingress.yaml) | `Ingress` | Ingress rule routing `dock.lan` to port 443 |
+```mermaid
+flowchart LR
+    U[Browser / Mobile PWA / AI MCP Client] -->|HTTPS 443 / MCP| DM
 
-**Deploy all at once:**
-```bash
-# Apply with single quickstart manifest:
-kubectl apply -f deploy/k8s/quickstart.yaml
+    subgraph DM["eh.DockManager (Single Container — .NET 11 + React 19)"]
+        direction TB
+        RP[YARP TLS Reverse Proxy + Let's Encrypt]
+        PO[App Portal + Synthetic Uptime + Scale-to-Zero]
+        DK[Multi-Host Docker + Multi-Cluster K8s + 60-App Stacks]
+        VT[AES-256-GCM Secret Vault + RAM /run/secrets]
+        MO[Host Monitor + Agentless CVE Scanner + S3 Backups]
+        AI[BYOK AI Assistant + 159 MCP Tools + Push Alerts]
+    end
 
-# Or apply via Kustomize:
-kubectl apply -k deploy/k8s/
+    DM -->|Unix Socket / mTLS 2376| D[Local & Remote Docker Hosts]
+    DM -->|Kubeconfig / Token| K[Kubernetes Clusters]
+    DM -->|Telegram / ntfy / Gotify / Discord / Slack| N[Push Notifications]
+    DM -->|S3 SigV4| S3[Off-Site S3 Backups]
 ```
 
-Check rollout status and initial admin password:
+| Separate container you **don't** need | Built directly into **eh.DockManager** |
+|---|---|
+| **Traefik / Nginx Proxy Manager / Caddy** | Dynamic **YARP TLS Reverse Proxy** (`:443`), automatic **Let's Encrypt (`HTTP-01` & `DNS-01`)**, local ECDSA CA, IP allowlists, rate limiting, custom headers, and **Scale-to-Zero** + Wake-on-LAN. |
+| **Homepage / Heimdall / Homarr** | Categorized **App Portal** (Bento Grid or List) with pinned favorites, live CPU/RAM/network sparklines, synthetic uptime bars, and 1-click container/K8s bulk import. |
+| **Portainer** | Full multi-host Docker & multi-cluster Kubernetes UI: persistent multi-tab terminal (with **WS → HTTP-SSE → HTTP-Poll** downgrade), ANSI logs, tar file browser, live cgroup limits, Fleet mode, volume browse/backup/restore, and SVG topology map. |
+| **Watchtower / Diun** | Per-stack & self **auto-updater** with daily/weekly/interval schedules, 25-second health guard, configurable rollback image retention, and 1-click rollback. |
+| **HashiCorp Vault / Infisical** | Built-in envelope-encrypted **Secret Vault** (AES-256-GCM, optional `SealedMode`, RAM `tmpfs` `/run/secrets`, isolated port `8444` mTLS pull API, one-click Env-to-Vault migration, and `.ehvault` backups). |
+| **Netdata / Glances / Uptime Kuma** | Real-time **Host Monitor** (CPU, Per-CPU, RAM, Swap, Disk I/O, Mounts, Network, Sensors, Processes, 30-day history, threshold alerts) + synthetic **Portal Uptime** monitoring. |
+| **Trivy / Grype** | Built-in **agentless CVE scanner** (reads dpkg/apk DBs via Docker `/archive` and batch-queries OSV.dev) with scheduled scans and High/Critical alerts. |
+| **Backup Cron / Duplicati** | Built-in **Scheduled Backups** (full system + Vault `.ehvault`) with local retention and pure-C# **S3 SigV4** upload, plus Docker Volume `.tar.gz` backup & restore. |
+| **Authelia / Authentik (for LAN SSO)** | Built-in **SAML 2.0 Identity Provider (IdP)** & Service Provider (SP), Google/Microsoft OIDC, WebAuthn Passkeys, TOTP 2FA, and Enterprise RBAC/Teams. |
+
+---
+
+## 📸 Visual Tour
+
+### Host Monitor & 60-App Compose Catalog
+Ultra-low-overhead host telemetry (Workstation GC, 60 s batched SQLite WAL, background-tab pausing) paired with **60 curated 1-click Compose stacks** across Databases, Monitoring, AI, Networking, Media, Messaging, and Utilities.
+
+<img src="docs/images/monitor-stacks.svg" alt="Host Monitor and 60-App Compose Template Catalog" width="100%"/>
+
+### Secret Vault, AI Assistant (159 MCP Tools) & Push Notifications
+Envelope-encrypted secrets delivered to containers via RAM `tmpfs`, a BYOK AI Assistant + scoped MCP server, and guided push notifications across 6 providers and 18 events.
+
+<img src="docs/images/vault-ai-notifications.svg" alt="Secret Vault, AI Assistant with MCP, and Push Notifications" width="100%"/>
+
+---
+
+## 📋 Ready-to-Use Samples
+
+### Sample 1 — Auto-Publish Any Container to the App Portal (with SSO & Scale-to-Zero)
+
+Add `eh.portal.*` labels to any Compose service. DockManager discovers it automatically over Docker `/events`, publishes it at `https://<your-domain>/grafana`, enforces SSO, and can stop it when idle:
+
+```yaml
+services:
+  grafana:
+    image: grafana/grafana:latest
+    restart: unless-stopped
+    labels:
+      eh.portal.enable: "true"
+      eh.portal.subdomain: "grafana"          # Served at https://dock.lan/grafana
+      eh.portal.name: "Grafana"
+      eh.portal.category: "Monitoring"
+      eh.portal.port: "3000"
+      eh.portal.auth: "sso"                   # public | sso | admin
+      eh.portal.autoscale: "idle-1h"          # optional: idle-15m | idle-1h (scale-to-zero)
+```
+
+### Sample 2 — Inject Encrypted Secrets from the Built-In Secret Vault
+
+Instead of plaintext passwords in `.env`, create a secret in **Secret Vault** (or click **Move Env Vars to Vault** inside **Stacks**) and reference it directly:
+
+```yaml
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    volumes:
+      # DockManager atomically materializes the secret into RAM tmpfs
+      - /run/ehdm-secrets/my-stack/db_password:/run/secrets/db_password:ro
+```
+
+### Sample 3 — Connect Claude Desktop, Cursor, or VS Code to the 159-Tool MCP Server
+
+1. Create a scoped API key (`ehdm_...`) in **Access & SSO → MCP API Keys** (`#access?tab=mcp`).
+2. Add this to your MCP client config (`claude_desktop_config.json` / `.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "dockmanager": {
+      "type": "http",
+      "url": "https://dock.lan/mcp",
+      "headers": {
+        "Authorization": "Bearer ehdm_YOUR_SCOPED_API_KEY"
+      }
+    }
+  }
+}
+```
+
+Now your AI agent can list containers, inspect logs, browse and deploy any of the **60 app templates** (`list_app_templates`, `render_app_template`, `deploy_stack`), check host metrics, and manage Kubernetes — all under your exact RBAC scopes and logged in **Activity & Updates**. *(Note: `vault:reveal` and `vault:backup` are hard-blocked over MCP by design.)*
+
+### Sample 4 — Connect a Remote Docker Host (`--agent` Mode)
+
+1. Open **Docker Hosts → Generate agent** (`#hosts`) in DockManager to generate a ready-to-run Compose snippet with a client-verified mTLS certificate.
+2. Run it on your remote Linux server (listens on mTLS port `2376`, supports Docker management, Host Monitor metrics, and remote Vault secret sync):
+
 ```bash
-kubectl rollout status deployment/dockmanager
-kubectl logs -l app.kubernetes.io/name=dockmanager | grep "Initial admin credentials"
+docker run -d --name ehdm-agent --restart unless-stopped \
+  -p 2376:2376 \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v /:/host:ro \
+  -v ./agent-certs:/certs:ro \
+  ehudhazan/dockmanager:latest --agent --certs /certs
 ```
 
 ---
 
-## Configuration
+## 🔔 Push Notifications (Telegram, ntfy, Discord, Slack)
 
-All values are optional except `DOCKER_GID`. They are read from `.env` (gitignored;
-`.env.example` is the committed template).
+Open **Settings → Notifications** (`#settings?tab=webhooks`) to configure push alerts in under a minute:
+
+- **Telegram (guided setup):**
+  1. Message `@BotFather` on Telegram, run `/newbot`, and copy your **Bot Token**.
+  2. Open your new bot and tap **Start**, then get your numeric **Chat ID** from `@userinfobot` (or a `-100...` group ID).
+  3. Paste both into **Settings → Notifications → Telegram**, check the events you want, click **Save**, and hit **Test**.
+- **Also supported natively:** **ntfy** (ntfy.sh or self-hosted), **Gotify**, **Discord**, **Slack**, and **Generic HMAC-SHA256** (`X-Hub-Signature-256`).
+- **18 selectable events** (with **Recommended**, **Select all**, and **Clear** presets):
+  - *Uptime & Health:* `app.down`, `app.recovered`, `host.alert`, `cve.alert`
+  - *Stacks & Updates:* `stack.deploy`, `stack.update`, `stack.rollback`, `system.self_update`
+  - *Backups:* `backup.completed`, `backup.failed`
+  - *Security, Vault & Access:* `user.pending`, `session.revoke`, `rbac.change`, `vault.secret.reveal`, `vault.secret.delete`, `vault.secret.expiring`, `vault.container.fetch_denied`, `vault.backup.export`
+
+---
+
+## 🤖 AI Assistant & MCP Server (159 Tools)
+
+- **Built-In AI Assistant (`Ctrl/⌘+J`):** Bring your own key (BYOK) for **7 providers** — OpenAI, Anthropic, Google Gemini, Azure OpenAI, Amazon Bedrock (pure-C# SigV4), Ollama, and OpenAI-compatible endpoints — with SSE streaming, visual before/after confirmation diffs, tool blocklists, and token budgets (**AI & Guardrails**, `#ai`).
+- **Live GitHub Changelog (`Activity & Updates → Changelog`):** Automatically syncs commits and releases from GitHub (`ehudhazan/DockManager`) so you always see what changed in the latest version.
+
+---
+
+## ⚙️ Configuration & Reference
+
+<details>
+<summary><strong>Ports exposed by the container</strong></summary>
+
+| Port | Purpose |
+|---|---|
+| `80` | HTTP → HTTPS redirect and Let's Encrypt `HTTP-01` challenge endpoint |
+| `443` | Public/LAN App Portal, reverse proxy, and Web UI (TLS 1.2/1.3, HSTS) |
+| `8443` | Dedicated Admin & mTLS API port |
+| `8444` | Isolated Vault Tier 2 runtime mTLS/wrapped-token pull API (`EHDM_VAULT_PORT`) |
+| `2376` | `--agent` mode: mTLS client-cert-validated remote Docker & Vault secrets sync endpoint |
+
+</details>
+
+<details>
+<summary><strong>Environment variables</strong></summary>
 
 | Variable | Default | Purpose |
-|----------|---------|---------|
-| `DOCKER_GID` | `999` | Host docker group id, so the container can read the socket |
-| `EHDM_ADMIN_USER` | `admin` | First-run bootstrap administrator username |
-| `EHDM_ADMIN_PASSWORD` | _(random)_ | First-run bootstrap password; empty ⇒ random, logged once |
-| `EHDM_PORTAL_DOMAIN` | `dock.lan` | Portal hostname; drives the certificate SANs and app URLs |
-| `EHDM_LAN_IP` | `10.10.1.1` | Host LAN IP, added to the certificate SANs |
-| `EHDM_DATA_DIR` | `/data` | Data directory (database, stacks, certs, vault key) |
-| `EHDM_HOST_ROOT` | `/host` | Path to the read-only host root bind mount for Host Monitor (any mounted path, or empty for auto-detect `/host`; see [`docs/host-metrics.md`](docs/host-metrics.md)) |
-| `EHDM_HTTP_PORT` | `80` | HTTP listen port |
-| `EHDM_PORTAL_PORT` | `443` | Portal/reverse-proxy listen port |
-| `EHDM_ADMIN_PORT` | `8443` | Admin/mTLS listen port |
+|---|---|---|
+| `EHDM_DATA_DIR` | `/data` | Persistent SQLite WAL, keys, certs, stacks, and backups |
+| `EHDM_DOCKER_SOCKET` | `/var/run/docker.sock` | Local Docker daemon Unix socket |
+| `EHDM_HOST_ROOT` | `/host` | Optional read-only host root mount for full Host Monitor telemetry ([guide](docs/host-metrics.md)) |
+| `EHDM_PORTAL_DOMAIN` | `dock.lan` | Base hostname for portal URLs and TLS SANs |
+| `EHDM_LAN_IP` | *(auto)* | Optional LAN IP added to the local TLS SAN |
+| `EHDM_VAULT_PORT` | `8444` | Isolated Vault Tier 2 mTLS API port |
+| `EHDM_SECRETS_DIR` | `/run/ehdm-secrets` | RAM `tmpfs` directory for Vault Tier 1 `/run/secrets` mounts |
+| `EHDM_GITHUB_REPO` | `ehudhazan/DockManager` | Optional GitHub `owner/repo` override for the live Changelog tab |
+| `EHDM_GITHUB_TOKEN` | *(none)* | Optional GitHub PAT for higher API rate limits on the Changelog tab |
+| `TZ` | `UTC` | Container timezone for schedules and logs |
 
-The binary also accepts two flags: `--health-probe` (exit 0/1 against `/api/system/health`,
-used by the container healthcheck) and `--agent` (run in mTLS agent mode).
+</details>
 
----
+<details>
+<summary><strong>60 Curated App Templates included in Stacks</strong></summary>
 
-## HTTPS & certificate trust
+- **Databases (18):** PostgreSQL 17, MySQL 8, MariaDB + Adminer, Microsoft SQL Server 2022, ClickHouse, MongoDB + Express, Redis + Insight, Valkey, TimescaleDB, Qdrant, Neo4j, CockroachDB, Apache Cassandra, Apache CouchDB, Elasticsearch + Kibana, InfluxDB, MinIO, pgAdmin
+- **Monitoring & Observability (11):** Zabbix (Server + Web + Postgres), Uptime Kuma, Grafana + Prometheus, Grafana + Loki, Dozzle, Beszel, Netdata, Glances, cAdvisor, Jaeger, VictoriaMetrics
+- **Messaging & Queues (3):** RabbitMQ, Apache Kafka, NATS
+- **AI & Local LLMs (2):** Ollama, Open WebUI
+- **Networking & Security (8):** AdGuard Home, Pi-hole, WireGuard Easy, Cloudflare Tunnel, Nginx Proxy Manager, Vaultwarden, Keycloak, Authelia
+- **Media, Home & Productivity (12):** Home Assistant, Jellyfin, Navidrome, Immich, Plex, Nextcloud, Paperless-ngx, BookStack, n8n, Memos, Excalidraw, Homepage
+- **Developer & Utilities (6):** Gitea, VS Code Server, Private Docker Registry + UI, IT-Tools, Stirling-PDF, File Browser, OpenSpeedTest, ntfy
 
-On first start, `eh.DockManager` builds an internal PKI:
+*(You can also connect your own custom JSON template catalog URL in **Stacks → Templates**.)*
 
-- An **ECDSA P-384 root CA** at `/data/certs/ca.pfx` / `ca.crt`
-- An **ECDSA P-256 server certificate** signed by that CA, with SANs covering the portal domain,
-  `localhost`, `*.dock.lan`, `127.0.0.1`, the configured LAN IP and any user-added hostnames
+</details>
 
-Because the CA is private, browsers show a certificate warning until you trust `ca.crt`
-(downloadable from **Settings → Security**). **Browse by hostname, not IP**, or the certificate
-will not match. Settings lists per-platform trust steps (Windows / macOS / Linux / iOS / Android).
+<details>
+<summary><strong>Architecture, security & development verification</strong></summary>
 
-For a publicly trusted certificate with no trust step, enable **Let's Encrypt** in Settings: a
-hand-built ACME v2 client (http-01 challenge) issues and auto-renews the certificate. It requires
-a public domain pointing at the host and inbound port 80.
-
-Certificates are **hot-swapped with zero downtime** — no restart needed after a re-issue.
-
----
-
-## Authentication
-
-Five methods are supported, configured from the **Security & SSO** view:
-
-1. **Local password** — PBKDF2-HMAC-SHA512, 600,000 iterations, constant-time comparison.
-2. **Passkeys / WebAuthn** — passwordless biometric or hardware-key login.
-3. **TOTP authenticator** — pure RFC 6238 (Google/Microsoft Authenticator), with an SVG QR code.
-4. **Google & Microsoft OAuth2 / OIDC** — unknown emails are created as `Pending` and must be
-   approved by an admin (as `Viewer` or `Admin`).
-5. **SAML 2.0** — both **SP** (Entra ID, Google Workspace, Okta, …) and **IdP** mode, with
-   assertion-replay deduplication, XXE/XML-bomb guards and `InResponseTo` state verification.
-
-Roles are **Admin** (full control), **Viewer** (Portal + Dashboard only) and **Pending**
-(awaiting approval).
-
----
-
-## MCP server
-
-`eh.DockManager` exposes a **JSON-RPC 2.0 Streamable HTTP** endpoint at `/mcp` for AI agents,
-authenticated with scoped bearer keys (`ehdm_…`). Create and manage keys in
-**Security → MCP API keys**.
-
-```
-POST https://<host>/mcp
-Authorization: Bearer ehdm_...
-Content-Type: application/json
-```
-
-- **60 tools** across stacks, containers, images, registries, hosts, clusters, webhooks, portal,
-  users, system and audit.
-- Scopes use a `resource:action[:target]` grammar (e.g. `stacks:read+write; containers:read`);
-  `tools/list` returns only what the key allows, and a denied call returns JSON-RPC `-32003`.
-- Keys can be enabled/disabled, renamed, re-scoped and **rotated**; every action is attributed to
-  the **key name** in the audit log.
-
-See [`okf/project/mcp.md`](okf/project/mcp.md) for the full scope grammar and tool surface.
-
----
-
-## Development
-
-### Server
+- **Server:** **.NET 11** (`net11.0`) — trimmed, ReadyToRun, single-file, Workstation GC (`DOTNET_gcServer=0`, `DOTNET_GCConserveMemory=5`), invariant globalization.
+- **Client:** **React 19 + TypeScript + Vite + Tailwind CSS** (`lucide-react`, `@xterm/xterm`), pre-compressed `.zst`/`.br`/`.gz`, installable PWA, Dark/Light/System themes.
+- **Minimal NuGet footprint:** `Microsoft.Data.Sqlite`, `Yarp.ReverseProxy`, `YamlDotNet`, `Fido2.AspNet`, `KubernetesClient`, `ITfoxtec.Identity.Saml2`, `System.Security.Cryptography.Xml`. Zero bloated third-party Docker/TOTP/AWS SDKs.
+- **Security:** AES-256-GCM envelope vault, PBKDF2-SHA512 passwords, RFC 6238 TOTP with step-up confirmation, WebAuthn Passkeys, OIDC + SAML 2.0 SP/IdP, SSRF guards, read-only rootfs, non-root UID `64198`.
 
 ```bash
+# Server build & 62-test security/integration regression suite
 dotnet build src/eh.DockManager.Server/eh.DockManager.Server.csproj
-dotnet run  --project src/eh.DockManager.Server/eh.DockManager.Server.csproj
-```
+dotnet run --project tests/eh.DockManager.Server.Tests/eh.DockManager.Server.Tests.csproj
 
-### Client
-
-```bash
-cd src/eh.DockManager.Client
-npm install
-npm run dev        # Vite dev server
-npm run typecheck  # tsc --noEmit
-npm run build      # emits into ../../eh.DockManager.Server/wwwroot with .br/.zst/.gz siblings
-npm test           # dependency-free YAML engine suite
-```
-
-The client builds into the server's `wwwroot`, so `dotnet run` serves the freshly built SPA.
-
-### Verification commands
-
-```bash
-dotnet build src/eh.DockManager.Server/eh.DockManager.Server.csproj
+# Client typecheck, 90-check unit test suite & production build (.zst/.br/.gz)
 npm --prefix src/eh.DockManager.Client run typecheck
+npm --prefix src/eh.DockManager.Client test
 npm --prefix src/eh.DockManager.Client run build
-./build.sh --no-push   # build + tag latest/version without pushing
+
+# Build, version-tag, and publish container image
+./build.sh --no-push   # local build + tag only; omit --no-push to push to Docker Hub
 ```
+
+</details>
 
 ---
 
-## Building & publishing
+## 📚 Further Documentation
 
-The published image is [`ehudhazan/dockmanager`](https://hub.docker.com/r/ehudhazan/dockmanager) on
-Docker Hub. `docker-compose.yml` sets `image: ehudhazan/dockmanager:latest` **and** keeps its
-`build:` section, so you can either build locally or `docker compose pull` the published tag.
-
-`./build.sh` is the release entry point. It:
-
-1. exports `BUILD_NUMBER` = `git rev-list --count HEAD`,
-2. runs `docker compose build`,
-3. tags the image **both** `latest` and the date-based version (`yyyy.M.d.<buildNumber>`, e.g.
-   `2026.11.14.10`),
-4. pushes **both** tags to Docker Hub.
-
-```bash
-./build.sh              # build, tag latest + version, push both
-./build.sh --no-push    # build and tag only
-./build.sh --no-cache   # extra args forward to `docker compose build`
-```
-
-The running version is shown in the desktop sidebar footer, the mobile **More** sheet, and
-**Settings → System information** (with the boot id and build token). A redeploy raises an
-"App upgraded" banner and reloads the shell.
-
-> Base-image note: MCR does not yet publish `.NET 11` "noble" tags, so the `Dockerfile` defaults
-> to the available distroless Azure Linux images via `ARG SDK_IMAGE` / `ARG RUNTIME_IMAGE`, which
-> you can override with `--build-arg` once the noble tags ship.
-
----
-
-## Project layout
-
-```
-.
-├── PROMPT.md                     # Normative build brief and requirements
-├── README.md                     # This file
-├── AGENTS.md                     # Binding knowledge-workflow rules for agents
-├── build.sh                      # Release build + tag + push helper
-├── docker-compose.yml            # The stack definition
-├── Dockerfile                    # Hardened multi-stage build
-├── global.json                   # .NET SDK pin (11.0.100)
-├── opencode.json                 # OpenCode configuration
-├── src/
-│   ├── eh.DockManager.Server/    # ASP.NET Core server
-│   │   ├── Program.cs            # Host: Kestrel, YARP, SSE, WebSockets, REST API, --agent mode
-│   │   ├── Models/               # Domain models
-│   │   ├── Data/                 # SQLite WAL store
-│   │   ├── Security/             # PKI, vault, auth/SSO, QR encoder, ACME client
-│   │   ├── Docker/               # Unix-socket/mTLS client, stream demuxer, network metrics
-│   │   ├── Stacks/               # Compose parser, converters, auto-updater, schema validator
-│   │   ├── Kubernetes/           # Multi-cluster manager
-│   │   ├── Portal/               # Dynamic YARP provider, app discovery, candidates, wake middleware
-│   │   └── McpAndWebhooks/       # /mcp server and multi-provider webhook notifier
-│   └── eh.DockManager.Client/    # React 19 + Vite + Tailwind client
-│       ├── src/                  # App.tsx, ui.tsx, icons.tsx, yaml.ts, api.ts, types.ts
-│       ├── public/               # PWA manifest, service worker, icons
-│       └── tests/                # YAML engine test suite
-└── okf/                          # Knowledge bundle (consult before work, update after)
-```
-
----
-
-## Documentation
-
-| Document | What it covers |
-|----------|----------------|
-| [`PROMPT.md`](PROMPT.md) | The normative requirements — the authority for every feature |
-| [`okf/index.md`](okf/index.md) | The knowledge bundle index — start here for any subsystem |
-| [`okf/project/overview.md`](okf/project/overview.md) | System overview and repository layout |
-| [`okf/project/stack-constraints.md`](okf/project/stack-constraints.md) | Dependencies, build, ports and storage rules |
-| [`okf/project/deployment.md`](okf/project/deployment.md) | Host-preparation runbook |
-| [`okf/project/implementation-status.md`](okf/project/implementation-status.md) | What was built, tested and deviated from the brief |
-| [`AGENTS.md`](AGENTS.md) | The knowledge-workflow rules binding every agent |
-
-This repository keeps its engineering knowledge as an
-[**OKF**](https://okf.md/) bundle under `okf/`: a directory of markdown concepts with YAML
-frontmatter. Agents **must consult it before any work and update it after every change** — see
-[`AGENTS.md`](AGENTS.md).
-
----
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).
+- [Host Monitor setup (`EHDM_HOST_ROOT` & `--agent`)](docs/host-metrics.md)
+- [Knowledge base index](okf/index.md) — architecture, [Secret Vault](okf/project/vault.md), [Let's Encrypt](okf/project/lets-encrypt.md), [MCP Server](okf/project/mcp.md), [UI/UX conventions](okf/project/ui-ux.md)
+- [Normative specification](PROMPT.md)

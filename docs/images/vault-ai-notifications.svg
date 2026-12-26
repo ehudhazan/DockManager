@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="eh.DockManager Secret Vault, AI Assistant with MCP, and Push Notifications">
+  <defs>
+    <linearGradient id="bg3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050814"/>
+      <stop offset="100%" stop-color="#0a1026"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="420" rx="18" fill="url(#bg3)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Card 1: Secret Vault -->
+  <g transform="translate(26, 26)" font-family="Inter, system-ui, sans-serif">
+    <rect width="366" height="368" rx="14" fill="#0b1120" stroke="#1e293b" stroke-width="1.5"/>
+    <rect x="20" y="20" width="36" height="36" rx="10" fill="#10b981" fill-opacity="0.16" stroke="#34d399" stroke-opacity="0.5"/>
+    <path d="M38 29v3m-6 5h12v9H32zm2-5a4 4 0 0 1 8 0v2h-8z" stroke="#34d399" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="68" y="34" fill="#34d399" font-size="10.5" font-weight="700" letter-spacing="0.7">AES-256-GCM ENVELOPE</text>
+    <text x="68" y="52" fill="#f8fafc" font-size="16" font-weight="700">Built-In Secret Vault</text>
+
+    <g transform="translate(20, 78)">
+      <rect width="326" height="58" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="12" y="22" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">DB_PASSWORD</text>
+      <rect x="256" y="10" width="58" height="18" rx="9" fill="#10b981" fill-opacity="0.18"/>
+      <text x="285" y="22" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="600">Synced</text>
+      <text x="12" y="44" fill="#94a3b8" font-size="10.5">Tier 1 RAM tmpfs • /run/secrets/db_password</text>
+
+      <rect y="68" width="326" height="58" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="12" y="90" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">S3_BACKUP_KEY</text>
+      <rect x="250" y="78" width="64" height="18" rx="9" fill="#38bdf8" fill-opacity="0.18"/>
+      <text x="282" y="90" text-anchor="middle" fill="#7dd3fc" font-size="9.5" font-weight="600">v3 Active</text>
+      <text x="12" y="112" fill="#94a3b8" font-size="10.5">Tier 2 mTLS port 8444 • 30s auto-mask</text>
+
+      <rect y="136" width="326" height="58" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="12" y="158" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">OIDC_CLIENT_SECRET</text>
+      <rect x="250" y="146" width="64" height="18" rx="9" fill="#6366f1" fill-opacity="0.22"/>
+      <text x="282" y="158" text-anchor="middle" fill="#a5b4fc" font-size="9.5" font-weight="600">Sealed</text>
+      <text x="12" y="180" fill="#94a3b8" font-size="10.5">1-click Env-to-Vault • .ehvault backups</text>
+
+      <text x="0" y="226" fill="#cbd5e1" font-size="11">✓  Zero plaintext on disk or in MCP responses</text>
+      <text x="0" y="246" fill="#cbd5e1" font-size="11">✓  Dual-CA rollover &amp; KEK rotation built in</text>
+      <text x="0" y="266" fill="#cbd5e1" font-size="11">✓  Replaces HashiCorp Vault / Infisical</text>
+    </g>
+  </g>
+
+  <!-- Card 2: AI Assistant & MCP -->
+  <g transform="translate(417, 26)" font-family="Inter, system-ui, sans-serif">
+    <rect width="366" height="368" rx="14" fill="#0b1120" stroke="#1e293b" stroke-width="1.5"/>
+    <rect x="20" y="20" width="36" height="36" rx="10" fill="#6366f1" fill-opacity="0.2" stroke="#818cf8" stroke-opacity="0.5"/>
+    <text x="38" y="44" text-anchor="middle" fill="#a5b4fc" font-size="17" font-weight="700">✦</text>
+    <text x="68" y="34" fill="#a5b4fc" font-size="10.5" font-weight="700" letter-spacing="0.7">BYOK • 7 PROVIDERS • STREAMING</text>
+    <text x="68" y="52" fill="#f8fafc" font-size="16" font-weight="700">AI Assistant &amp; 159 MCP Tools</text>
+
+    <g transform="translate(20, 78)">
+      <!-- User prompt -->
+      <rect width="326" height="44" rx="10" fill="#1e293b" fill-opacity="0.6"/>
+      <text x="12" y="18" fill="#94a3b8" font-size="9.5" font-weight="600">YOU (Ctrl/⌘+J)</text>
+      <text x="12" y="34" fill="#f8fafc" font-size="11.5">"Deploy ClickHouse and check why nginx restarted"</text>
+
+      <!-- AI Tool Call Card -->
+      <rect y="54" width="326" height="114" rx="10" fill="#0f172a" stroke="#6366f1" stroke-opacity="0.45"/>
+      <text x="12" y="74" fill="#a5b4fc" font-size="10" font-weight="700">PROPOSED ACTION • CONFIRMATION REQUIRED</text>
+      <text x="12" y="94" fill="#e2e8f0" font-family="ui-monospace, monospace" font-size="10.5">1. render_app_template("clickhouse")</text>
+      <text x="12" y="112" fill="#e2e8f0" font-family="ui-monospace, monospace" font-size="10.5">2. deploy_stack("clickhouse")</text>
+      <text x="12" y="130" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="10.5">3. get_container_logs("nginx", tail=50)</text>
+      <rect x="12" y="140" width="84" height="20" rx="6" fill="#0ea5e9"/>
+      <text x="54" y="153" text-anchor="middle" fill="#ffffff" font-size="10" font-weight="600">Approve</text>
+      <rect x="104" y="140" width="66" height="20" rx="6" fill="#1e293b"/>
+      <text x="137" y="153" text-anchor="middle" fill="#cbd5e1" font-size="10">Cancel</text>
+
+      <text x="0" y="198" fill="#cbd5e1" font-size="11">✓  OpenAI, Anthropic, Gemini, Bedrock, Azure, Ollama</text>
+      <text x="0" y="218" fill="#cbd5e1" font-size="11">✓  Connect Claude Desktop / Cursor to /mcp</text>
+      <text x="0" y="238" fill="#cbd5e1" font-size="11">✓  Scoped keys, token budgets &amp; full audit log</text>
+      <text x="0" y="258" fill="#cbd5e1" font-size="11">✓  Vault reveal/backup hard-blocked over MCP</text>
+    </g>
+  </g>
+
+  <!-- Card 3: Push Notifications -->
+  <g transform="translate(808, 26)" font-family="Inter, system-ui, sans-serif">
+    <rect width="366" height="368" rx="14" fill="#0b1120" stroke="#1e293b" stroke-width="1.5"/>
+    <rect x="20" y="20" width="36" height="36" rx="10" fill="#0ea5e9" fill-opacity="0.18" stroke="#38bdf8" stroke-opacity="0.5"/>
+    <path d="M38 29a5 5 0 0 0-5 5v4l-2 2h14l-2-2v-4a5 5 0 0 0-5-5zm-1.5 14a1.5 1.5 0 0 0 3 0" stroke="#38bdf8" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="68" y="34" fill="#38bdf8" font-size="10.5" font-weight="700" letter-spacing="0.7">SETTINGS → NOTIFICATIONS</text>
+    <text x="68" y="52" fill="#f8fafc" font-size="16" font-weight="700">Push Alerts (6 Providers)</text>
+
+    <!-- Provider Pills -->
+    <g transform="translate(20, 78)" font-size="10.5" font-weight="600">
+      <rect x="0" y="0" width="76" height="26" rx="8" fill="#38bdf8" fill-opacity="0.18" stroke="#38bdf8"/>
+      <text x="38" y="17" text-anchor="middle" fill="#e0f2fe">Telegram</text>
+      <rect x="82" y="0" width="52" height="26" rx="8" fill="#0f172a" stroke="#1e293b"/>
+      <text x="108" y="17" text-anchor="middle" fill="#cbd5e1">ntfy</text>
+      <rect x="140" y="0" width="60" height="26" rx="8" fill="#0f172a" stroke="#1e293b"/>
+      <text x="170" y="17" text-anchor="middle" fill="#cbd5e1">Gotify</text>
+      <rect x="206" y="0" width="62" height="26" rx="8" fill="#0f172a" stroke="#1e293b"/>
+      <text x="237" y="17" text-anchor="middle" fill="#cbd5e1">Discord</text>
+      <rect x="274" y="0" width="52" height="26" rx="8" fill="#0f172a" stroke="#1e293b"/>
+      <text x="300" y="17" text-anchor="middle" fill="#cbd5e1">Slack</text>
+    </g>
+
+    <!-- Event Checklist -->
+    <g transform="translate(20, 116)" font-size="11">
+      <rect width="326" height="34" rx="8" fill="#38bdf8" fill-opacity="0.1" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="12" y="21" fill="#f8fafc" font-weight="600">☑  App Down &amp; Recovered</text>
+      <text x="314" y="21" text-anchor="end" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">app.down</text>
+
+      <rect y="42" width="326" height="34" rx="8" fill="#38bdf8" fill-opacity="0.1" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="12" y="63" fill="#f8fafc" font-weight="600">☑  Host CPU / RAM / Disk Alert</text>
+      <text x="314" y="63" text-anchor="end" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">host.alert</text>
+
+      <rect y="84" width="326" height="34" rx="8" fill="#38bdf8" fill-opacity="0.1" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="12" y="105" fill="#f8fafc" font-weight="600">☑  Stack Deploy / Update / Rollback</text>
+      <text x="314" y="105" text-anchor="end" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">stack.*</text>
+
+      <rect y="126" width="326" height="34" rx="8" fill="#38bdf8" fill-opacity="0.1" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="12" y="147" fill="#f8fafc" font-weight="600">☑  CVE, Backups &amp; Vault Security</text>
+      <text x="314" y="147" text-anchor="end" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">18 events</text>
+
+      <text x="0" y="190" fill="#cbd5e1" font-size="11">✓  Guided Telegram Bot Token + Chat ID setup</text>
+      <text x="0" y="210" fill="#cbd5e1" font-size="11">✓  1-click Test, Pause/Enable &amp; Event Presets</text>
+    </g>
+  </g>
+</svg>

@@ -2476,6 +2476,160 @@ system.MapPost("/self-update/rollback", async (HttpContext ctx, SelfUpdateServic
         : Results.BadRequest(new { error = res.Message });
 }).RequireAuthorization("eh-admin");
 
+var changelogLock = new SemaphoreSlim(1, 1);
+object? cachedChangelog = null;
+DateTimeOffset cachedChangelogAt = DateTimeOffset.MinValue;
+var changelogCacheTtl = TimeSpan.FromMinutes(5);
+
+system.MapGet("/changelog", async (HttpContext ctx, IHttpClientFactory httpFactory, CancellationToken ct) =>
+{
+    var forceRefresh = string.Equals(ctx.Request.Query["refresh"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+    if (!forceRefresh && cachedChangelog is not null && DateTimeOffset.UtcNow - cachedChangelogAt < changelogCacheTtl)
+        return Results.Json(cachedChangelog);
+
+    await changelogLock.WaitAsync(ct);
+    try
+    {
+        if (!forceRefresh && cachedChangelog is not null && DateTimeOffset.UtcNow - cachedChangelogAt < changelogCacheTtl)
+            return Results.Json(cachedChangelog);
+
+        var repo = (Environment.GetEnvironmentVariable("EHDM_GITHUB_REPO") ?? "ehudhazan/DockManager").Trim().Trim('/');
+        if (!repo.Contains('/')) repo = "ehudhazan/DockManager";
+        var token = Environment.GetEnvironmentVariable("EHDM_GITHUB_TOKEN");
+        var version = BuildVersion();
+
+        using var http = httpFactory.CreateClient();
+        http.Timeout = TimeSpan.FromSeconds(10);
+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"eh.DockManager/{version}");
+        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        if (!string.IsNullOrWhiteSpace(token))
+            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.Trim());
+
+        var releasesList = new List<object>();
+        var commitsList = new List<object>();
+        string? fetchError = null;
+
+        async Task<(bool Ok, string? Body, string? Err)> FetchJsonAsync(string url)
+        {
+            try
+            {
+                using var resp = await http.GetAsync(url, ct);
+                var bodyText = await resp.Content.ReadAsStringAsync(ct);
+                if (!resp.IsSuccessStatusCode)
+                    return (false, null, $"GitHub API returned {(int)resp.StatusCode} {resp.ReasonPhrase}");
+                return (true, bodyText, null);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return (false, null, ex.Message);
+            }
+        }
+
+        var relTask = FetchJsonAsync($"https://api.github.com/repos/{repo}/releases?per_page=20");
+        var comTask = FetchJsonAsync($"https://api.github.com/repos/{repo}/commits?per_page=40");
+        await Task.WhenAll(relTask, comTask);
+
+        var (relOk, relJson, relErr) = await relTask;
+        var (comOk, comJson, comErr) = await comTask;
+
+        if (relOk && !string.IsNullOrWhiteSpace(relJson))
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(relJson);
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    var isDraft = el.TryGetProperty("draft", out var d) && d.ValueKind == System.Text.Json.JsonValueKind.True;
+                    if (isDraft) continue;
+                    releasesList.Add(new
+                    {
+                        id = el.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out var idVal) ? idVal : 0L,
+                        tag = el.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "",
+                        name = el.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "",
+                        body = el.TryGetProperty("body", out var b) ? (b.GetString() ?? "") : "",
+                        url = el.TryGetProperty("html_url", out var u) ? (u.GetString() ?? "") : "",
+                        publishedAt = el.TryGetProperty("published_at", out var p) ? p.GetString() : null,
+                        prerelease = el.TryGetProperty("prerelease", out var pr) && pr.ValueKind == System.Text.Json.JsonValueKind.True
+                    });
+                }
+            }
+        }
+
+        if (comOk && !string.IsNullOrWhiteSpace(comJson))
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(comJson);
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    var sha = el.TryGetProperty("sha", out var s) ? (s.GetString() ?? "") : "";
+                    var htmlUrl = el.TryGetProperty("html_url", out var u) ? (u.GetString() ?? "") : "";
+                    var msg = "";
+                    var authorName = "";
+                    string? date = null;
+                    if (el.TryGetProperty("commit", out var c) && c.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    {
+                        msg = c.TryGetProperty("message", out var m) ? (m.GetString() ?? "") : "";
+                        if (c.TryGetProperty("author", out var a) && a.ValueKind == System.Text.Json.JsonValueKind.Object)
+                        {
+                            authorName = a.TryGetProperty("name", out var an) ? (an.GetString() ?? "") : "";
+                            date = a.TryGetProperty("date", out var ad) ? ad.GetString() : null;
+                        }
+                    }
+                    var authorLogin = "";
+                    if (el.TryGetProperty("author", out var ghA) && ghA.ValueKind == System.Text.Json.JsonValueKind.Object)
+                        authorLogin = ghA.TryGetProperty("login", out var lg) ? (lg.GetString() ?? "") : "";
+
+                    var lines = msg.Replace("\r\n", "\n").Split('\n');
+                    var title = lines.Length > 0 ? lines[0].Trim() : "";
+                    var body = lines.Length > 1 ? string.Join("\n", lines.Skip(1)).Trim() : "";
+
+                    commitsList.Add(new
+                    {
+                        sha,
+                        shortSha = sha.Length > 7 ? sha[..7] : sha,
+                        title,
+                        body,
+                        author = string.IsNullOrWhiteSpace(authorName) ? authorLogin : authorName,
+                        authorLogin,
+                        date,
+                        url = htmlUrl
+                    });
+                }
+            }
+        }
+
+        if (!comOk && !relOk)
+        {
+            fetchError = comErr ?? relErr ?? "Failed to reach GitHub API.";
+            if (cachedChangelog is not null)
+                return Results.Json(cachedChangelog);
+        }
+
+        var payload = new
+        {
+            repo,
+            repoUrl = $"https://github.com/{repo}",
+            currentVersion = version,
+            fetchedAt = DateTimeOffset.UtcNow,
+            error = fetchError,
+            releases = releasesList,
+            commits = commitsList
+        };
+
+        if (comOk || relOk)
+        {
+            cachedChangelog = payload;
+            cachedChangelogAt = DateTimeOffset.UtcNow;
+        }
+        return Results.Json(payload);
+    }
+    finally
+    {
+        changelogLock.Release();
+    }
+}).RequireAuthorization();
+
 var updatesGroup = app.MapGroup("/api/updates").RequireAuthorization("eh-admin");
 updatesGroup.MapGet("/history", async (HttpContext ctx, CancellationToken ct) =>
 {

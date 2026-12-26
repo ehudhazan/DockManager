@@ -1,0 +1,233 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="eh.DockManager Desktop and Mobile Control Plane">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050814"/>
+      <stop offset="55%" stop-color="#090f24"/>
+      <stop offset="100%" stop-color="#060914"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="18%" cy="15%" r="55%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowIndigo" cx="85%" cy="80%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentBtn" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="areaCyan" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="areaEmerald" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="16" stdDeviation="20" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="560" rx="20" fill="url(#bg)"/>
+  <rect width="1200" height="560" rx="20" fill="url(#glowCyan)"/>
+  <rect width="1200" height="560" rx="20" fill="url(#glowIndigo)"/>
+  <rect x="1" y="1" width="1198" height="558" rx="19" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Top Brand Header -->
+  <g transform="translate(40, 28)">
+    <rect width="38" height="38" rx="10" fill="url(#accentBtn)"/>
+    <path d="M11 21h16M13 15h4v4h-4zm6 0h4v4h-4zm-6 8h10" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <text x="52" y="18" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.3">eh.DockManager</text>
+    <text x="52" y="35" fill="#94a3b8" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5">Single-Container Self-Hosted Docker, Kubernetes, Reverse Proxy, Secret Vault &amp; AI Control Plane</text>
+  </g>
+
+  <!-- Feature Pills Top Right -->
+  <g transform="translate(770, 34)" font-family="Inter, system-ui, sans-serif" font-size="11.5" font-weight="600">
+    <rect x="0" y="0" width="96" height="26" rx="13" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <text x="48" y="17" text-anchor="middle" fill="#7dd3fc">.NET 11 + React</text>
+    <rect x="106" y="0" width="104" height="26" rx="13" fill="#0f172a" stroke="#34d399" stroke-opacity="0.45"/>
+    <text x="158" y="17" text-anchor="middle" fill="#6ee7b7">60 App Catalog</text>
+    <rect x="220" y="0" width="110" height="26" rx="13" fill="#0f172a" stroke="#818cf8" stroke-opacity="0.45"/>
+    <text x="275" y="17" text-anchor="middle" fill="#a5b4fc">159 MCP Tools</text>
+  </g>
+
+  <!-- Desktop Browser Mockup -->
+  <g transform="translate(40, 86)" filter="url(#shadow)">
+    <rect width="915" height="444" rx="14" fill="#0b1120" stroke="#1e293b" stroke-width="1.5"/>
+    <!-- Window Chrome -->
+    <rect width="915" height="34" rx="14" fill="#0f172a"/>
+    <rect y="20" width="915" height="14" fill="#0f172a"/>
+    <line x1="0" y1="34" x2="915" y2="34" stroke="#1e293b" stroke-width="1"/>
+    <circle cx="18" cy="17" r="5" fill="#ef4444" opacity="0.8"/>
+    <circle cx="34" cy="17" r="5" fill="#f59e0b" opacity="0.8"/>
+    <circle cx="50" cy="17" r="5" fill="#10b981" opacity="0.8"/>
+    <rect x="280" y="7" width="355" height="20" rx="6" fill="#060914" stroke="#1e293b"/>
+    <text x="457" y="21" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">https://dock.lan/#portal</text>
+
+    <!-- Sidebar -->
+    <rect x="0" y="34" width="176" height="410" fill="#090d1a"/>
+    <line x1="176" y1="34" x2="176" y2="444" stroke="#1e293b" stroke-width="1"/>
+    <g transform="translate(14, 52)" font-family="Inter, system-ui, sans-serif">
+      <text x="8" y="8" fill="#64748b" font-size="9.5" font-weight="700" letter-spacing="0.8">WORKSPACE</text>
+      <rect x="0" y="16" width="148" height="28" rx="8" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="14" y="34" fill="#e0f2fe" font-size="12" font-weight="600">App Portal</text>
+      <text x="14" y="60" fill="#94a3b8" font-size="12">Dashboard</text>
+
+      <text x="8" y="92" fill="#64748b" font-size="9.5" font-weight="700" letter-spacing="0.8">WORKLOADS</text>
+      <text x="14" y="114" fill="#94a3b8" font-size="12">Stacks (60 Templates)</text>
+      <text x="14" y="138" fill="#94a3b8" font-size="12">Containers</text>
+      <text x="14" y="162" fill="#94a3b8" font-size="12">Kubernetes</text>
+      <text x="14" y="186" fill="#94a3b8" font-size="12">Secret Vault</text>
+
+      <text x="8" y="218" fill="#64748b" font-size="9.5" font-weight="700" letter-spacing="0.8">OBSERVABILITY</text>
+      <text x="14" y="240" fill="#94a3b8" font-size="12">Host Monitor</text>
+      <text x="14" y="264" fill="#94a3b8" font-size="12">Activity &amp; Changelog</text>
+
+      <text x="8" y="296" fill="#64748b" font-size="9.5" font-weight="700" letter-spacing="0.8">PLATFORM</text>
+      <text x="14" y="318" fill="#94a3b8" font-size="12">Hosts &amp; Fleet</text>
+      <text x="14" y="342" fill="#94a3b8" font-size="12">AI &amp; MCP Guardrails</text>
+      <text x="14" y="366" fill="#94a3b8" font-size="12">Notifications &amp; TLS</text>
+    </g>
+
+    <!-- Main Desktop Content -->
+    <g transform="translate(196, 50)" font-family="Inter, system-ui, sans-serif">
+      <!-- KPI Strip -->
+      <g>
+        <rect x="0" y="0" width="132" height="62" rx="10" fill="#0f172a" stroke="#1e293b"/>
+        <text x="12" y="20" fill="#94a3b8" font-size="10.5">Running Apps</text>
+        <text x="12" y="45" fill="#f8fafc" font-size="22" font-weight="700">18</text>
+        <text x="48" y="44" fill="#34d399" font-size="10.5" font-weight="600">100% healthy</text>
+
+        <rect x="142" y="0" width="132" height="62" rx="10" fill="#0f172a" stroke="#1e293b"/>
+        <text x="154" y="20" fill="#94a3b8" font-size="10.5">Host CPU</text>
+        <text x="154" y="45" fill="#38bdf8" font-size="22" font-weight="700">12.4%</text>
+        <text x="224" y="44" fill="#64748b" font-size="10">8 cores</text>
+
+        <rect x="284" y="0" width="132" height="62" rx="10" fill="#0f172a" stroke="#1e293b"/>
+        <text x="296" y="20" fill="#94a3b8" font-size="10.5">Memory Used</text>
+        <text x="296" y="45" fill="#a5b4fc" font-size="22" font-weight="700">4.2 GB</text>
+        <text x="368" y="44" fill="#64748b" font-size="10">/ 32 GB</text>
+
+        <rect x="426" y="0" width="132" height="62" rx="10" fill="#0f172a" stroke="#1e293b"/>
+        <text x="438" y="20" fill="#94a3b8" font-size="10.5">TLS / ACME</text>
+        <text x="438" y="45" fill="#34d399" font-size="18" font-weight="700">Valid</text>
+        <text x="492" y="44" fill="#94a3b8" font-size="10">82d left</text>
+
+        <rect x="568" y="0" width="132" height="62" rx="10" fill="#0f172a" stroke="#1e293b"/>
+        <text x="580" y="20" fill="#94a3b8" font-size="10.5">Secret Vault</text>
+        <text x="580" y="45" fill="#f8fafc" font-size="18" font-weight="700">Unsealed</text>
+        <text x="665" y="44" fill="#34d399" font-size="10">24 keys</text>
+      </g>
+
+      <!-- Section Heading -->
+      <text x="0" y="92" fill="#e2e8f0" font-size="13" font-weight="700">App Portal — Auto-Discovered &amp; TLS Reverse-Proxied</text>
+
+      <!-- Bento Grid Row 1 -->
+      <g transform="translate(0, 106)">
+        <!-- Card 1 -->
+        <rect x="0" y="0" width="224" height="122" rx="12" fill="#0f172a" stroke="#1e293b"/>
+        <rect x="14" y="14" width="32" height="32" rx="8" fill="#0ea5e9" fill-opacity="0.2" stroke="#38bdf8" stroke-opacity="0.5"/>
+        <text x="30" y="35" text-anchor="middle" fill="#38bdf8" font-size="14" font-weight="700">G</text>
+        <text x="56" y="27" fill="#f8fafc" font-size="13" font-weight="600">Grafana</text>
+        <text x="56" y="42" fill="#64748b" font-family="ui-monospace, monospace" font-size="10">/grafana</text>
+        <circle cx="204" cy="24" r="4" fill="#34d399"/>
+        <path d="M14 96 L46 88 L78 92 L110 78 L142 82 L174 72 L208 75 L208 106 L14 106 Z" fill="url(#areaCyan)"/>
+        <path d="M14 96 L46 88 L78 92 L110 78 L142 82 L174 72 L208 75" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round"/>
+        <text x="14" y="64" fill="#94a3b8" font-size="10">CPU 1.4%  •  RAM 142 MB  •  SSO</text>
+
+        <!-- Card 2 -->
+        <rect x="238" y="0" width="224" height="122" rx="12" fill="#0f172a" stroke="#1e293b"/>
+        <rect x="252" y="14" width="32" height="32" rx="8" fill="#10b981" fill-opacity="0.2" stroke="#34d399" stroke-opacity="0.5"/>
+        <text x="268" y="35" text-anchor="middle" fill="#34d399" font-size="14" font-weight="700">P</text>
+        <text x="294" y="27" fill="#f8fafc" font-size="13" font-weight="600">PostgreSQL 17</text>
+        <text x="294" y="42" fill="#64748b" font-family="ui-monospace, monospace" font-size="10">Vault Tier-1 secrets</text>
+        <circle cx="442" cy="24" r="4" fill="#34d399"/>
+        <path d="M252 94 L284 90 L316 84 L348 87 L380 79 L412 81 L446 76 L446 106 L252 106 Z" fill="url(#areaEmerald)"/>
+        <path d="M252 94 L284 90 L316 84 L348 87 L380 79 L412 81 L446 76" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round"/>
+        <text x="252" y="64" fill="#94a3b8" font-size="10">CPU 2.1%  •  RAM 310 MB  •  99.98%</text>
+
+        <!-- Card 3 -->
+        <rect x="476" y="0" width="224" height="122" rx="12" fill="#0f172a" stroke="#1e293b"/>
+        <rect x="490" y="14" width="32" height="32" rx="8" fill="#6366f1" fill-opacity="0.22" stroke="#818cf8" stroke-opacity="0.5"/>
+        <text x="506" y="35" text-anchor="middle" fill="#a5b4fc" font-size="14" font-weight="700">I</text>
+        <text x="532" y="27" fill="#f8fafc" font-size="13" font-weight="600">Immich Photos</text>
+        <text x="532" y="42" fill="#64748b" font-family="ui-monospace, monospace" font-size="10">/photos • Scale-to-Zero</text>
+        <circle cx="680" cy="24" r="4" fill="#34d399"/>
+        <path d="M490 95 L522 92 L554 85 L586 89 L618 76 L650 80 L684 74 L684 106 L490 106 Z" fill="url(#areaCyan)"/>
+        <path d="M490 95 L522 92 L554 85 L586 89 L618 76 L650 80 L684 74" fill="none" stroke="#818cf8" stroke-width="2" stroke-linecap="round"/>
+        <text x="490" y="64" fill="#94a3b8" font-size="10">CPU 0.8%  •  RAM 480 MB  •  Public</text>
+      </g>
+
+      <!-- Bento Grid Row 2 -->
+      <g transform="translate(0, 242)">
+        <rect x="0" y="0" width="342" height="126" rx="12" fill="#0f172a" stroke="#1e293b"/>
+        <text x="16" y="24" fill="#e2e8f0" font-size="12" font-weight="600">Host CPU Utilization (15m • Smooth SSE)</text>
+        <text x="326" y="24" text-anchor="end" fill="#38bdf8" font-size="12" font-weight="700">12.40%</text>
+        <line x1="16" y1="50" x2="326" y2="50" stroke="#f59e0b" stroke-dasharray="4 4" stroke-opacity="0.45"/>
+        <text x="278" y="62" fill="#f59e0b" font-size="9.5" opacity="0.85">Warn 85%</text>
+        <path d="M16 102 C60 98, 100 94, 140 96 C180 98, 220 90, 260 92 C290 93, 310 89, 326 91 L326 114 L16 114 Z" fill="url(#areaCyan)"/>
+        <path d="M16 102 C60 98, 100 94, 140 96 C180 98, 220 90, 260 92 C290 93, 310 89, 326 91" fill="none" stroke="#38bdf8" stroke-width="2.2"/>
+
+        <rect x="358" y="0" width="342" height="126" rx="12" fill="#0f172a" stroke="#1e293b"/>
+        <text x="374" y="24" fill="#e2e8f0" font-size="12" font-weight="600">Built-In Capabilities — Zero Extra Containers</text>
+        <g transform="translate(374, 42)" font-size="11" fill="#cbd5e1">
+          <text x="0" y="12">✓  YARP TLS Reverse Proxy + Let's Encrypt HTTP/DNS-01</text>
+          <text x="0" y="32">✓  Envelope-Encrypted Secret Vault + RAM /run/secrets</text>
+          <text x="0" y="52">✓  Auto-Updater, S3 Backups, Agentless CVE Scanner</text>
+          <text x="0" y="72">✓  BYOK AI Assistant + 159 MCP Tools + Telegram Alerts</text>
+        </g>
+      </g>
+    </g>
+  </g>
+
+  <!-- Mobile Phone Overlay Mockup -->
+  <g transform="translate(972, 134)" filter="url(#shadow)">
+    <rect width="194" height="398" rx="28" fill="#090f1f" stroke="#334155" stroke-width="2"/>
+    <rect x="66" y="10" width="62" height="6" rx="3" fill="#1e293b"/>
+    <g transform="translate(14, 30)" font-family="Inter, system-ui, sans-serif">
+      <text x="0" y="14" fill="#f8fafc" font-size="13" font-weight="700">Dashboard</text>
+      <rect x="122" y="1" width="44" height="18" rx="9" fill="#10b981" fill-opacity="0.18"/>
+      <text x="144" y="13" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="600">PWA</text>
+
+      <!-- 2-up mobile tiles -->
+      <rect x="0" y="28" width="79" height="52" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="10" y="45" fill="#94a3b8" font-size="9.5">CPU</text>
+      <text x="10" y="67" fill="#38bdf8" font-size="16" font-weight="700">12.4%</text>
+
+      <rect x="87" y="28" width="79" height="52" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="97" y="45" fill="#94a3b8" font-size="9.5">RAM</text>
+      <text x="97" y="67" fill="#a5b4fc" font-size="16" font-weight="700">4.2 GB</text>
+
+      <!-- Mobile search -->
+      <rect x="0" y="90" width="166" height="28" rx="8" fill="#060914" stroke="#1e293b"/>
+      <text x="10" y="108" fill="#64748b" font-size="10">Filter containers…</text>
+
+      <!-- Mobile container cards -->
+      <rect x="0" y="128" width="166" height="62" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <circle cx="12" cy="145" r="3.5" fill="#34d399"/>
+      <text x="22" y="149" fill="#f8fafc" font-size="11" font-weight="600">zabbix-server</text>
+      <text x="10" y="167" fill="#94a3b8" font-size="9.5">CPU 1.8%  •  RAM 194 MB</text>
+      <text x="10" y="181" fill="#38bdf8" font-size="9">Logs  •  Exec  •  Restart</text>
+
+      <rect x="0" y="198" width="166" height="62" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <circle cx="12" cy="215" r="3.5" fill="#34d399"/>
+      <text x="22" y="219" fill="#f8fafc" font-size="11" font-weight="600">clickhouse</text>
+      <text x="10" y="237" fill="#94a3b8" font-size="9.5">CPU 2.4%  •  RAM 410 MB</text>
+      <text x="10" y="251" fill="#38bdf8" font-size="9">Logs  •  Exec  •  Restart</text>
+
+      <rect x="0" y="268" width="166" height="46" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.35"/>
+      <text x="10" y="287" fill="#7dd3fc" font-size="10" font-weight="600">Telegram Push Active</text>
+      <text x="10" y="303" fill="#94a3b8" font-size="9">18 events • Instant alerts</text>
+
+      <!-- Bottom Mobile Nav -->
+      <line x1="-14" y1="326" x2="180" y2="326" stroke="#1e293b"/>
+      <text x="12" y="346" fill="#38bdf8" font-size="9.5" font-weight="700">Portal</text>
+      <text x="58" y="346" fill="#94a3b8" font-size="9.5">Stacks</text>
+      <text x="104" y="346" fill="#94a3b8" font-size="9.5">Monitor</text>
+      <text x="148" y="346" fill="#94a3b8" font-size="9.5">More</text>
+    </g>
+  </g>
+</svg>

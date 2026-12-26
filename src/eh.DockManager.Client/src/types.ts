@@ -1761,3 +1761,34 @@ export interface StackMigrateResult {
   deployError?: string | null;
   warnings: string[];
 }
+
+export interface GitHubReleaseEntry {
+  id: number;
+  tag: string;
+  name: string;
+  body: string;
+  url: string;
+  publishedAt?: string | null;
+  prerelease: boolean;
+}
+
+export interface GitHubCommitEntry {
+  sha: string;
+  shortSha: string;
+  title: string;
+  body: string;
+  author: string;
+  authorLogin?: string;
+  date?: string | null;
+  url: string;
+}
+
+export interface GitHubChangelogResponse {
+  repo: string;
+  repoUrl: string;
+  currentVersion: string;
+  fetchedAt: string;
+  error?: string | null;
+  releases: GitHubReleaseEntry[];
+  commits: GitHubCommitEntry[];
+}

@@ -81,6 +81,7 @@ import type {
   DashboardContainerInfo,
   DashboardResponse,
   ExtendedContainerMetric,
+  GitHubChangelogResponse,
   HealthInfo,
   NetworkSummary,
   RetainedImageInfo,
@@ -156,7 +157,7 @@ const KeyboardShortcutsModal = lazy(() =>
 interface AuditFilterRequest {
   target?: string;
   category?: string;
-  tab?: 'audit' | 'updates' | 'self-update';
+  tab?: 'audit' | 'updates' | 'self-update' | 'changelog';
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1795,9 +1796,10 @@ function CommandPalette({
             { key: 'tab-volumes', label: 'Resources → Volumes', icon: 'hardDrive' as IconName, hint: 'Persistent Docker volumes & dangling prune', group: 'Views', run: () => onNavigate('resources', { tab: 'volumes' }) },
             { key: 'tab-networks', label: 'Resources → Networks', icon: 'network' as IconName, hint: 'Bridge, overlay and macvlan Docker networks', group: 'Views', run: () => onNavigate('resources', { tab: 'networks' }) },
             { key: 'tab-self-update', label: 'Activity & Updates → App Updates', icon: 'download' as IconName, hint: 'Check for DockManager updates, schedule & rollback', group: 'Views', run: () => onNavigate('audit', { tab: 'self-update' }) },
+            { key: 'tab-changelog', label: 'Activity & Updates → Changelog (GitHub)', icon: 'gitBranch' as IconName, hint: 'Live commits & releases synced automatically from GitHub', group: 'Views', run: () => onNavigate('audit', { tab: 'changelog' }) },
             { key: 'tab-sso', label: 'Access & SSO → SSO Providers (OIDC & SAML)', icon: 'shield' as IconName, hint: 'Google/Microsoft OIDC and SAML 2.0 SP/IdP', group: 'Views', run: () => onNavigate('access', { tab: 'sso' }) },
             { key: 'tab-mcp', label: 'Access & SSO → MCP API Keys', icon: 'key' as IconName, hint: 'Scoped bearer tokens for external MCP clients', group: 'Views', run: () => onNavigate('access', { tab: 'mcp' }) },
-            { key: 'tab-webhooks', label: 'Settings → Webhooks', icon: 'webhook' as IconName, hint: 'Discord, Slack, Telegram, Ntfy, Gotify & HMAC alerts', group: 'Views', run: () => onNavigate('settings', { tab: 'webhooks' }) }
+            { key: 'tab-webhooks', label: 'Settings → Notifications & Webhooks', icon: 'bell' as IconName, hint: 'Telegram, ntfy, Gotify, Discord, Slack & HMAC push alerts', group: 'Views', run: () => onNavigate('settings', { tab: 'webhooks' }) }
           ]
         : []),
       ...actions.map((a) => ({ key: `act-${a.label}`, label: a.label, icon: a.icon, hint: '', group: 'Actions', run: a.run })),
@@ -6026,7 +6028,252 @@ function MonitorView({
   );
 }
 
-type AuditTabKey = 'audit' | 'updates' | 'self-update';
+type AuditTabKey = 'audit' | 'updates' | 'self-update' | 'changelog';
+
+function ChangelogSection({ notify }: { notify: Notify }) {
+  const [data, setData] = useState<GitHubChangelogResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [mode, setMode] = useState<'commits' | 'releases'>('commits');
+  const [search, setSearch] = useState('');
+
+  const load = useCallback(async (force = false) => {
+    if (force) setRefreshing(true);
+    else setLoading(true);
+    try {
+      const res = await api.changelog(force);
+      setData(res);
+      if (!force && res.releases.length > 0 && res.commits.length === 0) {
+        setMode('releases');
+      }
+      if (force && !res.error) notify('Changelog refreshed from GitHub', 'success');
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void load(false);
+  }, [load]);
+
+  const q = search.trim().toLowerCase();
+
+  const filteredCommits = useMemo(() => {
+    const list = data?.commits ?? [];
+    if (!q) return list;
+    return list.filter((c) =>
+      `${c.title} ${c.body} ${c.author} ${c.authorLogin ?? ''} ${c.shortSha}`.toLowerCase().includes(q)
+    );
+  }, [data?.commits, q]);
+
+  const groupedCommits = useMemo(() => {
+    const groups: { day: string; items: typeof filteredCommits }[] = [];
+    const byDay = new Map<string, typeof filteredCommits>();
+    for (const c of filteredCommits) {
+      const day = c.date ? c.date.slice(0, 10) : 'Unknown date';
+      let arr = byDay.get(day);
+      if (!arr) {
+        arr = [];
+        byDay.set(day, arr);
+        groups.push({ day, items: arr });
+      }
+      arr.push(c);
+    }
+    return groups;
+  }, [filteredCommits]);
+
+  const filteredReleases = useMemo(() => {
+    const list = data?.releases ?? [];
+    if (!q) return list;
+    return list.filter((r) =>
+      `${r.tag} ${r.name} ${r.body}`.toLowerCase().includes(q)
+    );
+  }, [data?.releases, q]);
+
+  return (
+    <div className="space-y-4">
+      <Section
+        title="GitHub Changelog"
+        info="Automatically synced from GitHub. Every commit or release pushed to the repository appears here."
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {data?.repoUrl && (
+              <a
+                href={data.repoUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-ghost px-2.5 py-1 text-xs"
+              >
+                <Icon name="externalLink" className="h-3.5 w-3.5" /> {data.repo}
+              </a>
+            )}
+            <button
+              type="button"
+              className="btn-ghost px-2.5 py-1 text-xs"
+              disabled={refreshing || loading}
+              onClick={() => void load(true)}
+            >
+              <Icon name="refreshCw" className={classNames('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+              {refreshing ? 'Syncing…' : 'Sync now'}
+            </button>
+          </div>
+        }
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-ink-800">
+          <div className="flex flex-wrap items-center gap-2">
+            {data?.currentVersion && (
+              <span className="badge border border-accent-soft/35 bg-accent-soft/10 text-xs text-accent-soft">
+                Running v{data.currentVersion}
+              </span>
+            )}
+            <div className="flex items-center gap-1 rounded-lg border border-ink-800 bg-ink-950/60 p-0.5">
+              <button
+                type="button"
+                onClick={() => setMode('commits')}
+                className={classNames(
+                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                  mode === 'commits' ? 'bg-accent-soft/20 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                )}
+              >
+                Commits ({data?.commits.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('releases')}
+                className={classNames(
+                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                  mode === 'releases' ? 'bg-accent-soft/20 text-slate-100' : 'text-slate-400 hover:text-slate-200'
+                )}
+              >
+                Releases ({data?.releases.length ?? 0})
+              </button>
+            </div>
+            {data?.fetchedAt && (
+              <span className="text-[11px] text-slate-500">
+                Synced {formatExactTimestamp(data.fetchedAt)}
+              </span>
+            )}
+          </div>
+          <div className="relative w-full sm:w-64">
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter changes, SHA, author…"
+              className="input w-full py-1 text-xs"
+            />
+          </div>
+        </div>
+
+        {data?.error && (
+          <div className="mt-3">
+            <Callout tone="warn" title="GitHub sync warning">{data.error}</Callout>
+          </div>
+        )}
+
+        {loading && !data ? (
+          <div className="py-8 text-center text-sm text-slate-400">Loading changelog from GitHub…</div>
+        ) : mode === 'commits' ? (
+          <div className="mt-3 space-y-4">
+            {groupedCommits.map((grp) => (
+              <div key={grp.day} className="space-y-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-300">
+                  <Icon name="clock" className="h-3.5 w-3.5 text-slate-500" />
+                  <span>{grp.day}</span>
+                  <span className="badge border border-ink-800 bg-ink-900 text-[10px] text-slate-400">
+                    {grp.items.length}
+                  </span>
+                </div>
+                <div className="space-y-2 border-l border-ink-800 pl-3">
+                  {grp.items.map((c) => (
+                    <div
+                      key={c.sha}
+                      className="rounded-xl border border-ink-800 bg-ink-900/50 p-3 transition-colors hover:border-ink-700"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="text-sm font-medium text-slate-100 break-words">{c.title}</div>
+                          {c.body && (
+                            <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-slate-400">
+                              {c.body}
+                            </pre>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-slate-500">
+                            <span>{c.author || 'Unknown'}</span>
+                            {c.date && <span>• {formatExactTimestamp(c.date)}</span>}
+                          </div>
+                        </div>
+                        <a
+                          href={c.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="badge shrink-0 border border-ink-700 bg-ink-800/80 font-mono text-[11px] text-accent-soft hover:border-accent-soft/60"
+                          title={`Open commit ${c.sha} on GitHub`}
+                        >
+                          {c.shortSha} <Icon name="externalLink" className="ml-1 inline h-3 w-3" />
+                        </a>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+            {groupedCommits.length === 0 && (
+              <div className="py-6 text-center text-sm text-slate-400">
+                {q ? 'No commits match your filter.' : 'No commits found.'}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="mt-3 space-y-3">
+            {filteredReleases.map((r) => (
+              <div key={r.id} className="rounded-xl border border-ink-800 bg-ink-900/50 p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="badge border border-accent-soft/40 bg-accent-soft/15 font-mono text-xs text-accent-soft">
+                      {r.tag}
+                    </span>
+                    <span className="text-sm font-semibold text-slate-100">{r.name || r.tag}</span>
+                    {r.prerelease && (
+                      <span className="badge border border-amber-500/30 bg-amber-500/10 text-[10px] text-amber-300">
+                        Pre-release
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                    {r.publishedAt && <span>{formatExactTimestamp(r.publishedAt)}</span>}
+                    <a
+                      href={r.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn-ghost px-2 py-0.5 text-xs"
+                    >
+                      GitHub <Icon name="externalLink" className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+                {r.body && (
+                  <pre className="whitespace-pre-wrap break-words rounded-lg border border-ink-800/80 bg-ink-950/50 p-2.5 font-sans text-xs leading-relaxed text-slate-300">
+                    {r.body}
+                  </pre>
+                )}
+              </div>
+            ))}
+            {filteredReleases.length === 0 && (
+              <div className="rounded-xl border border-dashed border-ink-700 bg-ink-900/30 p-5 text-center text-sm text-slate-400">
+                {q
+                  ? 'No releases match your filter.'
+                  : 'No GitHub Releases published yet — switch to the Commits tab to view every live change automatically.'}
+              </div>
+            )}
+          </div>
+        )}
+      </Section>
+    </div>
+  );
+}
 
 function AuditLogsView({
   notify,
@@ -6046,7 +6293,7 @@ function AuditLogsView({
   onAskAi?: (prompt: string) => void;
 }) {
   const [localSubTab, setLocalSubTab] = useState<AuditTabKey>('audit');
-  const validSubTabs: readonly AuditTabKey[] = ['audit', 'updates', 'self-update'];
+  const validSubTabs: readonly AuditTabKey[] = ['audit', 'updates', 'self-update', 'changelog'];
   const subTab: AuditTabKey = activeTab && (validSubTabs as readonly string[]).includes(activeTab)
     ? (activeTab as AuditTabKey)
     : localSubTab;
@@ -6166,7 +6413,7 @@ function AuditLogsView({
   const auditPageVisible = usePageVisible();
 
   useEffect(() => {
-    if (!auditPageVisible || refresh <= 0 || subTab === 'self-update') return undefined;
+    if (!auditPageVisible || refresh <= 0 || subTab === 'self-update' || subTab === 'changelog') return undefined;
     // Live SSE already streams new audit events; only poll when on the updates tab so audit pagination isn't wiped.
     if (subTab === 'audit') return undefined;
     const timer = window.setInterval(() => {
@@ -6205,7 +6452,7 @@ function AuditLogsView({
         subtitle="Audit logs across Web UI, MCP agents, auto-updater, CLI, update history, and DockManager self-updates."
         info="Every server mutation records its actor, exact timestamp, category, target, and self-explained summary in SQLite WAL."
         actions={
-          subTab !== 'self-update' ? (
+          subTab !== 'self-update' && subTab !== 'changelog' ? (
             <>
               <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) void (subTab === 'audit' ? load() : loadUpdates()); }} />
               {subTab === 'audit' && (
@@ -6229,7 +6476,8 @@ function AuditLogsView({
         tabs={[
           { key: 'audit', label: 'Audit Log', icon: 'scrollText', badge: facets.total },
           { key: 'updates', label: 'Update History', icon: 'history' },
-          { key: 'self-update', label: 'App Updates', icon: 'download' }
+          { key: 'self-update', label: 'App Updates', icon: 'download' },
+          { key: 'changelog', label: 'Changelog', icon: 'gitBranch' }
         ]}
       />
 
@@ -6464,6 +6712,8 @@ function AuditLogsView({
         >
           <UpdateTimeline showTarget entries={updateEntries} />
         </Section>
+      ) : subTab === 'changelog' ? (
+        <ChangelogSection notify={notify} />
       ) : (
         <div className="space-y-4">
           <RecommendationsBar
@@ -12010,8 +12260,8 @@ function HostsView({
         actions={
           <>
             {onNavigate && (
-              <button type="button" className="btn-ghost" onClick={() => onNavigate('settings', { tab: 'webhooks' })} aria-label="Configure webhooks">
-                <Icon name="webhook" className="h-4 w-4" /> Webhooks
+              <button type="button" className="btn-ghost" onClick={() => onNavigate('settings', { tab: 'webhooks' })} aria-label="Configure push notifications">
+                <Icon name="bell" className="h-4 w-4" /> Notifications
               </button>
             )}
             <button className="btn-ghost" onClick={() => setEnrollOpen(true)} aria-label="Generate agent compose">
@@ -12382,54 +12632,619 @@ function HostForm({
   );
 }
 
-const WEBHOOK_KINDS = ['Discord', 'Telegram', 'Slack', 'Ntfy', 'Gotify', 'GenericHmac'];
-const WEBHOOK_EVENTS = ['stack.deploy', 'stack.update', 'stack.rollback', 'cve.alert', 'user.pending'];
+type NotificationProviderId = 'Telegram' | 'Ntfy' | 'Gotify' | 'Discord' | 'Slack' | 'GenericHmac';
+
+interface NotificationProviderMeta {
+  id: NotificationProviderId;
+  label: string;
+  tagline: string;
+  urlLabel: string;
+  urlPlaceholder: string;
+  secretLabel?: string;
+  secretPlaceholder?: string;
+  steps: string[];
+}
+
+const NOTIFICATION_PROVIDERS: NotificationProviderMeta[] = [
+  {
+    id: 'Telegram',
+    label: 'Telegram',
+    tagline: 'Instant mobile & desktop push via a Telegram bot',
+    urlLabel: 'Bot Token',
+    urlPlaceholder: '123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+    steps: [
+      'Open Telegram, message @BotFather, run /newbot, and copy the Bot Token.',
+      'Open your new bot in Telegram and tap Start so it is allowed to message you.',
+      'Get your numeric Chat ID from @userinfobot (or a group ID starting with -100), paste both below, Save, and click Test.'
+    ]
+  },
+  {
+    id: 'Ntfy',
+    label: 'ntfy',
+    tagline: 'Open-source push to phones & browsers (ntfy.sh or self-hosted)',
+    urlLabel: 'Topic URL',
+    urlPlaceholder: 'https://ntfy.sh/my-dockmanager-alerts',
+    secretLabel: 'Access Token (optional)',
+    secretPlaceholder: 'tk_... (only for protected topics)',
+    steps: [
+      'Pick a hard-to-guess topic name on ntfy.sh or your self-hosted ntfy server.',
+      'Subscribe to that topic in the ntfy mobile/web app, then paste the full topic URL below.'
+    ]
+  },
+  {
+    id: 'Gotify',
+    label: 'Gotify',
+    tagline: 'Self-hosted Android & web push server',
+    urlLabel: 'Gotify Message URL',
+    urlPlaceholder: 'https://gotify.example.com/message',
+    secretLabel: 'Application Token',
+    secretPlaceholder: 'Axxxxxxxxxxxxxx',
+    steps: [
+      'In Gotify, create a new Application under Apps and copy its token.',
+      'Enter your Gotify /message endpoint URL and paste the token in Application Token.'
+    ]
+  },
+  {
+    id: 'Discord',
+    label: 'Discord',
+    tagline: 'Rich embed alerts into any Discord channel',
+    urlLabel: 'Discord Webhook URL',
+    urlPlaceholder: 'https://discord.com/api/webhooks/123456789/abcdef...',
+    steps: [
+      'In Discord, open Channel Settings → Integrations → Webhooks → New Webhook.',
+      'Click Copy Webhook URL and paste it below.'
+    ]
+  },
+  {
+    id: 'Slack',
+    label: 'Slack',
+    tagline: 'Channel notifications via Slack Incoming Webhooks',
+    urlLabel: 'Slack Webhook URL',
+    urlPlaceholder: 'https://hooks.slack.com/services/T000/B000/XXXX',
+    steps: [
+      'Create an Incoming Webhook in your Slack workspace app settings.',
+      'Copy the generated https://hooks.slack.com/services/... URL and paste it below.'
+    ]
+  },
+  {
+    id: 'GenericHmac',
+    label: 'Generic Webhook',
+    tagline: 'JSON POST signed with X-Hub-Signature-256',
+    urlLabel: 'Endpoint URL',
+    urlPlaceholder: 'https://hooks.example.com/dockmanager',
+    secretLabel: 'HMAC Signing Secret (optional)',
+    secretPlaceholder: 'Shared secret for X-Hub-Signature-256',
+    steps: [
+      'Enter any HTTPS/HTTP endpoint that accepts JSON POST payloads.',
+      'Optionally set a signing secret to verify payloads via the X-Hub-Signature-256 header.'
+    ]
+  }
+];
+
+interface NotificationEventMeta {
+  id: string;
+  label: string;
+  desc: string;
+}
+
+const NOTIFICATION_EVENT_GROUPS: { group: string; events: NotificationEventMeta[] }[] = [
+  {
+    group: 'Uptime & Health',
+    events: [
+      { id: 'app.down', label: 'App Down', desc: 'Portal app failed health check' },
+      { id: 'app.recovered', label: 'App Recovered', desc: 'Portal app came back online' },
+      { id: 'host.alert', label: 'Host Alert', desc: 'CPU, memory, or disk threshold crossed' },
+      { id: 'cve.alert', label: 'CVE Alert', desc: 'New container image vulnerability found' }
+    ]
+  },
+  {
+    group: 'Stacks & Updates',
+    events: [
+      { id: 'stack.deploy', label: 'Stack Deployed', desc: 'Compose stack deployed or redeployed' },
+      { id: 'stack.update', label: 'Stack Updated', desc: 'Stack images pulled and updated' },
+      { id: 'stack.rollback', label: 'Stack Rolled Back', desc: 'Stack restored to a previous revision' },
+      { id: 'system.self_update', label: 'Self-Update', desc: 'DockManager update started' }
+    ]
+  },
+  {
+    group: 'Backups',
+    events: [
+      { id: 'backup.completed', label: 'Backup Completed', desc: 'Scheduled backup succeeded' },
+      { id: 'backup.failed', label: 'Backup Failed', desc: 'Scheduled backup encountered an error' }
+    ]
+  },
+  {
+    group: 'Security, Vault & Access',
+    events: [
+      { id: 'user.pending', label: 'User Pending', desc: 'New user waiting for admin approval' },
+      { id: 'session.revoke', label: 'Session Revoked', desc: 'User session forcibly signed out' },
+      { id: 'rbac.change', label: 'RBAC Changed', desc: 'Role or team permissions modified' },
+      { id: 'vault.secret.reveal', label: 'Secret Revealed', desc: 'Vault secret value was viewed' },
+      { id: 'vault.secret.delete', label: 'Secret Deleted', desc: 'Vault secret was deleted' },
+      { id: 'vault.secret.expiring', label: 'Secret Expiring', desc: 'Vault secret approaching expiry' },
+      { id: 'vault.container.fetch_denied', label: 'Fetch Denied', desc: 'Container secret fetch rejected' },
+      { id: 'vault.backup.export', label: 'Vault Exported', desc: 'Encrypted vault backup exported' }
+    ]
+  }
+];
+
+const ALL_NOTIFICATION_EVENTS = NOTIFICATION_EVENT_GROUPS.flatMap((g) => g.events.map((e) => e.id));
+const RECOMMENDED_NOTIFICATION_EVENTS = [
+  'app.down',
+  'app.recovered',
+  'host.alert',
+  'cve.alert',
+  'backup.failed',
+  'stack.deploy',
+  'stack.update',
+  'stack.rollback',
+  'system.self_update',
+  'user.pending',
+  'vault.secret.expiring'
+];
+
+function extractTelegramToken(url: string): string {
+  const m = url.match(/api\.telegram\.org\/bot([^/]+)/i);
+  return m ? m[1] : url;
+}
+
+function maskWebhookEndpoint(hook: WebhookInfo): string {
+  if (hook.kind === 'Telegram') {
+    return hook.chatId ? `Telegram chat ${hook.chatId}` : 'Telegram bot (missing Chat ID)';
+  }
+  try {
+    const u = new URL(hook.url);
+    return `${u.origin}${u.pathname.length > 28 ? `${u.pathname.slice(0, 28)}…` : u.pathname}`;
+  } catch {
+    return hook.url;
+  }
+}
 
 function WebhookManager({ webhooks, reload, notify }: { webhooks: WebhookInfo[]; reload: () => void; notify: Notify }) {
-  const [draft, setDraft] = useState({ name: '', kind: 'Discord', url: '', chatId: '', secret: '', events: WEBHOOK_EVENTS.join(',') });
+  const emptyDraft = {
+    id: 0,
+    name: '',
+    kind: 'Telegram' as NotificationProviderId,
+    url: '',
+    chatId: '',
+    secret: '',
+    enabled: true,
+    events: RECOMMENDED_NOTIFICATION_EVENTS
+  };
+
+  const [draft, setDraft] = useState(emptyDraft);
+  const [editingHasSecret, setEditingHasSecret] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [testingId, setTestingId] = useState<number | null>(null);
+  const [togglingId, setTogglingId] = useState<number | null>(null);
+
+  const provider = NOTIFICATION_PROVIDERS.find((p) => p.id === draft.kind) ?? NOTIFICATION_PROVIDERS[0];
+  const selectedSet = useMemo(() => new Set(draft.events), [draft.events]);
+
+  const toggleEvent = (eventId: string) => {
+    setDraft((prev) => {
+      const next = new Set(prev.events);
+      if (next.has(eventId)) next.delete(eventId);
+      else next.add(eventId);
+      return { ...prev, events: [...next] };
+    });
+  };
+
+  const startEdit = (hook: WebhookInfo) => {
+    const parsedEvents = hook.events.trim() === '*'
+      ? [...ALL_NOTIFICATION_EVENTS]
+      : hook.events.split(',').map((s) => s.trim()).filter(Boolean);
+    const kind = (NOTIFICATION_PROVIDERS.some((p) => p.id === hook.kind) ? hook.kind : 'GenericHmac') as NotificationProviderId;
+    setDraft({
+      id: hook.id,
+      name: hook.name,
+      kind,
+      url: kind === 'Telegram' ? extractTelegramToken(hook.url) : hook.url,
+      chatId: hook.chatId ?? '',
+      secret: '',
+      enabled: hook.enabled,
+      events: parsedEvents.length > 0 ? parsedEvents : [...RECOMMENDED_NOTIFICATION_EVENTS]
+    });
+    setEditingHasSecret(hook.hasSecret);
+  };
+
+  const resetForm = () => {
+    setDraft(emptyDraft);
+    setEditingHasSecret(false);
+  };
+
+  const handleSave = async () => {
+    const rawUrl = draft.url.trim();
+    if (!rawUrl) {
+      notify(draft.kind === 'Telegram' ? 'Please enter your Telegram Bot Token.' : `Please enter the ${provider.urlLabel}.`, 'error');
+      return;
+    }
+    if (draft.kind === 'Telegram' && !draft.chatId.trim()) {
+      notify('Please enter your Telegram Chat ID so the bot knows where to send messages.', 'error');
+      return;
+    }
+    if (draft.events.length === 0) {
+      notify('Select at least one event to push.', 'error');
+      return;
+    }
+
+    let finalUrl = rawUrl;
+    if (draft.kind === 'Telegram') {
+      if (!/^https?:\/\//i.test(rawUrl)) {
+        const cleanToken = rawUrl.replace(/^bot/i, '');
+        finalUrl = `https://api.telegram.org/bot${cleanToken}`;
+      }
+    }
+
+    const finalName = draft.name.trim() || `${provider.label} Alerts`;
+    setSaving(true);
+    try {
+      await api.saveWebhook({
+        id: draft.id > 0 ? draft.id : undefined,
+        name: finalName,
+        kind: draft.kind,
+        url: finalUrl,
+        chatId: draft.kind === 'Telegram' ? draft.chatId.trim() : (draft.chatId.trim() || undefined),
+        secret: draft.secret.trim() || undefined,
+        enabled: draft.enabled,
+        events: draft.events.length === ALL_NOTIFICATION_EVENTS.length ? '*' : draft.events.join(',')
+      });
+      notify(draft.id > 0 ? 'Notification channel updated' : 'Notification channel saved — click Test to verify!', 'success');
+      resetForm();
+      reload();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleEnabled = async (hook: WebhookInfo) => {
+    setTogglingId(hook.id);
+    try {
+      await api.saveWebhook({
+        id: hook.id,
+        name: hook.name,
+        kind: hook.kind,
+        url: hook.url,
+        chatId: hook.chatId ?? undefined,
+        enabled: !hook.enabled,
+        events: hook.events
+      });
+      notify(`${hook.name} ${hook.enabled ? 'paused' : 'enabled'}`, 'info');
+      reload();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleTest = async (hook: WebhookInfo) => {
+    setTestingId(hook.id);
+    try {
+      const res = await api.testWebhook(hook.id);
+      const ok = /ok|200/i.test(res.lastStatus ?? '');
+      notify(`${hook.name}: ${res.lastStatus || 'Test sent'}`, ok ? 'success' : 'error');
+      reload();
+    } catch (error) {
+      notify((error as Error).message, 'error');
+    } finally {
+      setTestingId(null);
+    }
+  };
 
   return (
-    <Section
-      title="Webhooks"
-      info="Notifications are formatted natively for each provider. Generic HMAC signs the body with X-Hub-Signature-256."
-    >
-      <div className="space-y-2">
-        {webhooks.map((hook) => (
-          <div key={hook.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-ink-800 bg-ink-900/50 p-2 text-sm">
-            <Icon name="webhook" className="h-4 w-4 text-slate-400" />
-            <span className="font-medium">{hook.name}</span>
-            <span className="badge border border-transparent bg-ink-800 text-slate-300">{hook.kind}</span>
-            <span className="min-w-0 max-w-full break-all text-xs text-slate-400">{hook.events}</span>
-            {hook.lastStatus && <span className="min-w-0 break-words text-xs text-slate-400">{hook.lastStatus}</span>}
-            <div className="ml-auto flex flex-wrap gap-1">
-              <button className="btn-ghost px-2 py-1 text-xs" onClick={async () => notify((await api.testWebhook(hook.id)).lastStatus, 'info')}><Icon name="zap" className="h-3.5 w-3.5" /> Test</button>
-              <ConfirmButton label="Delete" confirmLabel="Delete webhook" onConfirm={() => api.deleteWebhook(hook.id).then(reload)} />
+    <div className="space-y-4">
+      <Section
+        title="Active Notification Channels"
+        info="Configure Telegram, ntfy, Gotify, Discord, Slack, or Generic HMAC webhooks to receive instant push notifications for DockManager events."
+      >
+        <div className="space-y-2.5">
+          {webhooks.map((hook) => {
+            const isAll = hook.events.trim() === '*';
+            const evList = isAll ? ALL_NOTIFICATION_EVENTS : hook.events.split(',').map((s) => s.trim()).filter(Boolean);
+            const statusOk = hook.lastStatus && /ok|200/i.test(hook.lastStatus);
+            return (
+              <div
+                key={hook.id}
+                className={classNames(
+                  'rounded-xl border p-3 transition-colors',
+                  hook.enabled
+                    ? 'border-ink-800 bg-ink-900/50'
+                    : 'border-ink-800/60 bg-ink-950/40 opacity-75'
+                )}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Icon name="bell" className={classNames('h-4 w-4 shrink-0', hook.enabled ? 'text-accent-soft' : 'text-slate-500')} />
+                      <span className="font-semibold text-slate-100">{hook.name || `${hook.kind} #${hook.id}`}</span>
+                      <span className="badge border border-ink-700 bg-ink-800 text-[11px] text-slate-200">{hook.kind}</span>
+                      <span
+                        className={classNames(
+                          'badge border text-[11px]',
+                          hook.enabled
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                            : 'border-slate-600/40 bg-slate-800/60 text-slate-400'
+                        )}
+                      >
+                        {hook.enabled ? 'Enabled' : 'Paused'}
+                      </span>
+                      {hook.lastStatus && (
+                        <span
+                          className={classNames(
+                            'badge border text-[11px]',
+                            statusOk
+                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                              : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                          )}
+                          title={hook.lastFiredAt ? `Last sent ${formatExactTimestamp(hook.lastFiredAt)}` : undefined}
+                        >
+                          {hook.lastStatus}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-400 break-all">{maskWebhookEndpoint(hook)}</div>
+                    <div className="flex flex-wrap items-center gap-1 pt-1">
+                      {isAll ? (
+                        <span className="badge border border-accent-soft/30 bg-accent-soft/10 text-[11px] text-accent-soft">
+                          All events ({ALL_NOTIFICATION_EVENTS.length})
+                        </span>
+                      ) : (
+                        <>
+                          {evList.slice(0, 6).map((ev) => (
+                            <span key={ev} className="badge border border-ink-700/80 bg-ink-800/70 text-[10px] font-mono text-slate-300">
+                              {ev}
+                            </span>
+                          ))}
+                          {evList.length > 6 && (
+                            <span className="badge border border-ink-700/60 bg-ink-900 text-[10px] text-slate-400">
+                              +{evList.length - 6} more
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      className="btn-ghost px-2.5 py-1 text-xs"
+                      disabled={testingId === hook.id}
+                      onClick={() => void handleTest(hook)}
+                    >
+                      <Icon name="send" className="h-3.5 w-3.5" /> {testingId === hook.id ? 'Sending…' : 'Test'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2.5 py-1 text-xs"
+                      onClick={() => startEdit(hook)}
+                    >
+                      <Icon name="pencil" className="h-3.5 w-3.5" /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2.5 py-1 text-xs"
+                      disabled={togglingId === hook.id}
+                      onClick={() => void handleToggleEnabled(hook)}
+                    >
+                      <Icon name={hook.enabled ? 'stopCircle' : 'play'} className="h-3.5 w-3.5" /> {hook.enabled ? 'Pause' : 'Enable'}
+                    </button>
+                    <ConfirmButton label="Delete" confirmLabel="Delete channel" onConfirm={() => api.deleteWebhook(hook.id).then(reload)} />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+          {webhooks.length === 0 && (
+            <div className="rounded-xl border border-dashed border-ink-700 bg-ink-900/30 p-4 text-sm text-slate-400">
+              No push notification channels configured yet. Pick a provider below (like <strong className="text-slate-200">Telegram</strong>) to start receiving instant alerts.
+            </div>
+          )}
+        </div>
+      </Section>
+
+      <Section
+        title={draft.id > 0 ? `Edit Notification Channel (#${draft.id})` : 'Add Notification Channel'}
+        info="Choose a delivery provider, enter its credentials, and check the exact events you want pushed to you."
+        actions={
+          draft.id > 0 ? (
+            <button type="button" className="btn-ghost px-2.5 py-1 text-xs" onClick={resetForm}>
+              <Icon name="x" className="h-3.5 w-3.5" /> Cancel edit
+            </button>
+          ) : undefined
+        }
+      >
+        <div className="space-y-4">
+          {/* Step 1: Provider selection */}
+          <div className="space-y-2">
+            <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">1. Choose provider</div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+              {NOTIFICATION_PROVIDERS.map((p) => {
+                const active = draft.kind === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setDraft((prev) => ({ ...prev, kind: p.id }))}
+                    className={classNames(
+                      'flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-all',
+                      active
+                        ? 'border-accent-soft bg-accent-soft/15 text-slate-100 shadow-sm'
+                        : 'border-ink-800 bg-ink-900/50 text-slate-300 hover:border-ink-700 hover:bg-ink-900'
+                    )}
+                  >
+                    <span className="text-sm font-semibold">{p.label}</span>
+                    <span className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-slate-400">{p.tagline}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
-        ))}
-        {webhooks.length === 0 && <div className="text-sm text-slate-400">No webhooks configured.</div>}
-      </div>
-      <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-        <input className="input" placeholder="name" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-        <select className="input" value={draft.kind} onChange={(e) => setDraft({ ...draft, kind: e.target.value })}>
-          {WEBHOOK_KINDS.map((kind) => (<option key={kind}>{kind}</option>))}
-        </select>
-        <input className="input" placeholder="webhook url" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} />
-        <input className="input" placeholder="telegram chat id (optional)" value={draft.chatId} onChange={(e) => setDraft({ ...draft, chatId: e.target.value })} />
-        <input className="input" type="password" placeholder="secret / token (optional)" value={draft.secret} onChange={(e) => setDraft({ ...draft, secret: e.target.value })} />
-        <input className="input" placeholder="events" value={draft.events} onChange={(e) => setDraft({ ...draft, events: e.target.value })} />
-      </div>
-      <div className="mt-2 flex flex-wrap gap-1.5">
-        {WEBHOOK_EVENTS.map((event) => (
-          <button key={event} type="button" className="badge border border-ink-700 bg-ink-800/60 text-slate-300 hover:border-accent-soft/50" onClick={() => { const set = new Set(draft.events.split(',').map((s) => s.trim()).filter(Boolean)); if (set.has(event)) set.delete(event); else set.add(event); setDraft({ ...draft, events: [...set].join(',') }); }}>
-            {event}
-          </button>
-        ))}
-      </div>
-      <button className="btn-primary mt-3" onClick={async () => { try { await api.saveWebhook(draft); notify('Webhook saved', 'success'); reload(); } catch (error) { notify((error as Error).message, 'error'); } }}>
-        <Icon name="plus" className="h-4 w-4" /> Add webhook
-      </button>
-    </Section>
+
+          {/* Setup guide for selected provider */}
+          <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 p-3 text-xs text-slate-300">
+            <div className="mb-1.5 flex items-center gap-1.5 font-semibold text-sky-300">
+              <Icon name="info" className="h-3.5 w-3.5 shrink-0" /> How to set up {provider.label}
+            </div>
+            <ol className="list-decimal space-y-1 pl-4 text-slate-300/90">
+              {provider.steps.map((step, i) => (
+                <li key={i}>{step}</li>
+              ))}
+            </ol>
+          </div>
+
+          {/* Step 2: Provider credentials */}
+          <div className="space-y-2">
+            <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">2. Channel details</div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Channel name" hint="Friendly label shown in your list">
+                <input
+                  className="input w-full"
+                  placeholder={`My ${provider.label} Alerts`}
+                  value={draft.name}
+                  onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                />
+              </Field>
+              <Field
+                label={provider.urlLabel}
+                hint={draft.kind === 'Telegram' ? 'Paste the raw token from @BotFather (full Telegram Bot API URL also works).' : undefined}
+              >
+                <input
+                  className="input w-full font-mono text-xs"
+                  type={draft.kind === 'Telegram' ? 'password' : 'text'}
+                  placeholder={provider.urlPlaceholder}
+                  value={draft.url}
+                  onChange={(e) => setDraft({ ...draft, url: e.target.value })}
+                />
+              </Field>
+              {draft.kind === 'Telegram' && (
+                <Field label="Telegram Chat ID" hint="Your user ID (e.g. 123456789) or group/channel ID (e.g. -1001234567890).">
+                  <input
+                    className="input w-full font-mono text-xs"
+                    placeholder="123456789"
+                    value={draft.chatId}
+                    onChange={(e) => setDraft({ ...draft, chatId: e.target.value })}
+                  />
+                </Field>
+              )}
+              {provider.secretLabel && (
+                <Field
+                  label={provider.secretLabel}
+                  hint={editingHasSecret && draft.id > 0 ? 'Leave blank to keep existing saved secret.' : undefined}
+                >
+                  <input
+                    className="input w-full font-mono text-xs"
+                    type="password"
+                    placeholder={editingHasSecret && draft.id > 0 ? '•••••••• (unchanged)' : provider.secretPlaceholder}
+                    value={draft.secret}
+                    onChange={(e) => setDraft({ ...draft, secret: e.target.value })}
+                  />
+                </Field>
+              )}
+            </div>
+          </div>
+
+          {/* Step 3: Events checklist */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">3. Events to push</span>
+                <span className="badge border border-ink-700 bg-ink-800 text-[11px] text-slate-200">
+                  {selectedSet.size} / {ALL_NOTIFICATION_EVENTS.length} selected
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => setDraft((prev) => ({ ...prev, events: [...RECOMMENDED_NOTIFICATION_EVENTS] }))}
+                >
+                  Recommended
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => setDraft((prev) => ({ ...prev, events: [...ALL_NOTIFICATION_EVENTS] }))}
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost px-2 py-1 text-xs"
+                  onClick={() => setDraft((prev) => ({ ...prev, events: [] }))}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              {NOTIFICATION_EVENT_GROUPS.map((grp) => (
+                <div key={grp.group} className="rounded-xl border border-ink-800 bg-ink-900/40 p-3">
+                  <div className="mb-2 text-xs font-semibold text-slate-200">{grp.group}</div>
+                  <div className="space-y-1.5">
+                    {grp.events.map((ev) => {
+                      const checked = selectedSet.has(ev.id);
+                      return (
+                        <button
+                          key={ev.id}
+                          type="button"
+                          onClick={() => toggleEvent(ev.id)}
+                          className={classNames(
+                            'flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors',
+                            checked
+                              ? 'border-accent-soft/60 bg-accent-soft/10 text-slate-100'
+                              : 'border-ink-800/80 bg-ink-950/30 text-slate-400 hover:border-ink-700 hover:text-slate-200'
+                          )}
+                        >
+                          <span
+                            className={classNames(
+                              'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border',
+                              checked
+                                ? 'border-accent-soft bg-accent-soft text-ink-950'
+                                : 'border-ink-600 bg-ink-900'
+                            )}
+                          >
+                            {checked && <Icon name="check" className="h-3 w-3" />}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-medium text-slate-100">{ev.label}</span>
+                              <span className="font-mono text-[10px] text-slate-500">{ev.id}</span>
+                            </span>
+                            <span className="block text-[11px] text-slate-400">{ev.desc}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-800 pt-3">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+              <Toggle checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} label="Channel enabled" />
+              <span>Enabled immediately</span>
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {draft.id > 0 && (
+                <button type="button" className="btn-ghost" onClick={resetForm}>
+                  Cancel
+                </button>
+              )}
+              <button type="button" className="btn-primary" disabled={saving} onClick={() => void handleSave()}>
+                <Icon name={draft.id > 0 ? 'check' : 'plus'} className="h-4 w-4" />
+                {saving ? 'Saving…' : draft.id > 0 ? 'Save changes' : `Add ${provider.label} channel`}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Section>
+    </div>
   );
 }
 
@@ -14854,8 +15669,8 @@ function SettingsView({
         eyebrow="Platform"
         title="Settings"
         icon="settings"
-        subtitle="Server identity, TLS certificate, Let’s Encrypt, webhooks, disaster-recovery backups and system information."
-        info="Set the hostname DockManager publishes under so portal links and TLS line up with DNS, configure outbound webhooks, or back up and restore your SQLite + Vault + stack data."
+        subtitle="Server identity, TLS certificate, Let’s Encrypt, push notifications, disaster-recovery backups and system information."
+        info="Set the hostname DockManager publishes under so portal links and TLS line up with DNS, configure push notifications (Telegram, ntfy, Gotify, Discord, Slack, HMAC), or back up and restore your SQLite + Vault + stack data."
       />
 
       <Tabs
@@ -14863,7 +15678,7 @@ function SettingsView({
         onChange={setTab}
         tabs={[
           { key: 'general', label: 'General & TLS', icon: 'globe' },
-          { key: 'webhooks', label: 'Webhooks', icon: 'webhook', badge: webhooks.length },
+          { key: 'webhooks', label: 'Notifications', icon: 'bell', badge: webhooks.length },
           { key: 'backup', label: 'Backup & Restore', icon: 'database' },
           { key: 'system', label: 'Display & System', icon: 'monitor' }
         ]}

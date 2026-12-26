@@ -4793,7 +4793,16 @@ public sealed class WebhookNotifier : IEventNotifier
             }
             case WebhookKind.Telegram:
             {
-                var url = hook.Url.TrimEnd('/') + "/sendMessage";
+                var trimmed = (hook.Url ?? string.Empty).Trim().TrimEnd('/');
+                if (string.IsNullOrEmpty(trimmed) && !string.IsNullOrEmpty(secret))
+                    trimmed = $"https://api.telegram.org/bot{secret.Trim()}";
+                else if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    && !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                    && trimmed.Contains(':', StringComparison.Ordinal))
+                    trimmed = $"https://api.telegram.org/bot{trimmed}";
+                var url = trimmed.EndsWith("/sendMessage", StringComparison.OrdinalIgnoreCase)
+                    ? trimmed
+                    : trimmed + "/sendMessage";
                 await PostJsonAsync(client, url, new
                 {
                     chat_id = hook.ChatId,

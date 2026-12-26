@@ -74,9 +74,8 @@ If a future agent would benefit from knowing it, it belongs in the bundle.
    means an independent check — a human sign-off (`human:<id>`) or a deterministic process
    (`process:<id>`). If your change invalidates an existing `verified` entry, a `stale_after`,
    or a previously stated fact, say so in the log entry and in the affected concept.
-6. **Keep the indexes in sync** whenever concepts are added, renamed, moved, or removed; an
-   index entry's description must match the target concept's `description` verbatim.
-7. **Then report.** The OKF update is part of the change, not a follow-up.
+6. **Keep the indexes and `README.md` in sync** whenever concepts are added, renamed, moved, or removed (an index entry's description must match the target concept's `description` verbatim), and whenever features, ports, environment variables, deployment compose files, MCP tool counts, or dependencies change, update [`README.md`](README.md) in the same task so it never drifts behind the app.
+7. **Then report.** The OKF and `README.md` updates are part of the change, not a follow-up.
 
 ## 3. `log.md` rule — append only, oldest first
 
@@ -153,7 +152,8 @@ If a future agent would benefit from knowing it, it belongs in the bundle.
 - [ ] `okf/log.md` entry appended at the end of the file.
 - [ ] Every affected concept updated; `generated.at` refreshed.
 - [ ] New knowledge captured as a concept and linked; indexes updated and consistent.
-- [ ] No contradiction left between the bundle, the code, and `PROMPT.md`.
+- [ ] `README.md` updated if user-facing features, ports, configuration, deploy YAML, or tool counts changed.
+- [ ] No contradiction left between the bundle, `README.md`, the code, and `PROMPT.md`.
 
 ## 7. When something is off
 

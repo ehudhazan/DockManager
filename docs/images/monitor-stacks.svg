@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" role="img" aria-label="eh.DockManager Host Monitor and 60-App Stacks Template Catalog">
+  <defs>
+    <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050814"/>
+      <stop offset="100%" stop-color="#0a1128"/>
+    </linearGradient>
+    <linearGradient id="cpuFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="netFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="460" rx="18" fill="url(#bg2)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Left Panel: Host Monitor -->
+  <g transform="translate(28, 28)" font-family="Inter, system-ui, sans-serif">
+    <rect width="558" height="404" rx="14" fill="#0b1120" stroke="#1e293b" stroke-width="1.5"/>
+    <text x="20" y="32" fill="#38bdf8" font-size="11" font-weight="700" letter-spacing="0.8">REAL-TIME OBSERVABILITY</text>
+    <text x="20" y="54" fill="#f8fafc" font-size="18" font-weight="700">Host Monitor — Ultra-Low Overhead</text>
+    <text x="20" y="73" fill="#94a3b8" font-size="11.5">Smooth SSE telemetry • 1m–1M history • Per-CPU, RAM, Disk I/O, Mounts, Sensors &amp; Alerts</text>
+
+    <!-- Donut + KPIs -->
+    <g transform="translate(20, 92)">
+      <rect width="166" height="122" rx="12" fill="#0f172a" stroke="#1e293b"/>
+      <circle cx="83" cy="60" r="38" fill="none" stroke="#1e293b" stroke-width="9"/>
+      <circle cx="83" cy="60" r="38" fill="none" stroke="#38bdf8" stroke-width="9" stroke-dasharray="48 240" stroke-linecap="round" transform="rotate(-90 83 60)"/>
+      <text x="83" y="64" text-anchor="middle" fill="#f8fafc" font-size="16" font-weight="700">18.42%</text>
+      <text x="83" y="112" text-anchor="middle" fill="#94a3b8" font-size="10.5">Total CPU (exact match)</text>
+
+      <!-- CPU Chart -->
+      <rect x="178" y="0" width="340" height="122" rx="12" fill="#0f172a" stroke="#1e293b"/>
+      <text x="192" y="22" fill="#e2e8f0" font-size="11.5" font-weight="600">CPU Utilization</text>
+      <text x="504" y="22" text-anchor="end" fill="#38bdf8" font-size="11.5" font-weight="700">18.42%</text>
+      <line x1="192" y1="42" x2="504" y2="42" stroke="#f59e0b" stroke-dasharray="4 4" stroke-opacity="0.5"/>
+      <text x="458" y="53" fill="#f59e0b" font-size="9.5">Warn 85%</text>
+      <path d="M192 94 C230 92, 260 88, 300 90 C340 92, 380 86, 420 88 C460 89, 485 85, 504 87 L504 110 L192 110 Z" fill="url(#cpuFill)"/>
+      <path d="M192 94 C230 92, 260 88, 300 90 C340 92, 380 86, 420 88 C460 89, 485 85, 504 87" fill="none" stroke="#38bdf8" stroke-width="2.2"/>
+    </g>
+
+    <!-- Network & Disk Chart -->
+    <g transform="translate(20, 226)">
+      <rect width="518" height="156" rx="12" fill="#0f172a" stroke="#1e293b"/>
+      <text x="16" y="24" fill="#e2e8f0" font-size="12" font-weight="600">Network &amp; Disk I/O (60s Batched SQLite WAL)</text>
+      <text x="502" y="24" text-anchor="end" fill="#34d399" font-size="11">↓ 14.2 MB/s   ↑ 3.8 MB/s</text>
+      <path d="M16 118 C80 110, 140 96, 200 104 C260 112, 320 82, 380 90 C430 96, 470 78, 502 84 L502 136 L16 136 Z" fill="url(#netFill)"/>
+      <path d="M16 118 C80 110, 140 96, 200 104 C260 112, 320 82, 380 90 C430 96, 470 78, 502 84" fill="none" stroke="#34d399" stroke-width="2.2"/>
+      <path d="M16 126 C90 124, 160 118, 230 121 C300 124, 370 114, 440 116 C470 117, 490 115, 502 116" fill="none" stroke="#818cf8" stroke-width="2" stroke-dasharray="5 3"/>
+      <text x="16" y="149" fill="#64748b" font-size="10">Ranges: 1m  5m  15m  30m  1h  12h  1d  7d  1M   •   Workstation GC &lt; 300 MB RAM</text>
+    </g>
+  </g>
+
+  <!-- Right Panel: Compose Stacks & 60-App Catalog -->
+  <g transform="translate(614, 28)" font-family="Inter, system-ui, sans-serif">
+    <rect width="558" height="404" rx="14" fill="#0b1120" stroke="#1e293b" stroke-width="1.5"/>
+    <text x="20" y="32" fill="#a5b4fc" font-size="11" font-weight="700" letter-spacing="0.8">1-CLICK DEPLOYMENT &amp; GITOPS</text>
+    <text x="20" y="54" fill="#f8fafc" font-size="18" font-weight="700">60-App Compose Template Catalog</text>
+    <text x="20" y="73" fill="#94a3b8" font-size="11.5">Auto-generates secure secrets • Real compose.yaml on disk • Works in UI, MCP &amp; AI</text>
+
+    <!-- Category Counter Pills -->
+    <g transform="translate(20, 90)" font-size="10.5" font-weight="600">
+      <rect x="0" y="0" width="66" height="24" rx="12" fill="#38bdf8" fill-opacity="0.18" stroke="#38bdf8" stroke-opacity="0.5"/>
+      <text x="33" y="16" text-anchor="middle" fill="#e0f2fe">All (60)</text>
+
+      <rect x="74" y="0" width="104" height="24" rx="12" fill="#0f172a" stroke="#1e293b"/>
+      <text x="126" y="16" text-anchor="middle" fill="#cbd5e1">Databases (18)</text>
+
+      <rect x="186" y="0" width="108" height="24" rx="12" fill="#0f172a" stroke="#1e293b"/>
+      <text x="240" y="16" text-anchor="middle" fill="#cbd5e1">Monitoring (11)</text>
+
+      <rect x="302" y="0" width="94" height="24" rx="12" fill="#0f172a" stroke="#1e293b"/>
+      <text x="349" y="16" text-anchor="middle" fill="#cbd5e1">Networking (8)</text>
+
+      <rect x="404" y="0" width="114" height="24" rx="12" fill="#0f172a" stroke="#1e293b"/>
+      <text x="461" y="16" text-anchor="middle" fill="#cbd5e1">AI / Media / Dev</text>
+    </g>
+
+    <!-- Template Cards Grid -->
+    <g transform="translate(20, 128)">
+      <rect x="0" y="0" width="166" height="74" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="12" y="22" fill="#f8fafc" font-size="12" font-weight="600">SQL Server 2022</text>
+      <text x="12" y="38" fill="#64748b" font-size="10">Databases • 3 vars</text>
+      <text x="12" y="60" fill="#38bdf8" font-size="10" font-weight="600">Deploy →</text>
+
+      <rect x="176" y="0" width="166" height="74" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="188" y="22" fill="#f8fafc" font-size="12" font-weight="600">ClickHouse</text>
+      <text x="188" y="38" fill="#64748b" font-size="10">Databases • 3 vars</text>
+      <text x="188" y="60" fill="#38bdf8" font-size="10" font-weight="600">Deploy →</text>
+
+      <rect x="352" y="0" width="166" height="74" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="364" y="22" fill="#f8fafc" font-size="12" font-weight="600">Zabbix + Postgres</text>
+      <text x="364" y="38" fill="#64748b" font-size="10">Monitoring • 4 vars</text>
+      <text x="364" y="60" fill="#34d399" font-size="10" font-weight="600">Ready →</text>
+
+      <rect x="0" y="84" width="166" height="74" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="12" y="106" fill="#f8fafc" font-size="12" font-weight="600">PostgreSQL 17</text>
+      <text x="12" y="122" fill="#64748b" font-size="10">Databases • Timescale/Qdrant</text>
+      <text x="12" y="144" fill="#38bdf8" font-size="10" font-weight="600">Deploy →</text>
+
+      <rect x="176" y="84" width="166" height="74" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="188" y="106" fill="#f8fafc" font-size="12" font-weight="600">Ollama + Open WebUI</text>
+      <text x="188" y="122" fill="#64748b" font-size="10">AI • Local LLMs</text>
+      <text x="188" y="144" fill="#38bdf8" font-size="10" font-weight="600">Deploy →</text>
+
+      <rect x="352" y="84" width="166" height="74" rx="10" fill="#0f172a" stroke="#1e293b"/>
+      <text x="364" y="106" fill="#f8fafc" font-size="12" font-weight="600">Kafka / RabbitMQ</text>
+      <text x="364" y="122" fill="#64748b" font-size="10">Messaging • NATS</text>
+      <text x="364" y="144" fill="#38bdf8" font-size="10" font-weight="600">Deploy →</text>
+    </g>
+
+    <!-- YAML Editor Snippet -->
+    <g transform="translate(20, 298)" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">
+      <rect width="518" height="84" rx="10" fill="#060914" stroke="#1e293b"/>
+      <text x="14" y="22" fill="#7dd3fc">services:</text>
+      <text x="26" y="38" fill="#a5b4fc">app:</text>
+      <text x="40" y="54" fill="#cbd5e1">image: <tspan fill="#34d399">grafana/grafana:latest</tspan></text>
+      <text x="40" y="70" fill="#cbd5e1">labels: <tspan fill="#fbbf24">["eh.portal.enable=true", "eh.portal.auth=sso"]</tspan></text>
+    </g>
+  </g>
+</svg>

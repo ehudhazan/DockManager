@@ -46,6 +46,8 @@ LABEL org.opencontainers.image.version="${APP_VERSION}" org.opencontainers.image
 ENV APP_UID=64198 \
     APP_GID=64198 \
     DOTNET_EnableDiagnostics=0 \
+    DOTNET_gcServer=0 \
+    DOTNET_GCConserveMemory=5 \
     EHDM_DATA_DIR=/data
 WORKDIR /app
 COPY --from=server-build /app/publish/ ./

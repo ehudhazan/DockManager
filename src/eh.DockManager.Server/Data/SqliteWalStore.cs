@@ -28,7 +28,9 @@ public sealed class SqliteWalStore
         {
             DataSource = _dbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Default,
+            DefaultTimeout = 10,
+            ForeignKeys = true,
             Pooling = true
         }.ToString();
     }
@@ -39,18 +41,20 @@ public sealed class SqliteWalStore
     {
         var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var pragma = conn.CreateCommand();
+        pragma.CommandText = "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;";
+        await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         return conn;
     }
 
-    private static async Task<SqliteCommand> CmdAsync(SqliteConnection conn, string sql,
+    private static Task<SqliteCommand> CmdAsync(SqliteConnection conn, string sql,
         CancellationToken ct, params (string Name, object? Value)[] args)
     {
         var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
         foreach (var (name, value) in args)
             cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
-        await Task.CompletedTask.ConfigureAwait(false);
-        return cmd;
+        return Task.FromResult(cmd);
     }
 
     /// <summary>Creates the schema, enables WAL, and applies durability pragmas.</summary>
@@ -1492,6 +1496,10 @@ public sealed class SqliteWalStore
 
     public async Task<List<AuditLog>> GetAuditLogsAsync(int limit = 200, CancellationToken ct = default)
         => await QueryAsync("SELECT * FROM AuditLogs ORDER BY Id DESC LIMIT $l", MapAudit, ct, ("$l", limit))
+            .ConfigureAwait(false);
+
+    public async Task<List<AuditLog>> GetAuditLogsSinceAsync(long afterId, int limit = 100, CancellationToken ct = default)
+        => await QueryAsync("SELECT * FROM AuditLogs WHERE Id > $id ORDER BY Id ASC LIMIT $l", MapAudit, ct, ("$id", afterId), ("$l", limit))
             .ConfigureAwait(false);
 
     public async Task<(List<AuditLog> Items, int Total)> QueryAuditLogsAsync(

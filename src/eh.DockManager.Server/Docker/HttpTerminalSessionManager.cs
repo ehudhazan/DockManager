@@ -176,21 +176,32 @@ public sealed class HttpTerminalSession : IAsyncDisposable
         _ = Task.Run(PumpLoopAsync);
     }
 
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+
     public async Task WriteInputAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct)
     {
         if (IsClosed || _disposed) throw new InvalidOperationException("Terminal session is closed.");
         Touch();
-        if (_dockerStream is not null)
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            await _dockerStream.WriteAsync(bytes, ct).ConfigureAwait(false);
-            await _dockerStream.FlushAsync(ct).ConfigureAwait(false);
+            if (IsClosed || _disposed) throw new InvalidOperationException("Terminal session is closed.");
+            if (_dockerStream is not null)
+            {
+                await _dockerStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                await _dockerStream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            else if (_upstreamWs is not null && _upstreamWs.State == WebSocketState.Open)
+            {
+                var framed = new byte[bytes.Length + 1];
+                framed[0] = 0; // K8s v4 stdin channel
+                bytes.Span.CopyTo(framed.AsSpan(1));
+                await _upstreamWs.SendAsync(framed, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+            }
         }
-        else if (_upstreamWs is not null && _upstreamWs.State == WebSocketState.Open)
+        finally
         {
-            var framed = new byte[bytes.Length + 1];
-            framed[0] = 0; // K8s v4 stdin channel
-            bytes.Span.CopyTo(framed.AsSpan(1));
-            await _upstreamWs.SendAsync(framed, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+            _writeGate.Release();
         }
     }
 

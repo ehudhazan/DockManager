@@ -13,6 +13,7 @@ import {
   Section,
   StatTile,
   formatBytes,
+  usePageVisible,
   usePersistentState,
   type Notify
 } from '../ui';
@@ -71,13 +72,14 @@ export function VolumesView({
     api.volumes(activeHost).then((r) => setVolumes(r.volumes ?? [])).catch(() => setVolumes([]));
   }, [activeHost]);
 
-  useEffect(load, [load]);
+  const pageVisible = usePageVisible();
 
   useEffect(() => {
-    if (refresh <= 0) return undefined;
+    if (pageVisible) load();
+    if (!pageVisible || refresh <= 0) return undefined;
     const timer = window.setInterval(load, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [load, refresh]);
+  }, [load, refresh, pageVisible]);
 
   const filtered = volumes.filter((v) =>
     `${v.name} ${v.driver} ${v.mountpoint}`.toLowerCase().includes(query.trim().toLowerCase())
@@ -552,13 +554,14 @@ export function NetworksView({
     api.containers(activeHost).then(setContainers).catch(() => setContainers([]));
   }, [activeHost]);
 
-  useEffect(load, [load]);
+  const pageVisible = usePageVisible();
 
   useEffect(() => {
-    if (refresh <= 0) return undefined;
+    if (pageVisible) load();
+    if (!pageVisible || refresh <= 0) return undefined;
     const timer = window.setInterval(load, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [load, refresh]);
+  }, [load, refresh, pageVisible]);
 
   const filtered = networks.filter((n) =>
     `${n.Name} ${n.Driver} ${n.Scope} ${n.IPAM?.Config?.[0]?.Subnet ?? ''}`

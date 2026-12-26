@@ -282,6 +282,10 @@ public sealed class PortalProxyConfigurator
         var selfHost = Environment.MachineName;
         var selfOverride = Environment.GetEnvironmentVariable("EHDM_SELF_CONTAINER");
 
+        var existingBySubdomain = (await _store.GetPortalAppsAsync(ct).ConfigureAwait(false))
+            .GroupBy(a => a.Subdomain, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
         foreach (var host in hosts.Where(h => h.Enabled))
         {
             try
@@ -967,6 +971,10 @@ public sealed class PortalDiscoveryService : BackgroundService
         var seenContainerIds = new HashSet<string>(StringComparer.Ordinal);
         var reconciledHostIds = new HashSet<long>();
 
+        var existingBySubdomain = (await _store.GetPortalAppsAsync(ct).ConfigureAwait(false))
+            .GroupBy(a => a.Subdomain, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
         foreach (var host in hosts.Where(h => h.Enabled))
         {
             DockerSocketClient client;
@@ -993,17 +1001,19 @@ public sealed class PortalDiscoveryService : BackgroundService
                     var expose = ShouldExpose(labels, container, name);
                     if (!expose)
                     {
-                        var legacy = await _store.GetPortalAppBySubdomainAsync(Slug(name ?? containerId), ct)
-                            .ConfigureAwait(false);
-                        if (legacy is { AutoDiscovered: true, Manual: false })
+                        var legacySlug = Slug(name ?? containerId);
+                        if (existingBySubdomain.TryGetValue(legacySlug, out var legacy) && legacy is { AutoDiscovered: true, Manual: false })
+                        {
                             await _store.DeleteAutoDiscoveredPortalAppAsync(containerId, ct).ConfigureAwait(false);
+                            existingBySubdomain.Remove(legacySlug);
+                        }
                         continue;
                     }
 
                     seenContainerIds.Add(containerId);
                     var subdomain = ResolveSubdomain(labels, name, containerId);
                     var port = ResolvePort(labels, container);
-                    var existing = await _store.GetPortalAppBySubdomainAsync(subdomain, ct).ConfigureAwait(false);
+                    existingBySubdomain.TryGetValue(subdomain, out var existing);
                     if (existing is { Manual: true }) continue;
 
                     var nextName = labels.TryGetValue("eh.portal.name", out var nameLabel) ? nameLabel : (name ?? subdomain);
@@ -1229,12 +1239,32 @@ public static class PortalRouteSecurity
         return true;
     }
 
+    private static long _lastRateSweepMs;
+
     public static bool TryConsumeRateLimit(string subdomain, IPAddress? remoteIp, int limitPerMinute)
     {
         if (limitPerMinute <= 0) return true;
         var key = $"{subdomain}:{remoteIp?.ToString() ?? "unknown"}";
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var cutoff = nowMs - 60_000;
+
+        // Periodically evict stale IP buckets so internet-facing portals never leak memory.
+        var lastSweep = Interlocked.Read(ref _lastRateSweepMs);
+        if (RateBuckets.Count > 256 && nowMs - lastSweep > 60_000
+            && Interlocked.CompareExchange(ref _lastRateSweepMs, nowMs, lastSweep) == lastSweep)
+        {
+            foreach (var kv in RateBuckets)
+            {
+                lock (kv.Value)
+                {
+                    while (kv.Value.Count > 0 && kv.Value.Peek() < cutoff)
+                        kv.Value.Dequeue();
+                    if (kv.Value.Count == 0)
+                        RateBuckets.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
         var queue = RateBuckets.GetOrAdd(key, _ => new Queue<long>());
         lock (queue)
         {

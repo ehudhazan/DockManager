@@ -25,11 +25,11 @@ html.dark {
   --scroll-thumb-hover: #465a8e;
 
   /* Luminous Glass surface tokens (Dark) */
-  --glass-card-bg: rgba(16, 23, 44, 0.68);
-  --glass-card-border: rgba(139, 158, 224, 0.16);
+  --glass-card-bg: rgba(16, 23, 44, 0.88);
+  --glass-card-border: rgba(139, 158, 224, 0.18);
   --glass-card-highlight: rgba(255, 255, 255, 0.08);
-  --glass-chrome-bg: rgba(11, 16, 32, 0.72);
-  --glass-chrome-border: rgba(148, 163, 224, 0.13);
+  --glass-chrome-bg: rgba(11, 16, 32, 0.82);
+  --glass-chrome-border: rgba(148, 163, 224, 0.14);
 
   /* Semantic status tokens (Dark) */
   --tone-ok-bg: rgba(16, 185, 129, 0.14);
@@ -78,10 +78,10 @@ html.light {
   --scroll-thumb-hover: #94a3b8;
 
   /* Luminous Glass surface tokens (Light) */
-  --glass-card-bg: rgba(255, 255, 255, 0.82);
-  --glass-card-border: rgba(99, 102, 241, 0.14);
-  --glass-card-highlight: rgba(255, 255, 255, 0.9);
-  --glass-chrome-bg: rgba(244, 247, 252, 0.8);
+  --glass-card-bg: rgba(255, 255, 255, 0.94);
+  --glass-card-border: rgba(99, 102, 241, 0.15);
+  --glass-card-highlight: rgba(255, 255, 255, 0.95);
+  --glass-chrome-bg: rgba(244, 247, 252, 0.88);
   --glass-chrome-border: rgba(99, 102, 241, 0.12);
 
   /* Semantic status tokens (Light) */
@@ -157,21 +157,35 @@ body {
   overscroll-behavior: none;
 }
 
+/* Use a GPU-composited fixed pseudo-element instead of background-attachment: fixed
+   so scrolling never forces full-viewport repaints. */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+}
+
 html.dark body {
+  background: #060914;
+}
+
+html.dark body::before {
   background:
     radial-gradient(820px 460px at 14% -8%, rgba(56, 189, 248, 0.13), transparent 62%),
     radial-gradient(760px 480px at 88% -6%, rgba(139, 92, 246, 0.14), transparent 64%),
-    radial-gradient(640px 420px at 50% 108%, rgba(16, 185, 129, 0.06), transparent 66%),
-    #060914;
-  background-attachment: fixed;
+    radial-gradient(640px 420px at 50% 108%, rgba(16, 185, 129, 0.06), transparent 66%);
 }
 
 html.light body {
+  background: #f4f7fc;
+}
+
+html.light body::before {
   background:
     radial-gradient(820px 460px at 14% -8%, rgba(56, 189, 248, 0.10), transparent 62%),
-    radial-gradient(760px 480px at 88% -6%, rgba(99, 102, 241, 0.09), transparent 64%),
-    #f4f7fc;
-  background-attachment: fixed;
+    radial-gradient(760px 480px at 88% -6%, rgba(99, 102, 241, 0.09), transparent 64%);
 }
 
 /* Light-mode contrast fallbacks for dark-first Tailwind utility shades across views. */
@@ -300,9 +314,7 @@ kbd {
   .card {
     background: var(--glass-card-bg);
     border-color: var(--glass-card-border);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    @apply rounded-2xl border transition-all duration-200;
+    @apply rounded-2xl border transition-colors duration-200;
   }
   .glass-chrome {
     background: var(--glass-chrome-bg);

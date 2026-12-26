@@ -4,7 +4,7 @@ title: eh.DockManager
 description: Home-server and enterprise container/cluster control plane, port 443 reverse proxy and app portal, auto-updater, and MCP server built on .NET 11 and React 19.
 tags: [project, dockmanager, architecture]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-25T15:25:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-26T09:29:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -42,7 +42,7 @@ build rules.[^prompt-md]
 | Auth, RBAC & sessions | Local password, passkeys/WebAuthn, TOTP, Google/Microsoft OIDC, SAML 2.0 SP and IdP, revocable `UserSession` ledger, and enterprise `CustomRole`/`Team` RBAC (`RbacService`, including seeded `Vault Auditor`/`Vault Viewer`/`Vault Editor`/`Vault Administrator` roles) |
 | Built-in Secret Vault | DEK/KEK envelope-encrypted secrets, RAM `tmpfs` `/run/secrets` (`..v*`/`..data` atomic swap), isolated port `8444` / `vault.ehdm.internal` mTLS & 30s wrapped-token pull API, `--vault-exec` bridge, one-click Env-to-Vault migration, Dual-CA rollover, and portable `.ehvault` + full-system cross-host backups |
 | AI assistant & recommendations | Contextual `RecommendationsEngine` and BYOK `LlmAssistantService` supporting 7 providers (including pure-C# AWS SigV4 for Bedrock) with read-only auto MCP calls and user-confirmed/TOTP-guarded write actions |
-| MCP server, webhooks & audit | `/mcp` JSON-RPC 2.0 (157 tools, hard-blocking `vault:reveal`/`vault:backup`) over scoped bearer tokens, multi-provider webhooks, `AuditLogEnricher` plain-English explanations (`ActorKind.Container` + `"Vault & Secrets"`), and universal mutating-API audit coverage |
+| MCP server, webhooks & audit | `/mcp` JSON-RPC 2.0 (159 tools, hard-blocking `vault:reveal`/`vault:backup`) over scoped bearer tokens, multi-provider webhooks, `AuditLogEnricher` plain-English explanations (`ActorKind.Container` + `"Vault & Secrets"`), and universal mutating-API audit coverage |
 | Network metrics & transport | 24-hour in-memory traffic & host metrics history (`MonitorView`), automatic terminal downgrade (`WS → HTTP-SSE → HTTP-LongPoll`), and SSE-to-poll fallback |
 | Frontend | Vite + React 19 + TypeScript + Tailwind; Dark/Light/System themes with a single tuned enterprise spacing scale, deep-linked 4-group IA + My Account (`routing.ts`), `lucide-react` icons, WCAG LIFO dialogs & `tablist` navigation, `ErrorBoundary`/`ToastStack`, clickable monitor KPIs & donut gauges, lazy AI drawer, PC and mobile UX |
 

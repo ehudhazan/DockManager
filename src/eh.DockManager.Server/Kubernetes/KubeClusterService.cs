@@ -92,7 +92,7 @@ public sealed class KubeClusterService
     {
         try
         {
-            var client = BuildClient(cluster);
+            using var client = BuildClient(cluster);
             var response = await client.CoreV1.ListNamespaceWithHttpMessagesAsync(
                 cancellationToken: ct).ConfigureAwait(false);
             cluster.LastSeenAt = DateTimeOffset.UtcNow;
@@ -111,7 +111,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListNamespacesAsync(KubeCluster cluster, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var response = await client.CoreV1.ListNamespaceWithHttpMessagesAsync(cancellationToken: ct)
             .ConfigureAwait(false);
         return JsonNode.Parse(JsonSerializer.Serialize(response.Body)) ?? new JsonArray();
@@ -119,7 +119,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListPodsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         JsonNode result;
         if (string.IsNullOrEmpty(ns) || ns == "*")
         {
@@ -138,7 +138,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListDeploymentsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         if (string.IsNullOrEmpty(ns) || ns == "*")
         {
             var response = await client.AppsV1.ListDeploymentForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct)
@@ -155,7 +155,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListServicesAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         if (string.IsNullOrEmpty(ns) || ns == "*")
         {
             var response = await client.CoreV1.ListServiceForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct)
@@ -173,7 +173,7 @@ public sealed class KubeClusterService
     /// <summary>Lists Gateway API HTTPRoutes through the custom-objects API.</summary>
     public async Task<JsonNode> ListHttpRoutesAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var targetNs = string.IsNullOrEmpty(ns) || ns == "*" ? "default" : ns;
         var response = await client.CustomObjects.ListNamespacedCustomObjectWithHttpMessagesAsync(
             "gateway.networking.k8s.io", "v1", targetNs, "httproutes", cancellationToken: ct)
@@ -184,7 +184,7 @@ public sealed class KubeClusterService
     /// <summary>Lists Ingresses (networking.k8s.io/v1) across all namespaces, or one namespace.</summary>
     public async Task<JsonNode> ListIngressesAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         if (string.IsNullOrEmpty(ns) || ns == "*")
         {
             var all = await client.NetworkingV1.ListIngressForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct)
@@ -199,7 +199,7 @@ public sealed class KubeClusterService
     public async Task<string> GetPodLogsAsync(KubeCluster cluster, string pod, string ns, string? container,
         int tailLines = 500, CancellationToken ct = default, bool timestamps = true)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var response = await client.CoreV1.ReadNamespacedPodLogWithHttpMessagesAsync(
             pod, ns, container, follow: false, insecureSkipTLSVerifyBackend: null, limitBytes: null,
             pretty: null, previous: null, sinceSeconds: null, stream: null, tailLines: tailLines,
@@ -212,19 +212,20 @@ public sealed class KubeClusterService
     public async Task StreamPodLogsAsync(KubeCluster cluster, string pod, string ns, string? container,
         Stream destination, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
-        var response = await client.CoreV1.ReadNamespacedPodLogWithHttpMessagesAsync(
+        using var client = BuildClient(cluster);
+        using var response = await client.CoreV1.ReadNamespacedPodLogWithHttpMessagesAsync(
             pod, ns, container, follow: true, insecureSkipTLSVerifyBackend: null, limitBytes: null,
             pretty: null, previous: null, sinceSeconds: null, stream: null, tailLines: 200,
             timestamps: true, cancellationToken: ct).ConfigureAwait(false);
         if (response.Body is null) return;
-        await response.Body.CopyToAsync(destination, ct).ConfigureAwait(false);
+        await using var body = response.Body;
+        await body.CopyToAsync(destination, ct).ConfigureAwait(false);
     }
 
     public async Task<bool> RestartDeploymentAsync(KubeCluster cluster, string name, string ns,
         CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var get = await client.AppsV1.ReadNamespacedDeploymentWithHttpMessagesAsync(name, ns, cancellationToken: ct)
             .ConfigureAwait(false);
         var deployment = get.Body;
@@ -248,7 +249,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListStatefulSetsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.AppsV1.ListStatefulSetForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.AppsV1.ListNamespacedStatefulSetWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -257,7 +258,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListDaemonSetsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.AppsV1.ListDaemonSetForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.AppsV1.ListNamespacedDaemonSetWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -266,7 +267,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListJobsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.BatchV1.ListJobForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.BatchV1.ListNamespacedJobWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -275,7 +276,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListCronJobsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.BatchV1.ListCronJobForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.BatchV1.ListNamespacedCronJobWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -284,7 +285,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListConfigMapsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.CoreV1.ListConfigMapForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.CoreV1.ListNamespacedConfigMapWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -294,7 +295,7 @@ public sealed class KubeClusterService
     /// <summary>Lists Secret metadata and key names only — never returns secret values.</summary>
     public async Task<JsonArray> ListSecretsMetadataAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.CoreV1.ListSecretForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.CoreV1.ListNamespacedSecretWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -315,14 +316,14 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListNodesAsync(KubeCluster cluster, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = await client.CoreV1.ListNodeWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false);
         return JsonNode.Parse(JsonSerializer.Serialize(resp.Body)) ?? new JsonObject();
     }
 
     public async Task<JsonNode> ListPvcsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.CoreV1.ListPersistentVolumeClaimForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.CoreV1.ListNamespacedPersistentVolumeClaimWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -331,7 +332,7 @@ public sealed class KubeClusterService
 
     public async Task<JsonNode> ListEventsAsync(KubeCluster cluster, string? ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var resp = AllNs(ns)
             ? await client.CoreV1.ListEventForAllNamespacesWithHttpMessagesAsync(cancellationToken: ct).ConfigureAwait(false)
             : await client.CoreV1.ListNamespacedEventWithHttpMessagesAsync(ns, cancellationToken: ct).ConfigureAwait(false);
@@ -340,7 +341,7 @@ public sealed class KubeClusterService
 
     public async Task<bool> CreateNamespaceAsync(KubeCluster cluster, string name, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var nsObj = new V1Namespace { Metadata = new V1ObjectMeta { Name = name } };
         await client.CoreV1.CreateNamespaceWithHttpMessagesAsync(nsObj, cancellationToken: ct).ConfigureAwait(false);
         return true;
@@ -348,21 +349,21 @@ public sealed class KubeClusterService
 
     public async Task<bool> DeletePodAsync(KubeCluster cluster, string name, string ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         await client.CoreV1.DeleteNamespacedPodWithHttpMessagesAsync(name, ns, cancellationToken: ct).ConfigureAwait(false);
         return true;
     }
 
     public async Task<bool> DeleteDeploymentAsync(KubeCluster cluster, string name, string ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         await client.AppsV1.DeleteNamespacedDeploymentWithHttpMessagesAsync(name, ns, cancellationToken: ct).ConfigureAwait(false);
         return true;
     }
 
     public async Task<bool> RestartStatefulSetAsync(KubeCluster cluster, string name, string ns, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var get = await client.AppsV1.ReadNamespacedStatefulSetWithHttpMessagesAsync(name, ns, cancellationToken: ct).ConfigureAwait(false);
         var sts = get.Body;
         if (sts is null) return false;
@@ -378,7 +379,7 @@ public sealed class KubeClusterService
     public async Task<bool> SetDeploymentImageAsync(KubeCluster cluster, string name, string ns, string? containerName,
         string image, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var get = await client.AppsV1.ReadNamespacedDeploymentWithHttpMessagesAsync(name, ns, cancellationToken: ct).ConfigureAwait(false);
         var dep = get.Body;
         var containers = dep?.Spec?.Template?.Spec?.Containers;
@@ -395,7 +396,7 @@ public sealed class KubeClusterService
     public async Task<bool> ScaleDeploymentAsync(KubeCluster cluster, string name, string ns, int replicas,
         CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var get = await client.AppsV1.ReadNamespacedDeploymentWithHttpMessagesAsync(name, ns, cancellationToken: ct)
             .ConfigureAwait(false);
         var deployment = get.Body;
@@ -411,7 +412,7 @@ public sealed class KubeClusterService
     public async Task<WebSocket> ExecAsync(KubeCluster cluster, string pod, string ns, string? container,
         IEnumerable<string> command, CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         return await client.WebSocketNamespacedPodExecAsync(
             pod,
             ns,
@@ -430,7 +431,7 @@ public sealed class KubeClusterService
     public async Task<List<string>> ApplyManifestAsync(KubeCluster cluster, string yaml, string defaultNamespace = "default",
         CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var applied = new List<string>();
         foreach (var document in SplitDocuments(yaml))
         {
@@ -479,7 +480,7 @@ public sealed class KubeClusterService
     public async Task<string> GetResourceYamlAsync(KubeCluster cluster, string kind, string ns, string name,
         CancellationToken ct = default)
     {
-        var client = BuildClient(cluster);
+        using var client = BuildClient(cluster);
         var k = (kind ?? string.Empty).Trim().ToLowerInvariant();
         object obj = k switch
         {

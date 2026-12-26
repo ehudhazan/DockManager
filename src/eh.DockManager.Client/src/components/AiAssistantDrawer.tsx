@@ -964,8 +964,8 @@ export function AiAssistantDrawer({
   };
 
   useEffect(() => {
-    saveTurnsForContext(contextKey, turns);
-  }, [contextKey, turns]);
+    if (!busy) saveTurnsForContext(contextKey, turns);
+  }, [contextKey, turns, busy]);
 
   const loadProviders = useCallback(async () => {
     try {
@@ -987,7 +987,7 @@ export function AiAssistantDrawer({
   }, [open, loadProviders]);
 
   useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' });
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: busy ? 'auto' : 'smooth' });
   }, [turns, busy]);
 
   const sendMessage = useCallback(

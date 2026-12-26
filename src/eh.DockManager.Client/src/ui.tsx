@@ -239,23 +239,19 @@ export function InfoTip({ label, children, className }: { label: string; childre
       >
         <Icon name="info" className="h-3.5 w-3.5" />
       </button>
-      {createPortal(
-        <span
-          ref={tipRef}
-          role="tooltip"
-          onMouseEnter={enterHover}
-          onMouseLeave={scheduleLeave}
-          className={classNames(
-            // z-[65]: above every overlay (cards, bottom sheet and modals at z-50/z-60), below
-            // the toast (z-[70]) — a ball of text must never end up behind a dialog.
-            'fixed z-[65] w-64 max-w-[78vw] rounded-xl border border-ink-700 bg-ink-850 p-3 text-left text-xs font-normal normal-case leading-relaxed tracking-normal text-slate-300 shadow-2xl transition-opacity duration-150',
-            shown ? 'pointer-events-auto visible opacity-100' : 'pointer-events-none invisible opacity-0'
-          )}
-        >
-          {children}
-        </span>,
-        document.body
-      )}
+      {shown &&
+        createPortal(
+          <span
+            ref={tipRef}
+            role="tooltip"
+            onMouseEnter={enterHover}
+            onMouseLeave={scheduleLeave}
+            className="pointer-events-auto fixed z-[65] w-64 max-w-[78vw] rounded-xl border border-ink-700 bg-ink-850 p-3 text-left text-xs font-normal normal-case leading-relaxed tracking-normal text-slate-300 shadow-2xl"
+          >
+            {children}
+          </span>,
+          document.body
+        )}
     </span>
   );
 }
@@ -478,27 +474,29 @@ export function InteractiveChart({
   xAxisLabel?: string;
   thresholds?: ChartThreshold[];
 }) {
-  const length = Math.max(0, ...series.map((s) => s.data.length));
+  const length = series.reduce((maxLen, s) => (s.data.length > maxLen ? s.data.length : maxLen), 0);
+  const hasChart = length >= 2;
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [plotWidth, setPlotWidth] = useState(300);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const tipRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    if (!hasChart) return undefined;
     const el = wrapRef.current;
     if (!el) return undefined;
     const measure = () => {
       const w = el.clientWidth;
-      if (w > 0) setPlotWidth(w);
+      if (w > 0) setPlotWidth((prev) => (prev === w ? prev : w));
     };
     measure();
     if (typeof ResizeObserver === 'undefined') return undefined;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [length]);
+  }, [hasChart]);
 
-  const activeIndex = hoverIndex !== null && length >= 2 ? Math.min(hoverIndex, length - 1) : null;
+  const activeIndex = hoverIndex !== null && hasChart ? Math.min(hoverIndex, length - 1) : null;
 
   const place = useCallback(() => {
     const wrap = wrapRef.current;
@@ -523,7 +521,7 @@ export function InteractiveChart({
 
   useLayoutEffect(() => {
     if (activeIndex !== null) place();
-  }, [activeIndex, place, series]);
+  }, [activeIndex, place]);
 
   useEffect(() => {
     if (activeIndex === null) return undefined;
@@ -536,22 +534,55 @@ export function InteractiveChart({
     };
   }, [activeIndex, place]);
 
-  if (length < 2) return null;
-
-  const allValues = series.flatMap((s) => s.data);
-  const thresholdValues = (thresholds ?? []).map((t) => t.value).filter((v) => Number.isFinite(v));
-  const min = Math.min(...allValues, 0);
-  const max = Math.max(...allValues, ...thresholdValues, 1);
-  const range = max - min || 1;
   const width = 600;
   const padY = Math.min(3, height * 0.1);
   const plotHeight = Math.max(1, height - padY * 2);
 
-  const xFor = (index: number, len: number) => (len <= 1 ? 0 : (index / (len - 1)) * width);
+  const geometry = useMemo(() => {
+    if (!hasChart) {
+      return {
+        min: 0,
+        max: 1,
+        range: 1,
+        paths: [] as { label: string; stroke: string; fill?: string; points: string; area: string }[],
+        stats: [] as ReturnType<typeof summarizeSeries>[]
+      };
+    }
+    let min = 0;
+    let max = 1;
+    for (const s of series) {
+      for (let i = 0; i < s.data.length; i++) {
+        const v = s.data[i];
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+    }
+    if (thresholds) {
+      for (const th of thresholds) {
+        if (Number.isFinite(th.value) && th.value > max) max = th.value;
+      }
+    }
+    const range = max - min || 1;
+    const xAt = (index: number, len: number) => (len <= 1 ? 0 : (index / (len - 1)) * width);
+    const yAt = (value: number) => height - padY - ((value - min) / range) * plotHeight;
+    const paths = series.map((s) => {
+      if (s.data.length < 2) return { label: s.label, stroke: s.stroke, fill: s.fill, points: '', area: '' };
+      const pts = new Array<string>(s.data.length);
+      for (let i = 0; i < s.data.length; i++) {
+        pts[i] = `${xAt(i, s.data.length).toFixed(1)},${yAt(s.data[i]).toFixed(1)}`;
+      }
+      const points = pts.join(' ');
+      const area = s.fill ? `${points} ${xAt(s.data.length - 1, s.data.length).toFixed(1)},${height} 0,${height}` : '';
+      return { label: s.label, stroke: s.stroke, fill: s.fill, points, area };
+    });
+    const stats = series.map((s) => summarizeSeries(s.data));
+    return { min, max, range, paths, stats };
+  }, [hasChart, series, thresholds, height, padY, plotHeight]);
+
+  if (!hasChart) return null;
+
+  const { min, max, range, paths, stats } = geometry;
   const yFor = (value: number) => height - padY - ((value - min) / range) * plotHeight;
-  const toPoints = (data: number[]) =>
-    data.map((value, index) => `${xFor(index, data.length).toFixed(1)},${yFor(value).toFixed(1)}`).join(' ');
-  const toArea = (data: number[]) => `${toPoints(data)} ${xFor(data.length - 1, data.length).toFixed(1)},${height} 0,${height}`;
 
   const xPct = activeIndex !== null ? (activeIndex / (length - 1)) * 100 : 0;
   const tsLabel = activeIndex !== null ? formatChartTimestamp(timestamps?.[activeIndex]) : null;
@@ -573,7 +604,8 @@ export function InteractiveChart({
         const rect = event.currentTarget.getBoundingClientRect();
         if (rect.width <= 0) return;
         const ratioX = (event.clientX - rect.left) / rect.width;
-        setHoverIndex(chartHoverIndex(ratioX, length));
+        const nextIdx = chartHoverIndex(ratioX, length);
+        setHoverIndex((prev) => (prev === nextIdx ? prev : nextIdx));
       }}
       onMouseLeave={() => setHoverIndex(null)}
     >
@@ -591,16 +623,16 @@ export function InteractiveChart({
           );
         })}
       <svg viewBox={`0 0 ${width} ${height}`} className="h-full w-full" preserveAspectRatio="none">
-        {series.map((s) =>
-          s.fill && s.data.length >= 2 ? <polygon key={`${s.label}-fill`} points={toArea(s.data)} fill={s.fill} /> : null
+        {paths.map((p) =>
+          p.fill && p.area ? <polygon key={`${p.label}-fill`} points={p.area} fill={p.fill} /> : null
         )}
-        {series.map((s) =>
-          s.data.length >= 2 ? (
+        {paths.map((p) =>
+          p.points ? (
             <polyline
-              key={s.label}
-              points={toPoints(s.data)}
+              key={p.label}
+              points={p.points}
               fill="none"
-              stroke={s.stroke}
+              stroke={p.stroke}
               strokeWidth={strokeWidth}
               vectorEffect="non-scaling-stroke"
             />
@@ -611,6 +643,10 @@ export function InteractiveChart({
       {thresholds?.map((th, idx) => {
         if (!Number.isFinite(th.value)) return null;
         const topPct = Math.max(0, Math.min(100, (yFor(th.value) / height) * 100));
+        // Keep the badge inside the plot bounds: if the threshold line sits near the top of the
+        // chart (e.g. Warn 85% when CPU is low), place the badge below the dashed line so it never
+        // overflows upward onto headers or right-aligned current-usage readouts.
+        const placeBelow = topPct < 24;
         return (
           <div
             key={`th-${idx}-${th.label}`}
@@ -618,7 +654,10 @@ export function InteractiveChart({
             style={{ top: `${topPct}%`, borderColor: th.color }}
           >
             <span
-              className="absolute right-1 -top-4 rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide bg-ink-950/85"
+              className={classNames(
+                'absolute right-1 rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide bg-ink-950/85',
+                placeBelow ? 'top-0.5' : '-top-4'
+              )}
               style={{ color: th.color }}
             >
               {th.label}
@@ -652,10 +691,10 @@ export function InteractiveChart({
                 <span className="tabular-nums">{activeIndex + 1} / {length}</span>
               </div>
               <div className="space-y-1.5">
-                {series.map((s) => {
+                {series.map((s, sIdx) => {
                   const fmt = s.formatValue ?? ((v: number) => v.toFixed(1));
                   const val = activeIndex < s.data.length ? s.data[activeIndex] : undefined;
-                  const stats = summarizeSeries(s.data);
+                  const sStats = stats[sIdx] ?? summarizeSeries(s.data);
                   return (
                     <div key={s.label} className="space-y-0.5">
                       <div className="flex items-center justify-between gap-3">
@@ -666,7 +705,7 @@ export function InteractiveChart({
                         <span className="font-semibold tabular-nums text-white">{val !== undefined ? fmt(val) : '—'}</span>
                       </div>
                       <div className="pl-3.5 text-[10px] tabular-nums text-slate-400">
-                        min {fmt(stats.min)} · avg {fmt(stats.avg)} · peak {fmt(stats.max)}
+                        min {fmt(sStats.min)} · avg {fmt(sStats.avg)} · peak {fmt(sStats.max)}
                       </div>
                     </div>
                   );
@@ -778,7 +817,8 @@ export function DonutGauge({
   label,
   sublabel,
   color = 'rgb(var(--accent))',
-  size = 76
+  size = 76,
+  digits = 2
 }: {
   value: number;
   max?: number;
@@ -786,8 +826,10 @@ export function DonutGauge({
   sublabel?: string;
   color?: string;
   size?: number;
+  digits?: number;
 }) {
   const pct = max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0;
+  const displayPct = pct >= 100 ? '100%' : `${pct.toFixed(digits)}%`;
   const radius = 30;
   const circumference = 2 * Math.PI * radius;
   const offset = circumference * (1 - pct / 100);
@@ -806,12 +848,11 @@ export function DonutGauge({
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={offset}
-            style={{ filter: `drop-shadow(0 0 6px ${color})` }}
             className="transition-[stroke-dashoffset] duration-300"
           />
         </svg>
-        <div className="absolute inset-0 flex items-center justify-center text-xs font-bold tabular-nums text-fg-primary">
-          {Math.round(pct)}%
+        <div className="absolute inset-0 flex items-center justify-center text-[11px] font-bold tabular-nums text-fg-primary">
+          {displayPct}
         </div>
       </div>
       <div className="min-w-0">
@@ -1287,6 +1328,37 @@ export function intervalLabel(seconds: number): string {
 
 // ────────────────────────────────────────────────────────────────────────────
 // Persisted UI preference (localStorage) so display settings survive reloads
+/** Tracks whether the browser tab is currently visible so polling and SSE pause in background tabs. */
+export function usePageVisible(): boolean {
+  const [visible, setVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onChange = () => setVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onChange);
+    return () => document.removeEventListener('visibilitychange', onChange);
+  }, []);
+  return visible;
+}
+
+/** Tracks a CSS media query so responsive branches only mount the active desktop or mobile subtree. */
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
+    return window.matchMedia(query).matches;
+  });
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mql = window.matchMedia(query);
+    setMatches(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => setMatches(event.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, [query]);
+  return matches;
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 export function usePersistentState<T>(
   key: string,
@@ -1295,7 +1367,7 @@ export function usePersistentState<T>(
   const initialRef = useRef(initial);
   initialRef.current = initial;
 
-  const parseStored = (raw: string | null): T => {
+  const parseStored = useCallback((raw: string | null): T => {
     if (raw === null) return initialRef.current;
     try {
       const parsed = JSON.parse(raw) as T;
@@ -1306,7 +1378,7 @@ export function usePersistentState<T>(
     } catch {
       return initialRef.current;
     }
-  };
+  }, []);
 
   const [value, setValue] = useState<T>(() => {
     try {
@@ -1315,20 +1387,34 @@ export function usePersistentState<T>(
       return initial;
     }
   });
+  const valueRef = useRef<T>(value);
+  valueRef.current = value;
+  const mountedKeyRef = useRef<string>(key);
 
   useEffect(() => {
-    try {
-      setValue(parseStored(window.localStorage.getItem(key)));
-    } catch {
-      setValue(initialRef.current);
+    if (mountedKeyRef.current !== key) {
+      mountedKeyRef.current = key;
+      try {
+        const next = parseStored(window.localStorage.getItem(key));
+        valueRef.current = next;
+        setValue(next);
+      } catch {
+        valueRef.current = initialRef.current;
+        setValue(initialRef.current);
+      }
     }
     const onSync = (event: Event) => {
       const detail = (event as CustomEvent<{ key: string; value: T }>).detail;
-      if (detail?.key === key) setValue(detail.value);
+      if (detail?.key === key && !Object.is(valueRef.current, detail.value)) {
+        valueRef.current = detail.value;
+        setValue(detail.value);
+      }
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key !== key) return;
-      setValue(parseStored(event.newValue));
+      const next = parseStored(event.newValue);
+      valueRef.current = next;
+      setValue(next);
     };
     window.addEventListener('ehdm-persistent-state', onSync);
     window.addEventListener('storage', onStorage);
@@ -1336,20 +1422,19 @@ export function usePersistentState<T>(
       window.removeEventListener('ehdm-persistent-state', onSync);
       window.removeEventListener('storage', onStorage);
     };
-  }, [key]);
+  }, [key, parseStored]);
 
-  const update = (next: T | ((prev: T) => T)) => {
-    setValue((prev) => {
-      const resolved = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
-      try {
-        window.localStorage.setItem(key, JSON.stringify(resolved));
-      } catch {
-        /* private mode: keep the in-memory value only */
-      }
-      window.dispatchEvent(new CustomEvent('ehdm-persistent-state', { detail: { key, value: resolved } }));
-      return resolved;
-    });
-  };
+  const update = useCallback((next: T | ((prev: T) => T)) => {
+    const resolved = typeof next === 'function' ? (next as (p: T) => T)(valueRef.current) : next;
+    valueRef.current = resolved;
+    setValue(resolved);
+    try {
+      window.localStorage.setItem(key, JSON.stringify(resolved));
+    } catch {
+      /* private mode: keep the in-memory value only */
+    }
+    window.dispatchEvent(new CustomEvent('ehdm-persistent-state', { detail: { key, value: resolved } }));
+  }, [key]);
   return [value, update];
 }
 
@@ -1382,7 +1467,6 @@ export function RefreshControl({
         className="input w-20 py-1 text-xs"
         value={value}
         aria-label={label}
-        onInput={(event) => handleImmediateChange(event.currentTarget.value)}
         onChange={(event) => handleImmediateChange(event.currentTarget.value)}
       >
         {effectivePresets.map((seconds) => (
@@ -1480,7 +1564,9 @@ export function TrafficChart({
       </div>
     );
   }
-  const max = Math.max(...inData, ...outData, 1);
+  let max = 1;
+  for (let i = 0; i < inData.length; i++) if (inData[i] > max) max = inData[i];
+  for (let i = 0; i < outData.length; i++) if (outData[i] > max) max = outData[i];
   return (
     <div>
       <InteractiveChart
@@ -1542,7 +1628,12 @@ export function YamlEditor({
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const blurTimerRef = useRef<number | null>(null);
   const [caret, setCaret] = useState(0);
+
+  useEffect(() => () => {
+    if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
+  }, []);
   const [open, setOpen] = useState(false);
   const [forced, setForced] = useState(false);
   const [selected, setSelected] = useState(0);
@@ -1706,7 +1797,10 @@ export function YamlEditor({
         onKeyUp={(event) => {
           if (!['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'].includes(event.key)) syncCaret();
         }}
-        onBlur={() => window.setTimeout(() => setOpen(false), 150)}
+        onBlur={() => {
+          if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
+          blurTimerRef.current = window.setTimeout(() => setOpen(false), 150);
+        }}
         spellCheck={false}
         aria-label={ariaLabel}
         placeholder={placeholder}

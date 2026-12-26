@@ -187,6 +187,8 @@ public sealed class NetworkMetricsTracker : BackgroundService
         var hostIds = hosts.Where(h => h.Enabled).Select(h => (long?)h.Id).ToList();
         if (hostIds.Count == 0) hostIds.Add(null);
 
+        var activeContainerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var hostId in hostIds)
         {
             try
@@ -201,6 +203,7 @@ public sealed class NetworkMetricsTracker : BackgroundService
                     if (item.TryGetProperty("Id", out var idProp) && idProp.GetString() is { Length: > 0 } id)
                     {
                         ids.Add(id);
+                        activeContainerIds.Add(id);
                         if (item.TryGetProperty("Names", out var namesProp) && namesProp.ValueKind == JsonValueKind.Array)
                         {
                             foreach (var n in namesProp.EnumerateArray())
@@ -219,14 +222,16 @@ public sealed class NetworkMetricsTracker : BackgroundService
                     await Gate.WaitAsync(ct).ConfigureAwait(false);
                     try
                     {
-                        await using var stream = await client.GetStatsStreamAsync(id, stream: false, ct).ConfigureAwait(false);
+                        using var perCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        perCts.CancelAfter(TimeSpan.FromSeconds(5));
+                        await using var stream = await client.GetStatsStreamAsync(id, stream: false, perCts.Token).ConfigureAwait(false);
                         using var reader = new StreamReader(stream);
-                        var payload = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                        var payload = await reader.ReadToEndAsync(perCts.Token).ConfigureAwait(false);
                         if (ParseExtendedMetric(id, payload) is { } m) metrics.Add(m);
                     }
                     catch
                     {
-                        /* skip an individual container's stats error */
+                        /* skip an individual container's stats error or timeout */
                     }
                     finally
                     {
@@ -239,6 +244,31 @@ public sealed class NetworkMetricsTracker : BackgroundService
             catch
             {
                 /* host offline: keep the previous history */
+            }
+        }
+
+        PruneStaleContainers(activeContainerIds);
+    }
+
+    private void PruneStaleContainers(HashSet<string> activeIds)
+    {
+        var cutoff = DateTimeOffset.UtcNow - Retention;
+        lock (_lock)
+        {
+            foreach (var kv in _containerHistory)
+            {
+                if (!activeIds.Contains(kv.Key) && (kv.Value.Last is null || kv.Value.Last.Value.At < cutoff))
+                    _containerHistory.TryRemove(kv.Key, out _);
+            }
+            foreach (var kv in _containerMetricHistory)
+            {
+                if (!activeIds.Contains(kv.Key) && (kv.Value.Last is null || kv.Value.Last.Value.Timestamp < cutoff))
+                    _containerMetricHistory.TryRemove(kv.Key, out _);
+            }
+            foreach (var kv in _containerNameToId)
+            {
+                if (!activeIds.Contains(kv.Value) && !_containerMetricHistory.ContainsKey(kv.Value))
+                    _containerNameToId.TryRemove(kv.Key, out _);
             }
         }
     }
@@ -452,8 +482,9 @@ public sealed class NetworkMetricsTracker : BackgroundService
         var rx24h = SumDelta(s => s.RxBytes, now.AddHours(-24));
         var tx24h = SumDelta(s => s.TxBytes, now.AddHours(-24));
 
-        var points = new List<NetworkHistoryPoint>(samples.Count);
-        for (int i = 0; i < samples.Count; i++)
+        var startIdx = Math.Max(0, samples.Count - maxPoints);
+        var points = new List<NetworkHistoryPoint>(samples.Count - startIdx);
+        for (int i = startIdx; i < samples.Count; i++)
         {
             var cur = samples[i];
             double rxRate = 0, txRate = 0;
@@ -470,9 +501,6 @@ public sealed class NetworkMetricsTracker : BackgroundService
                 cur.At, cur.RxBytes, cur.TxBytes, rxRate, txRate,
                 cur.RxErrors, cur.TxErrors, cur.RxDropped, cur.TxDropped));
         }
-
-        if (points.Count > maxPoints)
-            points = points.Skip(points.Count - maxPoints).ToList();
 
         return (rx1h, tx1h, rx24h, tx24h, trackingMinutes, earliest.At, points);
     }

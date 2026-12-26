@@ -488,20 +488,187 @@ public sealed class McpServer
             {
                 var stacks = await _store.GetStacksAsync(ct).ConfigureAwait(false);
                 var names = _compose.ListStackNames();
+                var containersByProject = new Dictionary<string, List<(string Name, string State, string Status)>>(StringComparer.OrdinalIgnoreCase);
+                var containersByName = new Dictionary<string, (string State, string Status)>(StringComparer.OrdinalIgnoreCase);
+                var dockerReachable = false;
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                    var (client, _) = await ResolveDockerAsync(requestedHostId, timeout.Token).ConfigureAwait(false);
+                    if (client is not null)
+                    {
+                        using var cdoc = await client.ListContainersAsync(true, timeout.Token).ConfigureAwait(false);
+                        dockerReachable = true;
+                        if (cdoc.RootElement.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var item in cdoc.RootElement.EnumerateArray())
+                            {
+                                var cState = item.TryGetProperty("State", out var st) ? st.GetString() ?? "" : "";
+                                var cStatus = item.TryGetProperty("Status", out var stx) ? stx.GetString() ?? "" : "";
+                                string? primaryName = null;
+                                if (item.TryGetProperty("Names", out var namesEl) && namesEl.ValueKind == JsonValueKind.Array)
+                                {
+                                    foreach (var nameItem in namesEl.EnumerateArray())
+                                    {
+                                        var clean = nameItem.GetString()?.TrimStart('/');
+                                        if (string.IsNullOrEmpty(clean)) continue;
+                                        primaryName ??= clean;
+                                        containersByName[clean] = (cState, cStatus);
+                                    }
+                                }
+                                if (item.TryGetProperty("Labels", out var labelsEl) && labelsEl.ValueKind == JsonValueKind.Object
+                                    && labelsEl.TryGetProperty(EhConstants.ComposeProjectLabel, out var projEl)
+                                    && projEl.GetString() is { Length: > 0 } proj)
+                                {
+                                    if (!containersByProject.TryGetValue(proj, out var list))
+                                    {
+                                        list = new List<(string, string, string)>();
+                                        containersByProject[proj] = list;
+                                    }
+                                    list.Add((primaryName ?? proj, cState, cStatus));
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { /* best effort: fall back to stored state */ }
+
                 var array = new JsonArray();
                 foreach (var name in names)
                 {
                     var meta = stacks.FirstOrDefault(s => s.Name == name);
+                    var effectiveState = meta?.State ?? StackState.Unknown;
+                    if (dockerReachable)
+                    {
+                        var matched = new List<(string State, string Status)>();
+                        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (containersByProject.TryGetValue(name, out var projList))
+                        {
+                            foreach (var (cn, cs, cst) in projList)
+                                if (seen.Add(cn)) matched.Add((cs, cst));
+                        }
+                        int serviceCount = 0;
+                        try
+                        {
+                            var doc = await _compose.LoadAsync(name, ct).ConfigureAwait(false);
+                            serviceCount = doc.Services.Count;
+                            foreach (var svc in doc.Services.Values)
+                            {
+                                var explicitName = svc.ContainerName ?? $"{name}-{svc.Name}";
+                                if (containersByName.TryGetValue(explicitName, out var info) && seen.Add(explicitName))
+                                    matched.Add(info);
+                                else if (containersByName.TryGetValue($"{name}-{svc.Name}-1", out var info1) && seen.Add($"{name}-{svc.Name}-1"))
+                                    matched.Add(info1);
+                            }
+                        }
+                        catch { }
+
+                        if (matched.Count > 0)
+                        {
+                            var runningCount = matched.Count(x => x.State.Equals("running", StringComparison.OrdinalIgnoreCase));
+                            var badCount = matched.Count(x =>
+                                x.Status.Contains("(unhealthy)", StringComparison.OrdinalIgnoreCase)
+                                || x.State.Equals("restarting", StringComparison.OrdinalIgnoreCase)
+                                || x.State.Equals("dead", StringComparison.OrdinalIgnoreCase));
+                            var expectedTotal = Math.Max(serviceCount, matched.Count);
+                            effectiveState = runningCount == 0 && badCount == 0
+                                ? StackState.Stopped
+                                : badCount > 0
+                                    ? StackState.Degraded
+                                    : runningCount < expectedTotal
+                                        ? StackState.Partial
+                                        : StackState.Running;
+                        }
+                        else if (effectiveState is StackState.Running or StackState.Partial or StackState.Degraded)
+                        {
+                            effectiveState = StackState.Stopped;
+                        }
+                    }
                     array.Add(new JsonObject
                     {
                         ["name"] = name,
-                        ["state"] = (meta?.State ?? StackState.Unknown).ToString(),
+                        ["state"] = effectiveState.ToString(),
                         ["autoUpdate"] = meta?.AutoUpdateEnabled ?? false,
                         ["updateCount"] = meta?.UpdateCount ?? 0
                     });
                 }
                 var filtered = FilterTargets(scopes, "stack", array, "name");
                 return TextResult(idNode, PaginateList(filtered, args, 500, ["name"], ["state"]).ToJsonString());
+            }
+
+            case "list_app_templates":
+            {
+                var httpFactory = OptionalService<IHttpClientFactory>();
+                var templates = httpFactory is not null
+                    ? await AppTemplateCatalog.ListAllAsync(_store, httpFactory, ct).ConfigureAwait(false)
+                    : AppTemplateCatalog.BuiltIn.ToList();
+                var catFilter = Arg("category")?.Trim();
+                var qFilter = Arg("filter")?.Trim();
+                var arr = new JsonArray();
+                foreach (var t in templates)
+                {
+                    if (!string.IsNullOrEmpty(catFilter) && !t.Category.Equals(catFilter, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!string.IsNullOrEmpty(qFilter)
+                        && !t.Id.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                        && !t.Name.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                        && !t.Category.Contains(qFilter, StringComparison.OrdinalIgnoreCase)
+                        && !t.Description.Contains(qFilter, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var vars = new JsonArray();
+                    foreach (var v in t.Variables)
+                    {
+                        vars.Add(new JsonObject
+                        {
+                            ["key"] = v.Key,
+                            ["label"] = v.Label,
+                            ["defaultValue"] = v.DefaultValue,
+                            ["isSecret"] = v.IsSecret,
+                            ["hint"] = v.Hint
+                        });
+                    }
+                    arr.Add(new JsonObject
+                    {
+                        ["id"] = t.Id,
+                        ["name"] = t.Name,
+                        ["category"] = t.Category,
+                        ["description"] = t.Description,
+                        ["defaultStackName"] = t.DefaultStackName,
+                        ["variables"] = vars
+                    });
+                }
+                return TextResult(idNode, new JsonObject { ["count"] = arr.Count, ["templates"] = arr }.ToJsonString());
+            }
+
+            case "render_app_template":
+            {
+                var templateId = Arg("id")?.Trim();
+                if (string.IsNullOrWhiteSpace(templateId))
+                    return Error(idNode, -32602, "Template 'id' is required (call list_app_templates to browse available IDs).");
+                var httpFactory = OptionalService<IHttpClientFactory>();
+                var templates = httpFactory is not null
+                    ? await AppTemplateCatalog.ListAllAsync(_store, httpFactory, ct).ConfigureAwait(false)
+                    : AppTemplateCatalog.BuiltIn.ToList();
+                var tpl = templates.FirstOrDefault(t => t.Id.Equals(templateId, StringComparison.OrdinalIgnoreCase));
+                if (tpl is null)
+                    return Error(idNode, -32602, $"Unknown app template '{templateId}'.");
+                var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (args.ValueKind == JsonValueKind.Object
+                    && args.TryGetProperty("variables", out var varsEl)
+                    && varsEl.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in varsEl.EnumerateObject())
+                        values[prop.Name] = prop.Value.ValueKind == JsonValueKind.String ? (prop.Value.GetString() ?? "") : prop.Value.ToString();
+                }
+                var renderedYaml = AppTemplateCatalog.Render(tpl, values);
+                return TextResult(idNode, new JsonObject
+                {
+                    ["id"] = tpl.Id,
+                    ["name"] = tpl.Name,
+                    ["defaultStackName"] = tpl.DefaultStackName,
+                    ["yaml"] = renderedYaml
+                }.ToJsonString());
             }
 
             case "get_stack":
@@ -4084,6 +4251,8 @@ public sealed class McpServer
     private static readonly Dictionary<string, ToolAccess> Access = new(StringComparer.Ordinal)
     {
         ["list_stacks"] = new("stack", "list", null),
+        ["list_app_templates"] = new("stack", "list", null),
+        ["render_app_template"] = new("stack", "read", null),
         ["get_stack"] = new("stack", "read", "name"),
         ["validate_stack"] = new("stack", "read", null),
         ["deploy_stack"] = new("stack", "write", "name"),
@@ -4285,7 +4454,9 @@ public sealed class McpServer
 
         var tools = new List<(string Name, JsonNode Definition)>
         {
-            ("list_stacks", Tool("list_stacks", "List compose stacks with their state and auto-update counters (capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["filter"] = Str("Name substring filter (optional)"), ["status"] = Str("State filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)") }, Req())),
+            ("list_stacks", Tool("list_stacks", "List compose stacks with their live Docker state and auto-update counters (capped at 500; supports filter, status, limit, cursor).", new JsonObject { ["filter"] = Str("Name substring filter (optional)"), ["status"] = Str("State filter (optional)"), ["limit"] = Num("Max items (1-500, optional)"), ["cursor"] = Str("Pagination cursor (optional)"), ["hostId"] = Num("Docker host id (optional)") }, Req())),
+            ("list_app_templates", Tool("list_app_templates", "List curated ready-to-deploy Compose app templates (Monitoring, Databases, Utilities, Networking, Media, Developer, Productivity, including Zabbix, Grafana, Uptime Kuma, PostgreSQL, etc.).", new JsonObject { ["category"] = Str("Optional category filter"), ["filter"] = Str("Optional search substring") }, Req())),
+            ("render_app_template", Tool("render_app_template", "Render a curated app template into ready-to-save Compose YAML (auto-generates any omitted secret variables). Follow with save_stack and deploy_stack.", new JsonObject { ["id"] = Str("Template id from list_app_templates (e.g. zabbix, uptime-kuma, postgres-redis)"), ["variables"] = new JsonObject { ["type"] = "object", ["description"] = "Optional key/value overrides for template variables" } }, Req("id"))),
             ("get_stack", Tool("get_stack", "Return a stack's compose YAML, revision hash, and metadata. Optional hostId validates the target Docker host.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional)") }, Req("name"))),
             ("validate_stack", Tool("validate_stack", "Validate compose YAML against the schema: parse errors with line/column, unknown keys, invalid enum values and bad port mappings. Pass 'yaml', or a saved stack 'name'.", new JsonObject { ["yaml"] = Str("Compose YAML to validate"), ["name"] = Str("Existing stack name (alternative to yaml)") }, Req())),
             ("deploy_stack", Tool("deploy_stack", "Deploy (or reconcile) a compose stack by name.", new JsonObject { ["name"] = Str("Stack name"), ["hostId"] = Num("Docker host id (optional; defaults to local host)") }, Req("name"))),

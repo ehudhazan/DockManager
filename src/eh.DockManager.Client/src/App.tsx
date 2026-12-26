@@ -61,6 +61,8 @@ import {
   intervalLabel,
   roleBlurb,
   useDialogA11y,
+  useMediaQuery,
+  usePageVisible,
   usePersistentState
 } from './ui';
 import type { Notify, OpenTerminal } from './ui';
@@ -332,23 +334,27 @@ export default function App() {
   const [serverDown, setServerDown] = useState(false);
   const [serverVersion, setServerVersion] = useState<string | null>(null);
   const [appUpdate, setAppUpdate] = useState<string | null>(null);
+  const pageVisible = usePageVisible();
+  const pageVisibleRef = useRef(pageVisible);
+  pageVisibleRef.current = pageVisible;
+  const baseVersionRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (!pageVisible) return undefined;
     let cancelled = false;
-    let baseVersion: string | null = null;
     let reloadTimer: number | null = null;
     const check = async () => {
       try {
         const health = await api.health();
         if (cancelled) return;
         setServerDown(false);
-        if (baseVersion === null) {
-          baseVersion = health.appVersion;
+        if (baseVersionRef.current === null) {
+          baseVersionRef.current = health.appVersion;
           setServerVersion(health.version ?? health.appVersion);
-        } else if (health.appVersion && health.appVersion !== baseVersion) {
+        } else if (health.appVersion && health.appVersion !== baseVersionRef.current) {
           // A redeploy changed the served assets: show a note, refresh the worker, and reload
           // after a short grace period so the notice is actually readable.
-          baseVersion = health.appVersion;
+          baseVersionRef.current = health.appVersion;
           setServerVersion(health.version ?? health.appVersion);
           setAppUpdate(health.version ?? health.appVersion);
           void refreshServiceWorker();
@@ -367,7 +373,7 @@ export default function App() {
       window.clearInterval(timer);
       if (reloadTimer !== null) window.clearTimeout(reloadTimer);
     };
-  }, []);
+  }, [pageVisible]);
 
   // Returning to a view always starts at the top (a stale scroll offset made deep pages
   // such as Images look broken after navigation, e.g. from an image's detail link).
@@ -547,14 +553,29 @@ export default function App() {
 
   useEffect(() => {
     if (!isAdmin) return;
-    api.hosts().then(setHosts).catch(() => setHosts([]));
+    let cancelled = false;
+    api.hosts().then((h) => { if (!cancelled) setHosts(h); }).catch(() => { if (!cancelled) setHosts([]); });
     api.systemSettings()
-      .then((s) => setServerDefaults({ theme: s.defaultTheme }))
+      .then((s) => { if (!cancelled) setServerDefaults({ theme: s.defaultTheme }); })
       .catch(() => undefined);
-    const loadAlerts = () => api.systemAlerts().then((r) => setSystemAlerts(r.alerts ?? [])).catch(() => undefined);
+    const loadAlerts = () => {
+      if (!pageVisibleRef.current) return;
+      api.systemAlerts()
+        .then((r) => {
+          if (cancelled) return;
+          const next = r.alerts ?? [];
+          setSystemAlerts((prev) =>
+            prev.length === next.length && JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+          );
+        })
+        .catch(() => undefined);
+    };
     loadAlerts();
     const timer = window.setInterval(loadAlerts, 60_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [isAdmin]);
 
   const openTerminal = useCallback<OpenTerminal>((title, url) => {
@@ -2171,13 +2192,14 @@ function PortalLandingView({ notify, openTerminal, isAdmin }: { notify: Notify; 
     }).catch(() => undefined);
   }, [notify, showHidden, isAdmin]);
 
-  useEffect(load, [load]);
+  const portalPageVisible = usePageVisible();
 
   useEffect(() => {
-    if (refresh <= 0) return undefined;
+    if (portalPageVisible) load();
+    if (!portalPageVisible || refresh <= 0) return undefined;
     const timer = window.setInterval(load, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [load, refresh]);
+  }, [load, refresh, portalPageVisible]);
 
   const toggleHidden = async (app: PortalApp) => {
     try {
@@ -2585,8 +2607,10 @@ function useStatsStream(
 ) {
   const onSampleRef = useRef(onSample);
   onSampleRef.current = onSample;
+  const pageVisible = usePageVisible();
 
   useEffect(() => {
+    if (!pageVisible) return undefined;
     let disposed = false;
     let activeSource: EventSource | null = null;
     let timer: number | undefined;
@@ -2604,11 +2628,15 @@ function useStatsStream(
       closeActive();
       const source = new EventSource(api.statsUrl(id, hostId), { withCredentials: true });
       activeSource = source;
+      source.onerror = () => closeActive();
       source.onmessage = (event) => {
         if (disposed) return;
         try {
           const sample = JSON.parse(event.data) as MetricSample & { error?: string; cached?: boolean };
-          if (sample.error) return;
+          if (sample.error) {
+            closeActive();
+            return;
+          }
           onSampleRef.current(sample);
           // Accept all cached history burst frames first, then close after the first live frame.
           if (!sample.cached) closeActive();
@@ -2621,13 +2649,22 @@ function useStatsStream(
     if (refreshSeconds <= 0) {
       openOnce();
     } else if (refreshSeconds <= 3) {
+      let errCount = 0;
       const source = new EventSource(api.statsUrl(id, hostId), { withCredentials: true });
       activeSource = source;
+      source.onerror = () => {
+        errCount += 1;
+        if (errCount >= 3) closeActive();
+      };
       source.onmessage = (event) => {
         if (disposed) return;
+        errCount = 0;
         try {
           const sample = JSON.parse(event.data) as MetricSample & { error?: string; cached?: boolean };
-          if (sample.error) return;
+          if (sample.error) {
+            closeActive();
+            return;
+          }
           if (sample.cached) {
             onSampleRef.current(sample);
             return;
@@ -2651,7 +2688,7 @@ function useStatsStream(
       closeActive();
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [id, hostId, refreshSeconds]);
+  }, [id, hostId, refreshSeconds, pageVisible]);
 }
 
 function ContainerLiveMiniCharts({ id, hostId, refreshSeconds = 5 }: { id: string; hostId?: number; refreshSeconds?: number }) {
@@ -3721,8 +3758,9 @@ function useEventSource<T>(url: string | null, onMessage: (data: T) => void, onF
   const fallbackRef = useRef(onFallback);
   handlerRef.current = onMessage;
   fallbackRef.current = onFallback;
+  const pageVisible = usePageVisible();
   useEffect(() => {
-    if (!url) return undefined;
+    if (!url || !pageVisible) return undefined;
     let errors = 0;
     const source = new EventSource(url, { withCredentials: true });
     source.onopen = () => {
@@ -3744,7 +3782,7 @@ function useEventSource<T>(url: string | null, onMessage: (data: T) => void, onF
       }
     };
     return () => source.close();
-  }, [url]);
+  }, [url, pageVisible]);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -3810,7 +3848,7 @@ function HostCpuChartCard({
         <div className="flex flex-wrap items-center gap-2">
           {cpu && (
             <span className="badge border border-ink-700 bg-ink-900 font-mono text-[11px] tabular-nums text-slate-200">
-              {formatPercent(cpu.total)} · {cpu.logicalCores} cores
+              {formatPercent(cpu.total, 2)} · {cpu.logicalCores} cores
             </span>
           )}
           <div className="inline-flex rounded-lg border border-ink-700 bg-ink-900 p-0.5 text-[11px]" role="group" aria-label="CPU chart view mode">
@@ -4007,34 +4045,38 @@ function DashboardView({
   const [expandedContainer, setExpandedContainer] = useState<string | null>(null);
 
   const inFlight = useRef(false);
+  const reqSeqRef = useRef(0);
+  const pageVisible = usePageVisible();
+  const isDesktopTable = useMediaQuery('(min-width: 1280px)');
   const hostId = activeHost ?? 0;
 
   const load = useCallback(
     (fresh = false, force = false) => {
-      api.systemInfo().then(setInfo).catch(() => undefined);
+      const seq = ++reqSeqRef.current;
+      api.systemInfo().then((si) => { if (reqSeqRef.current === seq) setInfo(si); }).catch(() => undefined);
       if (!isAdmin) return;
       // Load host metrics & 15m CPU history immediately without waiting for the heavier dashboard aggregate.
-      api.hostMetrics(hostId).then((m) => setHostSample(m.sample)).catch(() => undefined);
-      api.hostHistory(hostId, '15m').then((h) => setHostHistory(h.points ?? [])).catch(() => undefined);
+      api.hostMetrics(hostId).then((m) => { if (reqSeqRef.current === seq) setHostSample(m.sample); }).catch(() => undefined);
+      api.hostHistory(hostId, '15m').then((h) => { if (reqSeqRef.current === seq) setHostHistory(h.points ?? []); }).catch(() => undefined);
       if (!force && inFlight.current) return;
       inFlight.current = true;
       api.dashboard(activeHost, fresh)
-        .then(setData)
-        .catch((err) => notify((err as Error).message, 'error'))
+        .then((d) => { if (reqSeqRef.current === seq) setData(d); })
+        .catch((err) => { if (reqSeqRef.current === seq) notify((err as Error).message, 'error'); })
         .finally(() => { inFlight.current = false; });
     },
     [activeHost, hostId, isAdmin, notify]
   );
 
   useEffect(() => {
-    load(false, true);
-  }, [load]);
+    if (pageVisible) load(false, true);
+  }, [load, pageVisible]);
 
   useEffect(() => {
-    if (!isAdmin || refresh <= 0) return undefined;
+    if (!isAdmin || refresh <= 0 || !pageVisible) return undefined;
     const timer = window.setInterval(() => load(refresh <= 5, false), refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [isAdmin, refresh, load]);
+  }, [isAdmin, refresh, load, pageVisible]);
 
   const overall = data?.overall;
   const uptimeHours = Math.floor((info?.uptimeSeconds ?? 0) / 3600);
@@ -4322,43 +4364,47 @@ function DashboardView({
         description="Live CPU, memory, network, ports, extended counters and running processes."
         info="One Docker stats sample per running container, fetched with a bounded fan-out. Expand any container for live charts, counters, and processes."
         actions={
-          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-            <div className="relative min-w-0 flex-1 sm:w-44 sm:flex-initial">
-              <Icon name="search" className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+            <div className="relative w-full sm:w-44">
+              <Icon name="search" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
                 type="search"
+                data-search-input
                 value={containerQuery}
                 onChange={(e) => setContainerQuery(e.target.value)}
                 placeholder="Filter containers…"
-                className="input h-7 w-full pl-8 text-xs"
+                className="input h-9 w-full pl-8 text-xs sm:h-7"
               />
             </div>
-            <div className="inline-flex rounded-lg border border-ink-700 bg-ink-900 p-0.5 text-[11px]">
-              {(['all', 'running', 'stopped'] as const).map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  onClick={() => setStateFilter(s)}
-                  className={classNames(
-                    'rounded-md px-2 py-0.5 capitalize transition-colors',
-                    stateFilter === s ? 'bg-accent/20 text-accent' : 'text-slate-400 hover:text-slate-200'
-                  )}
-                >
-                  {s}
-                </button>
-              ))}
+            <div className="flex w-full items-center gap-2 sm:w-auto">
+              <div className="inline-flex flex-1 rounded-lg border border-ink-700 bg-ink-900 p-0.5 text-[11px] sm:flex-initial">
+                {(['all', 'running', 'stopped'] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setStateFilter(s)}
+                    className={classNames(
+                      'flex-1 rounded-md px-2.5 py-1.5 capitalize transition-colors sm:flex-initial sm:px-2 sm:py-0.5',
+                      stateFilter === s ? 'bg-accent/20 text-accent' : 'text-slate-400 hover:text-slate-200'
+                    )}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+              <select className="input h-9 w-32 shrink-0 py-1 text-xs sm:h-7 sm:py-0.5" value={sortKey} onChange={(e) => setSortKey(e.target.value as typeof sortKey)} aria-label="Sort containers">
+                <option value="cpu">Sort by CPU</option>
+                <option value="mem">Sort by memory</option>
+                <option value="net">Sort by network</option>
+                <option value="size">Sort by size</option>
+                <option value="name">Sort by name</option>
+              </select>
             </div>
-            <select className="input h-7 w-32 py-0.5 text-xs" value={sortKey} onChange={(e) => setSortKey(e.target.value as typeof sortKey)} aria-label="Sort containers">
-              <option value="cpu">Sort by CPU</option>
-              <option value="mem">Sort by memory</option>
-              <option value="net">Sort by network</option>
-              <option value="size">Sort by size</option>
-              <option value="name">Sort by name</option>
-            </select>
           </div>
         }
       >
-        <div className="card hidden overflow-hidden p-0 xl:block">
+        {isDesktopTable ? (
+        <div className="card overflow-hidden p-0">
           <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="text-left text-xs uppercase tracking-wide text-slate-400">
@@ -4453,8 +4499,8 @@ function DashboardView({
           </table>
           </div>
         </div>
-
-        <div className="space-y-2.5 xl:hidden">
+        ) : (
+        <div className="space-y-2.5">
           {sortedContainers.map((container) => {
             const uniquePorts = dedupeStrings(container.ports);
             const isExpanded = expandedContainer === container.id;
@@ -4552,6 +4598,7 @@ function DashboardView({
           })}
           {sortedContainers.length === 0 && <EmptyState icon="box" title="No matching containers on this host" />}
         </div>
+        )}
       </Section>
 
       <Section
@@ -4890,6 +4937,9 @@ function MonitorView({
   const [sseFallback, setSseFallback] = useState(false);
   const [refresh, setRefresh] = usePersistentState<number>('ehdm.refresh.monitor', 2);
   const lastSseAtRef = useRef<number>(0);
+  const snapshotInFlightRef = useRef(false);
+  const snapshotSeqRef = useRef(0);
+  const pageVisible = usePageVisible();
   const [procSort, setProcSort] = useState<'name' | 'pid' | 'user' | 'cpu' | 'mem' | 'rss' | 'threads'>('name');
   const [procSortDir, setProcSortDir] = useState<'asc' | 'desc'>('asc');
   const [procFilter, setProcFilter] = useState('');
@@ -4902,40 +4952,55 @@ function MonitorView({
   });
   const [error, setError] = useState<string | null>(null);
 
-  const loadSnapshot = useCallback(async () => {
-    // Hydrate host metrics, chart history, and network summary immediately without blocking on api.dashboard().
-    api.network(activeHost).then(setNetSummary).catch(() => undefined);
-    api.dashboard(activeHost, false)
-      .then((dash) => {
-        if (dash?.containers) setContainers(dash.containers);
-        if (dash?.network) setNetSummary(dash.network);
-      })
-      .catch(() => undefined);
+  useEffect(() => {
+    setSseFallback(false);
+    api.hostAlertRules(hostId).then(setRules).catch(() => undefined);
+  }, [hostId]);
+
+  const loadSnapshot = useCallback(async (force = false) => {
+    if (!force && snapshotInFlightRef.current) return;
+    snapshotInFlightRef.current = true;
+    const seq = ++snapshotSeqRef.current;
+    // Hydrate host metrics and chart history immediately without blocking on api.dashboard().
+    if (tab === 'network' || tab === 'containers') {
+      api.network(activeHost).then((n) => { if (snapshotSeqRef.current === seq) setNetSummary(n); }).catch(() => undefined);
+    }
+    if (tab === 'containers' || containers.length === 0) {
+      api.dashboard(activeHost, false)
+        .then((dash) => {
+          if (snapshotSeqRef.current !== seq) return;
+          if (dash?.containers) setContainers(dash.containers);
+          if (dash?.network) setNetSummary(dash.network);
+        })
+        .catch(() => undefined);
+    }
     try {
       const [m, h] = await Promise.all([
         api.hostMetrics(hostId),
         api.hostHistory(hostId, range)
       ]);
+      if (snapshotSeqRef.current !== seq) return;
       setSample(m.sample);
       setAlerts(m.alerts ?? []);
       setHistory(h.points ?? []);
       setError(null);
     } catch (e) {
-      setError((e as Error).message);
+      if (snapshotSeqRef.current === seq) setError((e as Error).message);
+    } finally {
+      snapshotInFlightRef.current = false;
     }
-  }, [hostId, activeHost, range]);
+  }, [hostId, activeHost, range, tab, containers.length]);
 
   useEffect(() => {
-    void loadSnapshot();
-    api.hostAlertRules(hostId).then(setRules).catch(() => undefined);
-  }, [loadSnapshot, hostId]);
+    if (pageVisible) void loadSnapshot(true);
+  }, [loadSnapshot, pageVisible]);
 
   useEffect(() => {
-    // Gate SSE strictly on Auto-refresh being active and fast (1s–2s); never stream when Off (0) or Paused.
-    if (paused || sseFallback || refresh <= 0 || refresh > 2) return undefined;
+    // Gate SSE strictly on tab visibility + Auto-refresh being active and fast (1s–2s); never stream when Off (0) or Paused.
+    if (!pageVisible || paused || sseFallback || refresh <= 0 || refresh > 2) return undefined;
     let errCount = 0;
     lastSseAtRef.current = 0;
-    const es = new EventSource(`/api/events/stream?hostId=${hostId}`);
+    const es = new EventSource(`/api/events/stream?hostId=${hostId}`, { withCredentials: true });
     const onHost = (evt: MessageEvent) => {
       errCount = 0;
       const now = Date.now();
@@ -4943,7 +5008,54 @@ function MonitorView({
       lastSseAtRef.current = now;
       try {
         const data = JSON.parse(evt.data) as { hostId: number; sample: HostMetricsSample };
-        if (data.sample) setSample(data.sample);
+        if (data.sample) {
+          const s = data.sample;
+          setSample(s);
+          // Append live SSE samples directly to short-range history charts so we don't poll
+          // SQLite /api/hosts/{id}/metrics/history every 2 seconds!
+          if (range === '1m' || range === '5m' || range === '15m') {
+            const nets = s.network ?? [];
+            const phys = nets.filter((n) => n.role === 'physical');
+            const netSubset = phys.length > 0 ? phys : nets.filter((n) => n.role !== 'loopback');
+            const netRx = netSubset.reduce((acc, n) => acc + n.rxBps, 0);
+            const netTx = netSubset.reduce((acc, n) => acc + n.txBps, 0);
+            const diskRead = (s.diskIo ?? []).reduce((acc, d) => acc + d.readBps, 0);
+            const diskWrite = (s.diskIo ?? []).reduce((acc, d) => acc + d.writeBps, 0);
+            const maxT = s.sensors && s.sensors.length > 0 ? Math.max(...s.sensors.map((x) => x.valueCelsius)) : null;
+            const pt: HostHistoryPoint = {
+              timestampUtc: s.timestampUtc,
+              cpuMin: s.cpu?.total ?? null,
+              cpuAvg: s.cpu?.total ?? null,
+              cpuMax: s.cpu?.total ?? null,
+              cpuUserAvg: s.cpu?.user ?? null,
+              cpuSystemAvg: s.cpu?.system ?? null,
+              cpuIowaitAvg: s.cpu?.iowait ?? null,
+              cpuStealAvg: s.cpu?.steal ?? null,
+              memAvg: s.mem?.usedPercent ?? null,
+              swapAvg: s.mem?.swapPercent ?? null,
+              load1Avg: s.load?.load1 ?? null,
+              netRxBpsAvg: nets.length > 0 ? netRx : null,
+              netTxBpsAvg: nets.length > 0 ? netTx : null,
+              diskReadBpsAvg: s.diskIo ? diskRead : null,
+              diskWriteBpsAvg: s.diskIo ? diskWrite : null,
+              pressureCpu10Avg: s.pressure?.cpuSome10 ?? null,
+              maxTempAvg: maxT,
+              perCoreAvg: s.cpu?.perCore ? s.cpu.perCore.map((c) => c.total) : null
+            };
+            const windowMs = range === '1m' ? 60_000 : range === '5m' ? 300_000 : 900_000;
+            const cutoffMs = new Date(s.timestampUtc).getTime() - windowMs;
+            setHistory((prev) => {
+              if (prev.length > 0 && prev[prev.length - 1].timestampUtc === pt.timestampUtc) return prev;
+              const next = [...prev, pt];
+              let trimIdx = 0;
+              while (trimIdx < next.length - 2 && new Date(next[trimIdx].timestampUtc).getTime() < cutoffMs) {
+                trimIdx += 1;
+              }
+              const trimmed = trimIdx > 0 ? next.slice(trimIdx) : next;
+              return trimmed.length > 360 ? trimmed.slice(trimmed.length - 360) : trimmed;
+            });
+          }
+        }
       } catch { }
     };
     es.onerror = () => {
@@ -4958,61 +5070,135 @@ function MonitorView({
       es.removeEventListener('host.metrics', onHost as EventListener);
       es.close();
     };
-  }, [hostId, paused, sseFallback, refresh]);
+  }, [hostId, pageVisible, paused, sseFallback, refresh, range]);
 
   useEffect(() => {
-    if (paused || refresh <= 0) return undefined;
-    const effective = Math.max(1, refresh);
+    if (!pageVisible || paused || refresh <= 0) return undefined;
+    const isSseMode = !sseFallback && refresh <= 2;
+    // In SSE mode, live metrics already stream in; only resync downsampled history on a range-appropriate cadence.
+    const intervalSec = isSseMode
+      ? (range === '7d' || range === '1M' ? 300 : range === '1h' || range === '12h' || range === '1d' ? 60 : 30)
+      : Math.max(1, refresh);
     const timer = window.setInterval(() => {
-      if (sseFallback || refresh > 2) {
-        void loadSnapshot();
+      if (!isSseMode) {
+        void loadSnapshot(false);
       } else {
         void api.hostHistory(hostId, range).then((h) => setHistory(h.points ?? [])).catch(() => undefined);
-        void api.network(activeHost).then(setNetSummary).catch(() => undefined);
+        if (tab === 'network') {
+          void api.network(activeHost).then(setNetSummary).catch(() => undefined);
+        }
       }
-    }, effective * 1000);
+    }, intervalSec * 1000);
     return () => window.clearInterval(timer);
-  }, [hostId, activeHost, range, paused, refresh, sseFallback, loadSnapshot]);
+  }, [hostId, activeHost, range, tab, pageVisible, paused, refresh, sseFallback, loadSnapshot]);
 
   const caps = sample?.capabilities;
   const cpu = sample?.cpu;
   const mem = sample?.mem;
   const load = sample?.load;
   const mounts = sample?.mounts ?? [];
-  const mountsWithUsage = mounts.filter((m) => m.usage != null && !m.usageReason && (m.sizeBytes ?? 0) > 0);
-  const busiestMount = mountsWithUsage.length > 0 ? mountsWithUsage.reduce((a, b) => ((b.usedPercent ?? 0) > (a.usedPercent ?? 0) ? b : a), mountsWithUsage[0]) : null;
+  const { busiestMount, rateNet, totalRxBps, totalTxBps, sensors, maxTemp } = useMemo(() => {
+    const withUsage = mounts.filter((m) => m.usage != null && !m.usageReason && (m.sizeBytes ?? 0) > 0);
+    const busiest = withUsage.length > 0
+      ? withUsage.reduce((a, b) => ((b.usedPercent ?? 0) > (a.usedPercent ?? 0) ? b : a), withUsage[0])
+      : null;
+    const nList = sample?.network ?? [];
+    const primary = nList.filter((n) => n.role === 'physical');
+    const rNet = primary.length > 0 ? primary : nList.filter((n) => n.role !== 'loopback');
+    const rx = rNet.reduce((s, n) => s + n.rxBps, 0);
+    const tx = rNet.reduce((s, n) => s + n.txBps, 0);
+    const sens = sample?.sensors ?? [];
+    const maxT = sens.length > 0 ? Math.max(...sens.map((s) => s.valueCelsius)) : null;
+    return { busiestMount: busiest, rateNet: rNet, totalRxBps: rx, totalTxBps: tx, sensors: sens, maxTemp: maxT };
+  }, [sample, mounts]);
   const netList = sample?.network ?? [];
-  const primaryNet = netList.filter((n) => n.role === 'physical');
-  const rateNet = primaryNet.length > 0 ? primaryNet : netList.filter((n) => n.role !== 'loopback');
-  const totalRxBps = rateNet.reduce((s, n) => s + n.rxBps, 0);
-  const totalTxBps = rateNet.reduce((s, n) => s + n.txBps, 0);
   const lastSummaryPoint = netSummary?.history?.at(-1);
   const netSummaryRxBps = lastSummaryPoint?.rxBytesPerSec ?? 0;
   const netSummaryTxBps = lastSummaryPoint?.txBytesPerSec ?? 0;
-  const netSummaryRxSeries = (netSummary?.history ?? []).map((p) => p.rxBytesPerSec);
-  const netSummaryTxSeries = (netSummary?.history ?? []).map((p) => p.txBytesPerSec);
-  const netSummaryTimestamps = (netSummary?.history ?? []).map((p) => p.timestamp);
-  const sensors = sample?.sensors ?? [];
-  const maxTemp = sensors.length > 0 ? Math.max(...sensors.map((s) => s.valueCelsius)) : null;
+  const { netSummaryRxSeries, netSummaryTxSeries, netSummaryTimestamps } = useMemo(() => {
+    const h = netSummary?.history ?? [];
+    return {
+      netSummaryRxSeries: h.map((p) => p.rxBytesPerSec),
+      netSummaryTxSeries: h.map((p) => p.txBytesPerSec),
+      netSummaryTimestamps: h.map((p) => p.timestamp)
+    };
+  }, [netSummary]);
 
-  const containerCpuSum = containers.reduce((s, c) => s + c.cpuPercent, 0);
-  const containerMemBytes = containers.reduce((s, c) => s + c.memoryMb * 1024 * 1024, 0);
+  const { containerCpuSum, containerMemBytes } = useMemo(() => ({
+    containerCpuSum: containers.reduce((s, c) => s + c.cpuPercent, 0),
+    containerMemBytes: containers.reduce((s, c) => s + c.memoryMb * 1024 * 1024, 0)
+  }), [containers]);
   const unaccountedCpu = cpu ? Math.max(0, cpu.total - containerCpuSum) : null;
   const unaccountedMem = mem ? Math.max(0, mem.usedBytes - containerMemBytes) : null;
 
-  const timestamps = history.map((p) => p.timestampUtc);
-  const cpuSeries = history.map((p) => p.cpuAvg ?? 0);
-  const cpuUserSeries = history.map((p) => p.cpuUserAvg ?? 0);
-  const cpuSysSeries = history.map((p) => p.cpuSystemAvg ?? 0);
-  const memSeries = history.map((p) => p.memAvg ?? 0);
-  const swapSeries = history.map((p) => p.swapAvg ?? 0);
-  const netRxSeries = history.map((p) => p.netRxBpsAvg ?? 0);
-  const netTxSeries = history.map((p) => p.netTxBpsAvg ?? 0);
-  const diskReadSeries = history.map((p) => p.diskReadBpsAvg ?? 0);
-  const diskWriteSeries = history.map((p) => p.diskWriteBpsAvg ?? 0);
-  const tempPoints = history.filter((p) => p.maxTempAvg != null);
-  const tempSeries = tempPoints.map((p) => p.maxTempAvg ?? 0);
-  const tempTimestamps = tempPoints.map((p) => p.timestampUtc);
+  const {
+    timestamps, memSeries, swapSeries, netRxSeries, netTxSeries,
+    diskReadSeries, diskWriteSeries, tempSeries, tempTimestamps
+  } = useMemo(() => {
+    const ts: string[] = [];
+    const memS: number[] = [];
+    const swapS: number[] = [];
+    const nRx: number[] = [];
+    const nTx: number[] = [];
+    const dRead: number[] = [];
+    const dWrite: number[] = [];
+    const tSeries: number[] = [];
+    const tTs: string[] = [];
+    for (let i = 0; i < history.length; i++) {
+      const p = history[i];
+      ts.push(p.timestampUtc);
+      memS.push(p.memAvg ?? 0);
+      swapS.push(p.swapAvg ?? 0);
+      nRx.push(p.netRxBpsAvg ?? 0);
+      nTx.push(p.netTxBpsAvg ?? 0);
+      dRead.push(p.diskReadBpsAvg ?? 0);
+      dWrite.push(p.diskWriteBpsAvg ?? 0);
+      if (p.maxTempAvg != null) {
+        tSeries.push(p.maxTempAvg);
+        tTs.push(p.timestampUtc);
+      }
+    }
+    return {
+      timestamps: ts,
+      memSeries: memS,
+      swapSeries: swapS,
+      netRxSeries: nRx,
+      netTxSeries: nTx,
+      diskReadSeries: dRead,
+      diskWriteSeries: dWrite,
+      tempSeries: tSeries,
+      tempTimestamps: tTs
+    };
+  }, [history]);
+
+  const sortedProcs = useMemo(() => {
+    if (tab !== 'processes') return [];
+    const allProcs = sample?.processes ?? [];
+    const q = procFilter.trim().toLowerCase();
+    const filteredProcs = q
+      ? allProcs.filter((p) =>
+          p.name.toLowerCase().includes(q)
+          || p.user.toLowerCase().includes(q)
+          || String(p.pid).includes(q)
+          || p.state.toLowerCase().includes(q)
+        )
+      : allProcs;
+    const dirMul = procSortDir === 'asc' ? 1 : -1;
+    return [...filteredProcs].sort((a, b) => {
+      let cmp = 0;
+      switch (procSort) {
+        case 'name': cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || (a.pid - b.pid); break;
+        case 'pid': cmp = a.pid - b.pid; break;
+        case 'user': cmp = a.user.localeCompare(b.user, undefined, { sensitivity: 'base' }) || a.name.localeCompare(b.name); break;
+        case 'mem': cmp = a.memPercent - b.memPercent; break;
+        case 'rss': cmp = a.rssBytes - b.rssBytes; break;
+        case 'threads': cmp = a.threads - b.threads; break;
+        case 'cpu':
+        default: cmp = a.cpuPercent - b.cpuPercent; break;
+      }
+      return cmp * dirMul;
+    });
+  }, [tab, sample?.processes, procFilter, procSort, procSortDir]);
 
   const visibleTabs = [
     { key: 'cpu', label: 'CPU', icon: 'cpu' as IconName },
@@ -5602,29 +5788,6 @@ function MonitorView({
       {tab === 'processes' && caps?.processes.available && (() => {
         const allProcs = sample?.processes ?? [];
         const q = procFilter.trim().toLowerCase();
-        const filteredProcs = q
-          ? allProcs.filter((p) =>
-              p.name.toLowerCase().includes(q)
-              || p.user.toLowerCase().includes(q)
-              || String(p.pid).includes(q)
-              || p.state.toLowerCase().includes(q)
-            )
-          : allProcs;
-        const dirMul = procSortDir === 'asc' ? 1 : -1;
-        const sortedProcs = [...filteredProcs].sort((a, b) => {
-          let cmp = 0;
-          switch (procSort) {
-            case 'name': cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || (a.pid - b.pid); break;
-            case 'pid': cmp = a.pid - b.pid; break;
-            case 'user': cmp = a.user.localeCompare(b.user, undefined, { sensitivity: 'base' }) || a.name.localeCompare(b.name); break;
-            case 'mem': cmp = a.memPercent - b.memPercent; break;
-            case 'rss': cmp = a.rssBytes - b.rssBytes; break;
-            case 'threads': cmp = a.threads - b.threads; break;
-            case 'cpu':
-            default: cmp = a.cpuPercent - b.cpuPercent; break;
-          }
-          return cmp * dirMul;
-        });
         const toggleProcSort = (col: typeof procSort) => {
           if (procSort === col) {
             setProcSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
@@ -5639,12 +5802,12 @@ function MonitorView({
             title="Host processes"
             info={caps?.processes.sourcePath ? `Parsed from ${caps.processes.sourcePath}. Default sorted by name.` : 'Host process table.'}
             actions={
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
+              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                <div className="relative w-full sm:w-auto">
                   <input
                     type="search"
                     data-search-input
-                    className="input w-44 py-1 text-xs sm:w-52"
+                    className="input w-full py-1.5 text-xs sm:w-52 sm:py-1"
                     placeholder="Filter name, user, PID…"
                     aria-label="Filter host processes"
                     value={procFilter}
@@ -5678,7 +5841,7 @@ function MonitorView({
                   {procSortDir === 'asc' ? '↑ Asc' : '↓ Desc'}
                 </button>
                 <span className="text-[11px] tabular-nums text-slate-400">
-                  {filteredProcs.length}{q ? ` / ${allProcs.length}` : ''}
+                  {sortedProcs.length}{q ? ` / ${allProcs.length}` : ''}
                 </span>
               </div>
             }
@@ -5991,14 +6154,17 @@ function AuditLogsView({
     else if (subTab === 'updates') void loadUpdates();
   }, [subTab, load, loadUpdates]);
 
+  const auditPageVisible = usePageVisible();
+
   useEffect(() => {
-    if (refresh <= 0 || subTab === 'self-update') return undefined;
+    if (!auditPageVisible || refresh <= 0 || subTab === 'self-update') return undefined;
+    // Live SSE already streams new audit events; only poll when on the updates tab so audit pagination isn't wiped.
+    if (subTab === 'audit') return undefined;
     const timer = window.setInterval(() => {
-      if (subTab === 'audit') void load();
-      else if (subTab === 'updates') void loadUpdates();
+      if (subTab === 'updates') void loadUpdates();
     }, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [subTab, load, loadUpdates, refresh]);
+  }, [subTab, loadUpdates, refresh, auditPageVisible]);
 
   useEventSource<AuditLogEntry>(subTab === 'audit' ? '/api/events/stream' : null, (entry) => {
     if (actorFilter !== 'all' && entry.actor.toLowerCase() !== actorFilter) return;
@@ -6010,8 +6176,11 @@ function AuditLogsView({
       const blob = `${entry.actor} ${entry.actorDetail ?? ''} ${entry.action} ${entry.target ?? ''} ${entry.detail ?? ''}`.toLowerCase();
       if (!blob.includes(debouncedQuery.toLowerCase())) return;
     }
-    setEvents((prev) => [entry, ...prev.filter((item) => item.id !== entry.id)]);
-    setTotalCount((n) => n + 1);
+    setEvents((prev) => {
+      const existed = prev.some((item) => item.id === entry.id);
+      if (!existed) setTotalCount((n) => n + 1);
+      return [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, 1000);
+    });
   });
 
   const updaterCount = facets.byActor.Updater ?? facets.byActor.updater ?? 0;
@@ -6419,13 +6588,14 @@ function StacksView({
     api.stacks(activeHost).then(setStacks).catch((e) => notify((e as Error).message, 'error'));
   }, [activeHost, notify]);
 
-  useEffect(load, [load]);
+  const stacksPageVisible = usePageVisible();
 
   useEffect(() => {
-    if (refresh <= 0) return undefined;
+    if (stacksPageVisible) load();
+    if (!stacksPageVisible || refresh <= 0) return undefined;
     const timer = window.setInterval(load, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [load, refresh]);
+  }, [load, refresh, stacksPageVisible]);
 
   const openNow = useCallback(
     async (name: string, options?: { expandEditor?: boolean; syncUrl?: boolean }) => {
@@ -8138,12 +8308,15 @@ function ContainersView({
     setSelected(new Set());
   }, [activeHost]);
 
+  const pageVisible = usePageVisible();
+  const isDesktopContainers = useMediaQuery('(min-width: 1024px)');
+
   useEffect(() => {
-    load();
-    if (refresh <= 0) return undefined;
+    if (pageVisible) load();
+    if (!pageVisible || refresh <= 0) return undefined;
     const timer = window.setInterval(load, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [load, refresh]);
+  }, [load, refresh, pageVisible]);
 
   const counts = useMemo(() => {
     let running = 0;
@@ -8271,10 +8444,10 @@ function ContainersView({
         }
       />
 
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[10rem] flex-1">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+        <div className="relative w-full sm:min-w-[12rem] sm:flex-1">
           <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input data-search-input className="input pl-9" placeholder="Filter by name or image…" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input data-search-input type="search" className="input w-full pl-9" placeholder="Filter by name or image…" value={query} onChange={(e) => setQuery(e.target.value)} />
         </div>
         <div className="flex flex-wrap gap-1.5">
           {([
@@ -8326,7 +8499,8 @@ function ContainersView({
         </div>
       )}
 
-      <div className="card hidden overflow-hidden p-0 lg:block">
+      {isDesktopContainers ? (
+      <div className="card overflow-hidden p-0">
         <div className="flex items-center gap-3 border-b border-ink-800 px-3.5 py-2 text-xs uppercase tracking-wide text-slate-400">
           <input
             type="checkbox"
@@ -8421,8 +8595,8 @@ function ContainersView({
           )}
         </div>
       </div>
-
-      <div className="space-y-3 lg:hidden">
+      ) : (
+      <div className="space-y-3">
         {filtered.map((container) => {
           const ports = containerPorts(container);
           const isExpanded = expanded === container.Id;
@@ -8531,6 +8705,7 @@ function ContainersView({
         })}
         {filtered.length === 0 && <EmptyState icon="box" title="No containers match" />}
       </div>
+      )}
     </div>
   );
 }
@@ -8733,13 +8908,16 @@ function ContainerProcessesPanel({
       .finally(() => setLoading(false));
   }, [id, hostId]);
 
+  const procPageVisible = usePageVisible();
+
   useEffect(() => {
+    if (!procPageVisible) return undefined;
     setLoading(true);
     fetchTop();
     if (refreshSeconds <= 0) return undefined;
     const timer = window.setInterval(fetchTop, Math.max(3, refreshSeconds) * 1000);
     return () => window.clearInterval(timer);
-  }, [fetchTop, refreshSeconds]);
+  }, [fetchTop, refreshSeconds, procPageVisible]);
 
   const rows = useMemo(() => {
     if (!result) return [];
@@ -8986,7 +9164,9 @@ function ContainerExtendedCounters({
   refreshSeconds?: number;
 }) {
   const [metric, setMetric] = useState<ExtendedContainerMetric | null>(null);
+  const countersPageVisible = usePageVisible();
   useEffect(() => {
+    if (!countersPageVisible) return undefined;
     let cancelled = false;
     const fetchMetrics = () => {
       api.containerMetrics(id, hostId)
@@ -9002,7 +9182,7 @@ function ContainerExtendedCounters({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [id, hostId, refreshSeconds]);
+  }, [id, hostId, refreshSeconds, countersPageVisible]);
   if (!metric) return <div className="text-xs text-slate-400">Loading counters…</div>;
   return <ContainerCounterCards metric={metric} ports={ports} created={created} sizeRwBytes={sizeRwBytes} compact={compact} hidePorts={hidePorts} />;
 }
@@ -9061,7 +9241,10 @@ function ContainerStatsPanel({
     setPerCoreHistory([]);
   }, [id, hostId]);
 
+  const statsPanelVisible = usePageVisible();
+
   useEffect(() => {
+    if (!statsPanelVisible) return undefined;
     let cancelled = false;
     const fetchHistory = () => {
       api.containerNetwork(id, hostId)
@@ -9072,12 +9255,12 @@ function ContainerStatsPanel({
     if (refreshSeconds <= 0) {
       return () => { cancelled = true; };
     }
-    const timer = window.setInterval(fetchHistory, Math.max(1, refreshSeconds) * 1000);
+    const timer = window.setInterval(fetchHistory, Math.max(5, refreshSeconds) * 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [id, hostId, refreshSeconds]);
+  }, [id, hostId, refreshSeconds, statsPanelVisible]);
 
   useStatsStream(id, hostId, refreshSeconds, (sample) => {
     const prev = previous.current;
@@ -9336,20 +9519,37 @@ function ContainerInspector({
     if (tab !== 'logs') return undefined;
     setLogs([]);
     setPausedLogs([]);
+    const liveBuf: { stream: string; line: string }[] = [];
+    const pausedBuf: { stream: string; line: string }[] = [];
+    let flushTimer: number | null = null;
+    const flush = () => {
+      flushTimer = null;
+      if (liveBuf.length > 0) {
+        const batch = liveBuf.splice(0, liveBuf.length);
+        setLogs((prev) => [...prev, ...batch].slice(-2000));
+      }
+      if (pausedBuf.length > 0) {
+        const batch = pausedBuf.splice(0, pausedBuf.length);
+        setPausedLogs((prev) => [...prev, ...batch].slice(-500));
+      }
+    };
     const source = new EventSource(api.logsUrl(id, logTail, logTimestamps, hostId), { withCredentials: true });
     source.onmessage = (event) => {
       try {
         const entry = JSON.parse(event.data) as { stream: string; line: string };
-        if (logsPausedRef.current) {
-          setPausedLogs((prev) => [...prev, entry].slice(-500));
-        } else {
-          setLogs((prev) => [...prev, entry].slice(-2000));
+        if (logsPausedRef.current) pausedBuf.push(entry);
+        else liveBuf.push(entry);
+        if (flushTimer === null) {
+          flushTimer = window.setTimeout(flush, 100);
         }
       } catch {
         /* ignore */
       }
     };
-    return () => source.close();
+    return () => {
+      source.close();
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
+    };
   }, [id, hostId, tab, logTail, logTimestamps]);
 
   useEffect(() => {
@@ -10361,12 +10561,15 @@ function KubernetesView({ notify, openTerminal }: { notify: Notify; openTerminal
     }
   }, [active, namespace, k8sResourceKind, notify]);
 
+  const k8sPageVisible = usePageVisible();
+
   useEffect(() => {
+    if (!k8sPageVisible) return undefined;
     void loadWorkloads();
     if (refresh <= 0) return undefined;
     const timer = window.setInterval(() => { void loadWorkloads(); }, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [loadWorkloads, refresh]);
+  }, [loadWorkloads, refresh, k8sPageVisible]);
 
   // '*' is only a list filter; mutations fall back to 'default' only when an item lacks its own metadata.namespace.
   const workloadNamespace = namespace === '*' ? 'default' : namespace;
@@ -11121,15 +11324,16 @@ function ImagesAndRegistriesView({
     api.registries().then(setRegistries).catch(() => undefined);
   }, [activeHost]);
 
-  useEffect(load, [load]);
+  const imagesPageVisible = usePageVisible();
 
   useEffect(() => () => pullAbortRef.current?.abort(), []);
 
   useEffect(() => {
-    if (refresh <= 0) return undefined;
+    if (imagesPageVisible) load();
+    if (!imagesPageVisible || refresh <= 0) return undefined;
     const timer = window.setInterval(load, refresh * 1000);
     return () => window.clearInterval(timer);
-  }, [load, refresh]);
+  }, [load, refresh, imagesPageVisible]);
 
   // Docker reports -1 for image "Containers"; derive usage from the container list instead.
   const usage = useMemo(() => {

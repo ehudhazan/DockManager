@@ -698,7 +698,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, key, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 157, $"Expected 157 MCP tools after security policy + P8.13 + Rev5 + Vault, got {tools.Count}");
+        Assert(tools.Count == 159, $"Expected 159 MCP tools after security policy + P8.13 + Rev5 + Vault + AppTemplates, got {tools.Count}");
         foreach (var t in tools)
         {
             var name = t?["name"]?.GetValue<string>();
@@ -972,7 +972,7 @@ try
         using var listReq = JsonDocument.Parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
         var listResp = await mcp.HandleAsync(listReq.RootElement, fullKey, CancellationToken.None);
         var tools = listResp!["result"]!["tools"]!.AsArray();
-        Assert(tools.Count == 157, $"Expected 157 MCP tools, got {tools.Count}");
+        Assert(tools.Count == 159, $"Expected 159 MCP tools, got {tools.Count}");
         var byName = tools.ToDictionary(t => t!["name"]!.GetValue<string>(), t => t!["description"]!.GetValue<string>());
         Assert(byName["get_settings"].Contains("get_system_settings", StringComparison.Ordinal), "get_settings description must clarify difference from get_system_settings");
         Assert(byName["get_system_settings"].Contains("get_settings", StringComparison.Ordinal), "get_system_settings description must clarify difference from get_settings");
@@ -1459,7 +1459,7 @@ try
             var listRes = await mcpP8.HandleAsync(listDoc.RootElement, callerKey, CancellationToken.None);
             var toolsArr = listRes!["result"]!["tools"]!.AsArray();
             var toolNames = toolsArr.Select(t => t!["name"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
-            Assert(toolsArr.Count == 157, $"Expected 157 MCP tools, got {toolsArr.Count}");
+            Assert(toolsArr.Count == 159, $"Expected 159 MCP tools, got {toolsArr.Count}");
             foreach (var forbidden in new[] { "delete_user", "approve_user", "list_mcp_keys", "create_mcp_key", "update_mcp_key", "rotate_mcp_key", "delete_mcp_key", "clear_portal_app_logs" })
                 Assert(!toolNames.Contains(forbidden), $"Forbidden tool '{forbidden}' must not be exposed via MCP");
         }

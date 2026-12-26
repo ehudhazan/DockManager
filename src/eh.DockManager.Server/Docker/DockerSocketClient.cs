@@ -271,10 +271,11 @@ public sealed class DockerSocketClient : IDisposable
 
     // ── Containers ────────────────────────────────────────────────────────
 
-    /// <summary>Lists containers. <c>size=1</c> adds <c>SizeRw</c>/<c>SizeRootFs</c> so the UI can
-    /// show the writable-layer size without a second request per container.</summary>
-    public async Task<JsonDocument> ListContainersAsync(bool all = true, CancellationToken ct = default)
-        => await GetJsonAsync($"/containers/json?all={(all ? "1" : "0")}&size=1", ct).ConfigureAwait(false);
+    /// <summary>Lists containers. Pass <paramref name="includeSize"/> = <c>true</c> only when
+    /// <c>SizeRw</c>/<c>SizeRootFs</c> are displayed, because <c>size=1</c> forces <c>dockerd</c>
+    /// to walk every container's overlayfs layer on disk.</summary>
+    public async Task<JsonDocument> ListContainersAsync(bool all = true, CancellationToken ct = default, bool includeSize = false)
+        => await GetJsonAsync($"/containers/json?all={(all ? "1" : "0")}{(includeSize ? "&size=1" : "")}", ct).ConfigureAwait(false);
 
     public async Task<JsonDocument> InspectContainerAsync(string id, CancellationToken ct = default)
         => await GetJsonOrNullAsync($"/containers/{Uri.EscapeDataString(id)}/json", ct).ConfigureAwait(false);
@@ -386,7 +387,8 @@ public sealed class DockerSocketClient : IDisposable
             resp.Dispose();
             throw new DockerApiException(resp.StatusCode, path, body);
         }
-        return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var inner = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return new ResponseOwningStream(inner, resp, null);
     }
 
     // ── Images ────────────────────────────────────────────────────────────
@@ -415,12 +417,16 @@ public sealed class DockerSocketClient : IDisposable
             if (auth is not null) request.Headers.TryAddWithoutValidation("X-Registry-Auth", auth);
             var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
-                return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            {
+                var inner = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                return new ResponseOwningStream(inner, resp, request);
+            }
 
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             var status = resp.StatusCode;
             var retryAfter = resp.Headers.RetryAfter?.Delta;
             resp.Dispose();
+            request.Dispose();
 
             if (status == HttpStatusCode.TooManyRequests && attempt < maxAttempts)
             {
@@ -492,9 +498,11 @@ public sealed class DockerSocketClient : IDisposable
         {
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             resp.Dispose();
+            request.Dispose();
             throw new DockerApiException(resp.StatusCode, path, body);
         }
-        return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var inner = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return new ResponseOwningStream(inner, resp, request);
     }
 
     public Task TagImageAsync(string id, string repo, string tag, CancellationToken ct = default)
@@ -512,9 +520,11 @@ public sealed class DockerSocketClient : IDisposable
         {
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             resp.Dispose();
+            request.Dispose();
             throw new DockerApiException(resp.StatusCode, path, body);
         }
-        return await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var inner = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return new ResponseOwningStream(inner, resp, request);
     }
 
     // ── Volumes ───────────────────────────────────────────────────────────
@@ -1132,7 +1142,7 @@ public sealed class DockerSocketClient : IDisposable
         {
             try
             {
-                var inspect = await GetJsonOrNullAsync($"/exec/{session.Id}/json", ct).ConfigureAwait(false);
+                using var inspect = await GetJsonOrNullAsync($"/exec/{session.Id}/json", ct).ConfigureAwait(false);
                 if (inspect.RootElement.ValueKind == JsonValueKind.Object
                     && inspect.RootElement.TryGetProperty("ExitCode", out var ec) && ec.ValueKind == JsonValueKind.Number)
                     exitCode = ec.GetInt32();
@@ -1432,11 +1442,7 @@ public sealed class DockerCveScanner
                         pkg.Name,
                         pkg.Version,
                         vuln.TryGetProperty("summary", out var s) ? s.GetString() : null,
-                        vuln.TryGetProperty("severity", out var sev) && sev.ValueKind == JsonValueKind.Array
-                            ? sev.EnumerateArray().Select(x =>
-                                x.TryGetProperty("score", out var sc) ? sc.GetString() : null)
-                                .FirstOrDefault(x => x is not null)
-                            : null));
+                        ExtractOsvSeverity(vuln)));
                 }
             }
         }
@@ -1446,6 +1452,40 @@ public sealed class DockerCveScanner
             Ecosystem: ecosystem,
             Reason: null,
             Findings: findings);
+    }
+
+    private static string? ExtractOsvSeverity(JsonElement vuln)
+    {
+        if (vuln.TryGetProperty("database_specific", out var dbSpec) && dbSpec.ValueKind == JsonValueKind.Object
+            && dbSpec.TryGetProperty("severity", out var dbSev) && dbSev.ValueKind == JsonValueKind.String)
+        {
+            var normalized = NormalizeSeverityLabel(dbSev.GetString());
+            if (normalized is not null) return normalized;
+        }
+        if (vuln.TryGetProperty("severity", out var sev) && sev.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in sev.EnumerateArray())
+            {
+                if (!entry.TryGetProperty("score", out var sc) || sc.ValueKind != JsonValueKind.String) continue;
+                var raw = sc.GetString();
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                if (double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var numeric))
+                    return numeric >= 9.0 ? "CRITICAL" : numeric >= 7.0 ? "HIGH" : numeric >= 4.0 ? "MEDIUM" : "LOW";
+                var normalized = NormalizeSeverityLabel(raw);
+                if (normalized is not null) return normalized;
+                return raw;
+            }
+        }
+        return null;
+    }
+
+    private static string? NormalizeSeverityLabel(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var upper = raw.Trim().ToUpperInvariant();
+        if (upper is "CRITICAL" or "HIGH" or "MEDIUM" or "LOW") return upper;
+        if (upper == "MODERATE") return "MEDIUM";
+        return null;
     }
 
     private static IEnumerable<(string Name, string Version, string Ecosystem)> ParseDpkg(string status)
@@ -1486,3 +1526,59 @@ public sealed class DockerCveScanner
 public sealed record CveFinding(string Id, string Package, string Version, string? Summary, string? Severity);
 
 public sealed record DockerExecResult(int ExitCode, string Stdout, string Stderr, string Output, bool TimedOut, bool Truncated);
+
+/// <summary>Wraps an HTTP response content stream and disposes the owning response/request when closed.</summary>
+internal sealed class ResponseOwningStream : Stream
+{
+    private readonly Stream _inner;
+    private readonly HttpResponseMessage _response;
+    private readonly HttpRequestMessage? _request;
+    private int _disposed;
+
+    public ResponseOwningStream(Stream inner, HttpResponseMessage response, HttpRequestMessage? request)
+    {
+        _inner = inner;
+        _response = response;
+        _request = request;
+    }
+
+    public override bool CanRead => _inner.CanRead;
+    public override bool CanSeek => _inner.CanSeek;
+    public override bool CanWrite => _inner.CanWrite;
+    public override long Length => _inner.Length;
+    public override long Position { get => _inner.Position; set => _inner.Position = value; }
+    public override void Flush() => _inner.Flush();
+    public override Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
+    public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+    public override int Read(Span<byte> buffer) => _inner.Read(buffer);
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => _inner.ReadAsync(buffer, offset, count, ct);
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => _inner.ReadAsync(buffer, ct);
+    public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+    public override void SetLength(long value) => _inner.SetLength(value);
+    public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+    public override void Write(ReadOnlySpan<byte> buffer) => _inner.Write(buffer);
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) => _inner.WriteAsync(buffer, offset, count, ct);
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => _inner.WriteAsync(buffer, ct);
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _inner.Dispose();
+            _response.Dispose();
+            _request?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            await _inner.DisposeAsync().ConfigureAwait(false);
+            _response.Dispose();
+            _request?.Dispose();
+        }
+        await base.DisposeAsync().ConfigureAwait(false);
+    }
+}

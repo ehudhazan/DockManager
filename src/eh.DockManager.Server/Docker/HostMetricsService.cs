@@ -145,6 +145,8 @@ public interface IHostMetricsSource
     string SourceKind { get; }
     HostCapabilities GetCapabilities();
     Task<HostMetricsSample> SampleAsync(long hostId, CancellationToken ct);
+    Task<HostMetricsSample> SampleAsync(long hostId, bool includeProcesses, CancellationToken ct)
+        => SampleAsync(hostId, ct);
     Task<bool> SignalProcessAsync(int pid, string signal, CancellationToken ct);
 }
 
@@ -184,6 +186,27 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     private readonly Func<IReadOnlyList<string>, (IReadOnlyDictionary<string, HostMountStatProbe>? Results, string? Error)>? _mountHelper;
     private readonly ProcDeltaState _delta = new();
     private readonly object _gate = new();
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
+
+    // Cached static / slow-changing host metadata to eliminate redundant procfs/sysfs I/O on 2s ticks.
+    private HostCapabilities? _cachedCaps;
+    private DateTimeOffset _capsExpiresAt = DateTimeOffset.MinValue;
+    private (int Physical, int Logical, string? Model)? _staticCpuInfo;
+    private double? _cachedMhz;
+    private DateTimeOffset _mhzExpiresAt = DateTimeOffset.MinValue;
+    private int? _cachedPidMax;
+    private (string? Kernel, string? Distro, string? Hostname)? _staticIdentity;
+    private IReadOnlyList<HostMountSample>? _cachedMounts;
+    private DateTimeOffset _mountsExpiresAt = DateTimeOffset.MinValue;
+    private IReadOnlyList<HostSensorSample>? _cachedSensors;
+    private DateTimeOffset _sensorsExpiresAt = DateTimeOffset.MinValue;
+    private Dictionary<string, (string OperState, int? Speed, int? Mtu, string? Address, string Role)>? _cachedNetMeta;
+    private string? _cachedDefaultIface;
+    private DateTimeOffset _netMetaExpiresAt = DateTimeOffset.MinValue;
+    private Dictionary<string, string>? _cachedUidMap;
+    private DateTimeOffset _uidMapExpiresAt = DateTimeOffset.MinValue;
+    private IReadOnlyList<HostProcessSample>? _cachedProcesses;
+    private DateTimeOffset _processesExpiresAt = DateTimeOffset.MinValue;
 
     public LinuxProcHostSource(
         string? hostRoot = null,
@@ -228,7 +251,7 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 vfs.Ok, vfs.BlockSize, vfs.Blocks, vfs.BlocksFree, vfs.BlocksAvail,
                 vfs.Files, vfs.FilesFree, vfs.FsId, vfs.Flags, vfs.Errno));
         }
-        return JsonSerializer.Serialize(results, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        return JsonSerializer.Serialize(results, WebJson);
     }
 
     public string SourceKind => _isDirectHost ? "DirectProc" : (_hostRoot is not null ? "HostRoot" : "ContainerFallback");
@@ -340,6 +363,23 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
 
     public HostCapabilities GetCapabilities()
     {
+        var now = DateTimeOffset.UtcNow;
+        lock (_gate)
+        {
+            if (_cachedCaps is not null && now < _capsExpiresAt)
+                return _cachedCaps;
+        }
+        var caps = ComputeCapabilities();
+        lock (_gate)
+        {
+            _cachedCaps = caps;
+            _capsExpiresAt = now.AddMinutes(5);
+        }
+        return caps;
+    }
+
+    private HostCapabilities ComputeCapabilities()
+    {
         var linux = OperatingSystem.IsLinux();
         var nsReason = linux && !HasHostNamespace
             ? "Containerized without host root mount (mount host / read-only at /host and set EHDM_HOST_ROOT=/host)"
@@ -391,6 +431,9 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
     }
 
     public Task<HostMetricsSample> SampleAsync(long hostId, CancellationToken ct)
+        => SampleAsync(hostId, includeProcesses: true, ct);
+
+    public Task<HostMetricsSample> SampleAsync(long hostId, bool includeProcesses, CancellationToken ct)
     {
         var caps = GetCapabilities();
         var now = DateTimeOffset.UtcNow;
@@ -412,24 +455,38 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 ? 0
                 : Math.Max(0.1, (now - _delta.Timestamp).TotalSeconds);
 
-            if (caps.Cpu.Available) cpu = ParseCpu(elapsedSec);
+            if (caps.Cpu.Available) cpu = ParseCpu(elapsedSec, now);
             if (caps.Memory.Available) mem = ParseMemory();
             if (caps.Pressure.Available) pressure = ParsePressure();
             if (caps.Load.Available) load = ParseLoad();
             if (caps.DiskIo.Available) diskIo = ParseDiskIo(elapsedSec);
-            if (caps.Sensors.Available) sensors = ParseSensors();
+            if (caps.Sensors.Available) sensors = ParseSensorsCached(now);
 
             // Strict correctness rule: never substitute container-relative values for host-namespace-scoped metrics.
-            if (caps.Mounts.Available) mounts = ParseMounts();
-            if (caps.Network.Available) network = ParseNetwork(elapsedSec);
+            if (caps.Mounts.Available) mounts = ParseMountsCached(now);
+            if (caps.Network.Available) network = ParseNetwork(elapsedSec, now);
             if (caps.Identity.Available) identity = ParseIdentity();
-            if (caps.Processes.Available) processes = ParseProcesses(mem?.TotalBytes ?? 0);
+            if (includeProcesses && caps.Processes.Available) processes = ParseProcessesCached(mem?.TotalBytes ?? 0, now);
 
             _delta.Timestamp = now;
         }
 
         return Task.FromResult(new HostMetricsSample(
             hostId, now, caps, cpu, mem, pressure, load, diskIo, mounts, network, sensors, identity, processes));
+    }
+
+    /// <summary>Populates <see cref="HostMetricsSample.Processes"/> on demand without re-sampling CPU/mem/disk/net.</summary>
+    public HostMetricsSample WithProcesses(HostMetricsSample sample)
+    {
+        if (sample.Processes is not null || !sample.Capabilities.Processes.Available)
+            return sample;
+        var now = DateTimeOffset.UtcNow;
+        IReadOnlyList<HostProcessSample>? procs;
+        lock (_gate)
+        {
+            procs = ParseProcessesCached(sample.Mem?.TotalBytes ?? 0, now);
+        }
+        return sample with { Processes = procs };
     }
 
     public Task<bool> SignalProcessAsync(int pid, string signal, CancellationToken ct)
@@ -502,7 +559,7 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         return new StatVfsResult(true, bsize, st.f_blocks, st.f_bfree, st.f_bavail, st.f_files, st.f_ffree, st.f_fsid, st.f_flag, 0);
     }
 
-    private HostCpuSample? ParseCpu(double elapsedSec)
+    private HostCpuSample? ParseCpu(double elapsedSec, DateTimeOffset now)
     {
         try
         {
@@ -545,7 +602,7 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
             }
             _delta.CpuCounters = newCounters;
 
-            var (phys, log, model, mhz) = ParseCpuInfo();
+            var (phys, log, model, mhz) = ParseCpuInfo(now);
             return new HostCpuSample(
                 agg.Total, agg.User, agg.System, agg.Nice, agg.Iowait, agg.Irq, agg.Softirq, agg.Steal, agg.Guest,
                 perCore, phys, Math.Max(log, perCore.Count), model, mhz);
@@ -571,10 +628,22 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
             Pct(curr[8] >= prev[8] ? curr[8] - prev[8] : 0));
     }
 
-    private (int Physical, int Logical, string? Model, double? Mhz) ParseCpuInfo()
+    private (int Physical, int Logical, string? Model, double? Mhz) ParseCpuInfo(DateTimeOffset now)
     {
         try
         {
+            if (_staticCpuInfo is { } cached)
+            {
+                if (now >= _mhzExpiresAt)
+                {
+                    _mhzExpiresAt = now.AddSeconds(30);
+                    var khzText = ReadProcText(HostPath("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", allowKernelGlobalFallback: true))?.Trim();
+                    if (double.TryParse(khzText, NumberStyles.Float, CultureInfo.InvariantCulture, out var khz) && khz > 0)
+                        _cachedMhz = Math.Round(khz / 1000.0, 0);
+                }
+                return (cached.Physical, cached.Logical, cached.Model, _cachedMhz);
+            }
+
             var lines = ReadProcLines(HostPath("proc/cpuinfo", allowKernelGlobalFallback: true));
             if (lines.Count == 0) return (1, Environment.ProcessorCount, null, null);
             int logical = 0;
@@ -592,7 +661,11 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 else if (l.StartsWith("physical id", StringComparison.Ordinal))
                     physIds.Add(l.Split(':', 2).ElementAtOrDefault(1)?.Trim() ?? "0");
             }
-            return (Math.Max(1, physIds.Count), Math.Max(1, logical), model, mhz);
+            var info = (Math.Max(1, physIds.Count), Math.Max(1, logical), model);
+            _staticCpuInfo = info;
+            _cachedMhz = mhz;
+            _mhzExpiresAt = now.AddSeconds(30);
+            return (info.Item1, info.Item2, info.Item3, mhz);
         }
         catch { return (1, Environment.ProcessorCount, null, null); }
     }
@@ -680,11 +753,15 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
             var thr = raw[3].Split('/');
             int.TryParse(thr.ElementAtOrDefault(0), out var running);
             int.TryParse(thr.ElementAtOrDefault(1), out var total);
-            var pidMax = 32768;
-            var pidMaxText = ReadProcText(HostPath("proc/sys/kernel/pid_max", allowKernelGlobalFallback: true));
-            if (!string.IsNullOrWhiteSpace(pidMaxText))
-                int.TryParse(pidMaxText.Trim(), out pidMax);
-            return new HostLoadSample(l1, l5, l15, running, total, pidMax);
+            if (!_cachedPidMax.HasValue)
+            {
+                var pidMaxVal = 32768;
+                var pidMaxText = ReadProcText(HostPath("proc/sys/kernel/pid_max", allowKernelGlobalFallback: true));
+                if (!string.IsNullOrWhiteSpace(pidMaxText))
+                    int.TryParse(pidMaxText.Trim(), out pidMaxVal);
+                _cachedPidMax = pidMaxVal;
+            }
+            return new HostLoadSample(l1, l5, l15, running, total, _cachedPidMax.Value);
         }
         catch { return null; }
     }
@@ -848,6 +925,16 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 return true;
         }
         return false;
+    }
+
+    private IReadOnlyList<HostMountSample>? ParseMountsCached(DateTimeOffset now)
+    {
+        if (_cachedMounts is not null && now < _mountsExpiresAt)
+            return _cachedMounts;
+        var fresh = ParseMounts();
+        _cachedMounts = fresh;
+        _mountsExpiresAt = now.AddSeconds(30);
+        return fresh;
     }
 
     private IReadOnlyList<HostMountSample>? ParseMounts()
@@ -1102,7 +1189,7 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         return "bridge";
     }
 
-    private IReadOnlyList<HostNetworkSample>? ParseNetwork(double elapsedSec)
+    private IReadOnlyList<HostNetworkSample>? ParseNetwork(double elapsedSec, DateTimeOffset now)
     {
         // IMPORTANT: /proc/net is a symlink to self/net (the container's network namespace).
         // Reading proc/1/net/dev reads PID 1's (the host's) network namespace.
@@ -1111,7 +1198,15 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
         if (lines.Count <= 2) return null;
         try
         {
-            var defaultIface = ReadDefaultRouteInterface();
+            var refreshMeta = _cachedNetMeta is null || now >= _netMetaExpiresAt;
+            if (refreshMeta)
+            {
+                _cachedDefaultIface = ReadDefaultRouteInterface();
+                _cachedNetMeta = new Dictionary<string, (string OperState, int? Speed, int? Mtu, string? Address, string Role)>(StringComparer.Ordinal);
+                _netMetaExpiresAt = now.AddSeconds(30);
+            }
+            var defaultIface = _cachedDefaultIface;
+            var metaCache = _cachedNetMeta!;
             var list = new List<HostNetworkSample>();
             var next = new Dictionary<string, (long RxBytes, long TxBytes, long RxPkts, long TxPkts)>(StringComparer.Ordinal);
             foreach (var line in lines.Skip(2))
@@ -1141,28 +1236,34 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                     txPps = Math.Round(Math.Max(0, txPkts - prev.TxPkts) / elapsedSec, 1);
                 }
 
-                var oper = "unknown";
-                int? speed = null;
-                int? mtu = null;
-                string? address = null;
-                var sysNet = HostPath($"sys/class/net/{iface}");
-                if (sysNet is not null && Directory.Exists(sysNet))
+                if (!metaCache.TryGetValue(iface, out var meta))
                 {
-                    var operText = ReadProcText(Path.Combine(sysNet, "operstate"))?.Trim();
-                    if (!string.IsNullOrEmpty(operText)) oper = operText;
-                    var speedText = ReadProcText(Path.Combine(sysNet, "speed"))?.Trim();
-                    if (int.TryParse(speedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sp) && sp > 0)
-                        speed = sp;
-                    var mtuText = ReadProcText(Path.Combine(sysNet, "mtu"))?.Trim();
-                    if (int.TryParse(mtuText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var m) && m > 0)
-                        mtu = m;
-                    var addrText = ReadProcText(Path.Combine(sysNet, "address"))?.Trim();
-                    if (!string.IsNullOrEmpty(addrText)) address = addrText;
+                    var oper = "unknown";
+                    int? speed = null;
+                    int? mtu = null;
+                    string? address = null;
+                    var sysNet = HostPath($"sys/class/net/{iface}");
+                    if (sysNet is not null && Directory.Exists(sysNet))
+                    {
+                        var operText = ReadProcText(Path.Combine(sysNet, "operstate"))?.Trim();
+                        if (!string.IsNullOrEmpty(operText)) oper = operText;
+                        var speedText = ReadProcText(Path.Combine(sysNet, "speed"))?.Trim();
+                        if (int.TryParse(speedText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sp) && sp > 0)
+                            speed = sp;
+                        var mtuText = ReadProcText(Path.Combine(sysNet, "mtu"))?.Trim();
+                        if (int.TryParse(mtuText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var m) && m > 0)
+                            mtu = m;
+                        var addrText = ReadProcText(Path.Combine(sysNet, "address"))?.Trim();
+                        if (!string.IsNullOrEmpty(addrText)) address = addrText;
+                    }
+                    var role = ClassifyInterfaceRole(iface, sysNet);
+                    meta = (oper, speed, mtu, address, role);
+                    metaCache[iface] = meta;
                 }
 
-                var role = ClassifyInterfaceRole(iface, sysNet);
-                list.Add(new HostNetworkSample(iface, rxBps, txBps, rxPps, txPps, rxErr, txErr, rxDrop, txDrop, speed, oper,
-                    string.Equals(iface, defaultIface, StringComparison.Ordinal), role, mtu, address));
+                list.Add(new HostNetworkSample(iface, rxBps, txBps, rxPps, txPps, rxErr, txErr, rxDrop, txDrop,
+                    meta.Speed, meta.OperState,
+                    string.Equals(iface, defaultIface, StringComparison.Ordinal), meta.Role, meta.Mtu, meta.Address));
             }
             _delta.NetCounters = next;
             return list;
@@ -1186,6 +1287,16 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 return p[9].Trim();
         }
         return null;
+    }
+
+    private IReadOnlyList<HostSensorSample>? ParseSensorsCached(DateTimeOffset now)
+    {
+        if (_cachedSensors is not null && now < _sensorsExpiresAt)
+            return _cachedSensors;
+        var fresh = ParseSensors();
+        _cachedSensors = fresh;
+        _sensorsExpiresAt = now.AddSeconds(10);
+        return fresh;
     }
 
     private IReadOnlyList<HostSensorSample>? ParseSensors()
@@ -1246,38 +1357,53 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                 if (upRaw.Length > 0 && double.TryParse(upRaw[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var u))
                     uptimeSec = (long)u;
             }
-            var kernel = ReadProcText(HostPath("proc/sys/kernel/osrelease", allowKernelGlobalFallback: true))?.Trim();
-            var hostname = ReadProcText(HostPath("etc/hostname"))?.Trim();
-            if (string.IsNullOrEmpty(hostname) && _isDirectHost) hostname = Environment.MachineName;
-
-            string? distro = null;
-            foreach (var l in ReadProcLines(HostPath("etc/os-release")))
+            if (_staticIdentity is null)
             {
-                if (l.StartsWith("PRETTY_NAME=", StringComparison.Ordinal))
+                var kernel = ReadProcText(HostPath("proc/sys/kernel/osrelease", allowKernelGlobalFallback: true))?.Trim();
+                var hostname = ReadProcText(HostPath("etc/hostname"))?.Trim();
+                if (string.IsNullOrEmpty(hostname) && _isDirectHost) hostname = Environment.MachineName;
+
+                string? distro = null;
+                foreach (var l in ReadProcLines(HostPath("etc/os-release")))
                 {
-                    distro = l["PRETTY_NAME=".Length..].Trim().Trim('"');
-                    break;
+                    if (l.StartsWith("PRETTY_NAME=", StringComparison.Ordinal))
+                    {
+                        distro = l["PRETTY_NAME=".Length..].Trim().Trim('"');
+                        break;
+                    }
                 }
+                _staticIdentity = (kernel, distro, hostname);
             }
+            var (k, d, h) = _staticIdentity.Value;
             var bootTime = uptimeSec > 0 ? DateTimeOffset.UtcNow.AddSeconds(-uptimeSec) : (DateTimeOffset?)null;
-            return new HostIdentitySample(uptimeSec, kernel, distro, hostname, null, bootTime);
+            return new HostIdentitySample(uptimeSec, k, d, h, null, bootTime);
         }
         catch { return null; }
     }
 
-    private IReadOnlyList<HostProcessSample>? ParseProcesses(long totalMemBytes)
+    private IReadOnlyList<HostProcessSample>? ParseProcessesCached(long totalMemBytes, DateTimeOffset now)
+    {
+        if (_cachedProcesses is not null && now < _processesExpiresAt)
+            return _cachedProcesses;
+        var fresh = ParseProcesses(totalMemBytes, now);
+        _cachedProcesses = fresh;
+        _processesExpiresAt = now.AddSeconds(3);
+        return fresh;
+    }
+
+    private IReadOnlyList<HostProcessSample>? ParseProcesses(long totalMemBytes, DateTimeOffset now)
     {
         var procRoot = HostPath("proc");
         if (procRoot is null || !Directory.Exists(procRoot)) return null;
         try
         {
-            var uidMap = ReadPasswdUsers();
-            var list = new List<HostProcessSample>();
+            var uidMap = ReadPasswdUsersCached(now);
+            var rawList = new List<(int Pid, int Ppid, string Dir, string Name, string State, double CpuPct, double MemPct, long RssBytes, int Threads, long StartTicks)>();
             var nextTicks = new Dictionary<int, long>();
             var pageSize = Environment.SystemPageSize;
             var cpuTotal = Math.Max(1L, _delta.TotalCpuTicks);
 
-            foreach (var dir in Directory.GetDirectories(procRoot))
+            foreach (var dir in Directory.EnumerateDirectories(procRoot))
             {
                 if (!int.TryParse(Path.GetFileName(dir), out var pid)) continue;
                 try
@@ -1308,34 +1434,45 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
                     var rssBytes = Math.Max(0, rssPages) * pageSize;
                     var memPct = totalMemBytes > 0 ? Math.Round(rssBytes * 100.0 / totalMemBytes, 2) : 0;
 
-                    var user = "root";
-                    foreach (var sl in ReadProcLines(Path.Combine(dir, "status")))
-                    {
-                        if (!sl.StartsWith("Uid:", StringComparison.Ordinal)) continue;
-                        var uidStr = sl[4..].Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                        if (uidStr is not null && uidMap.TryGetValue(uidStr, out var uname)) user = uname;
-                        else if (uidStr is not null) user = uidStr;
-                        break;
-                    }
-
-                    list.Add(new HostProcessSample(pid, ppid, name, user, state, cpuPct, memPct, rssBytes, threads, startTicks));
+                    rawList.Add((pid, ppid, dir, name, state, cpuPct, memPct, rssBytes, threads, startTicks));
                 }
                 catch { /* process exited mid-scan */ }
             }
             _delta.ProcCpuTicks = nextTicks;
-            return list.OrderByDescending(p => p.CpuPercent).ThenByDescending(p => p.RssBytes).Take(50).ToList();
+
+            // Only read /proc/<pid>/status (Uid) for the Top 50 processes instead of every PID on the host.
+            var top = rawList.OrderByDescending(p => p.CpuPct).ThenByDescending(p => p.RssBytes).Take(50);
+            var result = new List<HostProcessSample>(50);
+            foreach (var p in top)
+            {
+                var user = "root";
+                foreach (var sl in ReadProcLines(Path.Combine(p.Dir, "status")))
+                {
+                    if (!sl.StartsWith("Uid:", StringComparison.Ordinal)) continue;
+                    var uidStr = sl[4..].Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                    if (uidStr is not null && uidMap.TryGetValue(uidStr, out var uname)) user = uname;
+                    else if (uidStr is not null) user = uidStr;
+                    break;
+                }
+                result.Add(new HostProcessSample(p.Pid, p.Ppid, p.Name, user, p.State, p.CpuPct, p.MemPct, p.RssBytes, p.Threads, p.StartTicks));
+            }
+            return result;
         }
         catch { return null; }
     }
 
-    private Dictionary<string, string> ReadPasswdUsers()
+    private Dictionary<string, string> ReadPasswdUsersCached(DateTimeOffset now)
     {
+        if (_cachedUidMap is not null && now < _uidMapExpiresAt)
+            return _cachedUidMap;
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var l in ReadProcLines(HostPath("etc/passwd")))
         {
             var p = l.Split(':');
             if (p.Length >= 3) map[p[2]] = p[0];
         }
+        _cachedUidMap = map;
+        _uidMapExpiresAt = now.AddMinutes(5);
         return map;
     }
 }
@@ -1343,13 +1480,14 @@ public sealed class LinuxProcHostSource : IHostMetricsSource
 /// <summary>Queries a remote DockManager agent (<c>--agent</c>) over its existing mTLS HTTP channel.</summary>
 public sealed class AgentHostMetricsSource : IHostMetricsSource
 {
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
     private readonly DockerHost _host;
-    private readonly DockerSocketClient _client;
+    private readonly DockerClientFactory _factory;
 
-    public AgentHostMetricsSource(DockerHost host, DockerSocketClient client)
+    public AgentHostMetricsSource(DockerHost host, DockerClientFactory factory)
     {
         _host = host;
-        _client = client;
+        _factory = factory;
     }
 
     public string SourceKind => "Agent";
@@ -1363,16 +1501,18 @@ public sealed class AgentHostMetricsSource : IHostMetricsSource
 
     public async Task<HostMetricsSample> SampleAsync(long hostId, CancellationToken ct)
     {
-        var json = await _client.GetRawAsync("/agent/host-metrics", ct).ConfigureAwait(false);
-        var sample = JsonSerializer.Deserialize<HostMetricsSample>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+        var client = await _factory.GetAsync(_host.Id, ct).ConfigureAwait(false);
+        var json = await client.GetRawAsync("/agent/host-metrics", ct).ConfigureAwait(false);
+        var sample = JsonSerializer.Deserialize<HostMetricsSample>(json, WebJson)
             ?? throw new InvalidOperationException("Invalid agent host-metrics payload.");
         return sample with { HostId = hostId };
     }
 
     public async Task<bool> SignalProcessAsync(int pid, string signal, CancellationToken ct)
     {
+        var client = await _factory.GetAsync(_host.Id, ct).ConfigureAwait(false);
         var payload = JsonSerializer.Serialize(new { signal });
-        var resp = await _client.PostRawAsync($"/agent/processes/{pid}/signal", payload, ct).ConfigureAwait(false);
+        var resp = await client.PostRawAsync($"/agent/processes/{pid}/signal", payload, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(resp);
         return doc.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean();
     }
@@ -1387,6 +1527,7 @@ public sealed class AgentHostMetricsSource : IHostMetricsSource
 public sealed class DockerHostMountHelper
 {
     public const string HelperNamePrefix = "eh-dockmanager-mstat-";
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
     private readonly DockerClientFactory _docker;
     private readonly ILogger _log;
     private readonly TimeSpan _cacheTtl = TimeSpan.FromSeconds(30);
@@ -1646,7 +1787,7 @@ public sealed class DockerHostMountHelper
         var end = rawJson.LastIndexOf(']');
         if (start < 0 || end <= start) return map;
         var probes = JsonSerializer.Deserialize<List<HostMountStatProbe>>(
-            rawJson[start..(end + 1)], new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            rawJson[start..(end + 1)], WebJson);
         if (probes is null) return map;
         foreach (var p in probes)
         {
@@ -1709,11 +1850,16 @@ public sealed class HostMetricsCollector : BackgroundService
     private readonly IEventNotifier _notifier;
     private readonly ILogger<HostMetricsCollector> _log;
 
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<long, IHostMetricsSource> _sources = new();
     private readonly ConcurrentDictionary<long, LinkedList<HostMetricsSample>> _rings = new();
     private readonly ConcurrentDictionary<long, DateTimeOffset> _last10s = new();
     private readonly ConcurrentDictionary<long, DateTimeOffset> _last1m = new();
     private readonly ConcurrentDictionary<long, DateTimeOffset> _lastAlertNotify = new();
+    private readonly ConcurrentDictionary<long, (DateTimeOffset ExpiresAt, HostAlertRules Rules)> _alertRulesCache = new();
+    private List<DockerHost>? _cachedHosts;
+    private DateTimeOffset _hostsCacheExpiresAt = DateTimeOffset.MinValue;
+    private readonly object _hostsCacheLock = new();
 
     private readonly string? _hostRoot;
     private readonly LinuxProcHostSource _localSource;
@@ -1737,7 +1883,7 @@ public sealed class HostMetricsCollector : BackgroundService
             _hostRoot,
             log: _log,
             mountHelper: mountHelper is not null ? mountHelper.Probe : null);
-        var bootSample = _localSource.SampleAsync(0, CancellationToken.None).GetAwaiter().GetResult();
+        var bootSample = _localSource.SampleAsync(0, includeProcesses: false, CancellationToken.None).GetAwaiter().GetResult();
         RecordSample(0, bootSample);
         var rootLabel = _localSource.SourceKind == "DirectProc" ? "/" : (_hostRoot ?? "none");
         _log.LogInformation(
@@ -1756,10 +1902,27 @@ public sealed class HostMetricsCollector : BackgroundService
         var id = host.Id;
         return _sources.GetOrAdd(id, _ =>
         {
-            if (host.Kind == DockerHostKind.AgentMtls && client is not null)
-                return new AgentHostMetricsSource(host, client);
+            if (host.Kind == DockerHostKind.AgentMtls)
+                return new AgentHostMetricsSource(host, _docker);
             return new UnavailableHostSource($"Host '{host.Name}' ({host.Kind}) does not expose host metrics.");
         });
+    }
+
+    private async Task<List<DockerHost>> GetDockerHostsCachedAsync(CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        lock (_hostsCacheLock)
+        {
+            if (_cachedHosts is not null && now < _hostsCacheExpiresAt)
+                return _cachedHosts;
+        }
+        var hosts = await _store.GetDockerHostsAsync(ct).ConfigureAwait(false);
+        lock (_hostsCacheLock)
+        {
+            _cachedHosts = hosts;
+            _hostsCacheExpiresAt = now.AddSeconds(15);
+        }
+        return hosts;
     }
 
     public HostMetricsSample? GetLatest(long hostId)
@@ -1774,7 +1937,7 @@ public sealed class HostMetricsCollector : BackgroundService
         if (hostId.HasValue && hostId.Value > 0) return hostId.Value;
         try
         {
-            var hosts = await _store.GetDockerHostsAsync(ct).ConfigureAwait(false);
+            var hosts = await GetDockerHostsCachedAsync(ct).ConfigureAwait(false);
             var local = hosts.FirstOrDefault(h => h.Enabled && h.Kind == DockerHostKind.UnixSocket);
             if (local is not null) return local.Id;
         }
@@ -1785,25 +1948,32 @@ public sealed class HostMetricsCollector : BackgroundService
     public async Task<(long HostId, HostAlertRules Rules)> GetAlertRulesAsync(long? hostId, CancellationToken ct)
     {
         var resolvedId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+        if (_alertRulesCache.TryGetValue(resolvedId, out var cached) && now < cached.ExpiresAt)
+            return (resolvedId, cached.Rules);
+
         var raw = await _store.GetConfigAsync($"host.alerts.{resolvedId}", ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(raw) && resolvedId > 0)
             raw = await _store.GetConfigAsync("host.alerts.0", ct).ConfigureAwait(false);
+        HostAlertRules rules = new();
         if (!string.IsNullOrWhiteSpace(raw))
         {
             try
             {
-                var parsed = JsonSerializer.Deserialize<HostAlertRules>(raw, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-                if (parsed is not null) return (resolvedId, parsed);
+                var parsed = JsonSerializer.Deserialize<HostAlertRules>(raw, WebJson);
+                if (parsed is not null) rules = parsed;
             }
             catch { }
         }
-        return (resolvedId, new HostAlertRules());
+        _alertRulesCache[resolvedId] = (now.AddSeconds(30), rules);
+        return (resolvedId, rules);
     }
 
     public async Task<long> SaveAlertRulesAsync(long? hostId, HostAlertRules rules, CancellationToken ct)
     {
         var resolvedId = await ResolveTargetHostIdAsync(hostId, ct).ConfigureAwait(false);
         await _store.SetConfigObjectAsync($"host.alerts.{resolvedId}", rules, ct).ConfigureAwait(false);
+        _alertRulesCache[resolvedId] = (DateTimeOffset.UtcNow.AddSeconds(30), rules);
         return resolvedId;
     }
 
@@ -1830,18 +2000,16 @@ public sealed class HostMetricsCollector : BackgroundService
         HostMetricsSample sample;
         if (GetLatest(targetId) is { } cached && (DateTimeOffset.UtcNow - cached.TimestampUtc).TotalSeconds < 2.5)
         {
-            sample = cached;
+            sample = cached.Processes is null && cached.Capabilities.Processes.Available
+                     && (targetId == 0 || ReferenceEquals(GetSourceFor(null, null), _localSource))
+                ? _localSource.WithProcesses(cached)
+                : cached;
         }
         else
         {
             DockerHost? host = targetId > 0 ? await _store.GetDockerHostByIdAsync(targetId, ct).ConfigureAwait(false) : null;
-            DockerSocketClient? client = null;
-            if (host is not null && host.Kind == DockerHostKind.AgentMtls)
-            {
-                try { client = await _docker.GetAsync(host.Id, ct).ConfigureAwait(false); } catch { }
-            }
-            var source = GetSourceFor(host, client);
-            sample = await source.SampleAsync(targetId, ct).ConfigureAwait(false);
+            var source = GetSourceFor(host, null);
+            sample = await source.SampleAsync(targetId, includeProcesses: true, ct).ConfigureAwait(false);
             RecordSample(targetId, sample);
         }
         var (_, rules) = await GetAlertRulesAsync(targetId, ct).ConfigureAwait(false);
@@ -2016,80 +2184,150 @@ public sealed class HostMetricsCollector : BackgroundService
     {
         if (samples.Count == 0) return Array.Empty<HostHistoryPoint>();
         if (samples.Count <= maxPoints)
-            return samples.Select(s => AggregateBucket(new[] { s })).ToList();
+        {
+            var single = new List<HostHistoryPoint>(samples.Count);
+            for (int i = 0; i < samples.Count; i++)
+                single.Add(AggregateRange(samples, i, 1));
+            return single;
+        }
 
         var bucketSize = (int)Math.Ceiling(samples.Count / (double)maxPoints);
         var result = new List<HostHistoryPoint>(maxPoints);
         for (int i = 0; i < samples.Count; i += bucketSize)
         {
-            var slice = samples.Skip(i).Take(bucketSize).ToList();
-            result.Add(AggregateBucket(slice));
+            var count = Math.Min(bucketSize, samples.Count - i);
+            result.Add(AggregateRange(samples, i, count));
         }
         return result;
     }
 
-    private static HostHistoryPoint AggregateBucket(IReadOnlyList<HostMetricsSample> slice)
+    private static HostHistoryPoint AggregateRange(IReadOnlyList<HostMetricsSample> samples, int start, int count)
     {
-        var ts = slice[^1].TimestampUtc;
-        var cpus = slice.Where(s => s.Cpu is not null).Select(s => s.Cpu!).ToList();
-        var mems = slice.Where(s => s.Mem is not null).Select(s => s.Mem!).ToList();
-        var loads = slice.Where(s => s.Load is not null).Select(s => s.Load!).ToList();
-        var nets = slice.Where(s => s.Network is not null).Select(s => s.Network!).ToList();
-        var disks = slice.Where(s => s.DiskIo is not null).Select(s => s.DiskIo!).ToList();
-        var psis = slice.Where(s => s.Pressure?.CpuSome10 is not null).Select(s => s.Pressure!.CpuSome10!.Value).ToList();
-        var temps = slice.Where(s => s.Sensors is { Count: > 0 }).Select(s => s.Sensors!.Max(x => x.ValueCelsius)).ToList();
+        var ts = samples[start + count - 1].TimestampUtc;
+        int cpuCount = 0, memCount = 0, loadCount = 0, netCount = 0, diskCount = 0, psiCount = 0, tempCount = 0;
+        double cpuMin = double.MaxValue, cpuMax = double.MinValue;
+        double cpuSum = 0, cpuUserSum = 0, cpuSysSum = 0, cpuIoSum = 0, cpuStealSum = 0;
+        double memSum = 0, swapSum = 0, loadSum = 0;
+        double netRxSum = 0, netTxSum = 0, diskReadSum = 0, diskWriteSum = 0;
+        double psiSum = 0, tempSum = 0;
+        int maxCores = 0;
+
+        for (int i = start; i < start + count; i++)
+        {
+            var s = samples[i];
+            if (s.Cpu is { } c)
+            {
+                cpuCount++;
+                if (c.Total < cpuMin) cpuMin = c.Total;
+                if (c.Total > cpuMax) cpuMax = c.Total;
+                cpuSum += c.Total;
+                cpuUserSum += c.User;
+                cpuSysSum += c.System;
+                cpuIoSum += c.Iowait;
+                cpuStealSum += c.Steal;
+                if (c.PerCore is { Count: > 0 } pc && pc.Count > maxCores)
+                    maxCores = pc.Count;
+            }
+            if (s.Mem is { } m)
+            {
+                memCount++;
+                memSum += m.UsedPercent;
+                swapSum += m.SwapPercent;
+            }
+            if (s.Load is { } l)
+            {
+                loadCount++;
+                loadSum += l.Load1;
+            }
+            if (s.Network is { } n)
+            {
+                netCount++;
+                var (rx, tx) = PrimaryNetRates(n);
+                netRxSum += rx;
+                netTxSum += tx;
+            }
+            if (s.DiskIo is { } d)
+            {
+                diskCount++;
+                double r = 0, w = 0;
+                for (int j = 0; j < d.Count; j++) { r += d[j].ReadBps; w += d[j].WriteBps; }
+                diskReadSum += r;
+                diskWriteSum += w;
+            }
+            if (s.Pressure?.CpuSome10 is { } psi)
+            {
+                psiCount++;
+                psiSum += psi;
+            }
+            if (s.Sensors is { Count: > 0 } sens)
+            {
+                double maxT = double.MinValue;
+                for (int j = 0; j < sens.Count; j++) if (sens[j].ValueCelsius > maxT) maxT = sens[j].ValueCelsius;
+                tempCount++;
+                tempSum += maxT;
+            }
+        }
 
         double[]? perCoreAvg = null;
-        var perCoreSets = cpus.Where(c => c.PerCore is { Count: > 0 }).Select(c => c.PerCore).ToList();
-        if (perCoreSets.Count > 0)
+        if (maxCores > 0)
         {
-            var maxCores = perCoreSets.Max(pc => pc.Count);
-            if (maxCores > 0)
+            perCoreAvg = new double[maxCores];
+            var coreCounts = new int[maxCores];
+            for (int i = start; i < start + count; i++)
             {
-                perCoreAvg = new double[maxCores];
-                for (var coreIdx = 0; coreIdx < maxCores; coreIdx++)
+                var pc = samples[i].Cpu?.PerCore;
+                if (pc is null || pc.Count == 0) continue;
+                for (int cIdx = 0; cIdx < pc.Count; cIdx++)
                 {
-                    double sum = 0;
-                    var count = 0;
-                    foreach (var pc in perCoreSets)
-                    {
-                        if (coreIdx < pc.Count)
-                        {
-                            sum += pc[coreIdx].Total;
-                            count++;
-                        }
-                    }
-                    perCoreAvg[coreIdx] = count > 0 ? Math.Round(sum / count, 1) : 0;
+                    perCoreAvg[cIdx] += pc[cIdx].Total;
+                    coreCounts[cIdx]++;
                 }
             }
+            for (int cIdx = 0; cIdx < maxCores; cIdx++)
+                perCoreAvg[cIdx] = coreCounts[cIdx] > 0 ? Math.Round(perCoreAvg[cIdx] / coreCounts[cIdx], 1) : 0;
         }
 
         return new HostHistoryPoint(
             ts,
-            cpus.Count > 0 ? cpus.Min(c => c.Total) : null,
-            cpus.Count > 0 ? Math.Round(cpus.Average(c => c.Total), 2) : null,
-            cpus.Count > 0 ? cpus.Max(c => c.Total) : null,
-            cpus.Count > 0 ? Math.Round(cpus.Average(c => c.User), 2) : null,
-            cpus.Count > 0 ? Math.Round(cpus.Average(c => c.System), 2) : null,
-            cpus.Count > 0 ? Math.Round(cpus.Average(c => c.Iowait), 2) : null,
-            cpus.Count > 0 ? Math.Round(cpus.Average(c => c.Steal), 2) : null,
-            mems.Count > 0 ? Math.Round(mems.Average(m => m.UsedPercent), 2) : null,
-            mems.Count > 0 ? Math.Round(mems.Average(m => m.SwapPercent), 2) : null,
-            loads.Count > 0 ? Math.Round(loads.Average(l => l.Load1), 2) : null,
-            nets.Count > 0 ? Math.Round(nets.Average(n => PrimaryNetRates(n).Rx), 1) : null,
-            nets.Count > 0 ? Math.Round(nets.Average(n => PrimaryNetRates(n).Tx), 1) : null,
-            disks.Count > 0 ? Math.Round(disks.Average(d => d.Sum(x => x.ReadBps)), 1) : null,
-            disks.Count > 0 ? Math.Round(disks.Average(d => d.Sum(x => x.WriteBps)), 1) : null,
-            psis.Count > 0 ? Math.Round(psis.Average(), 2) : null,
-            temps.Count > 0 ? Math.Round(temps.Average(), 1) : null,
+            cpuCount > 0 ? cpuMin : null,
+            cpuCount > 0 ? Math.Round(cpuSum / cpuCount, 2) : null,
+            cpuCount > 0 ? cpuMax : null,
+            cpuCount > 0 ? Math.Round(cpuUserSum / cpuCount, 2) : null,
+            cpuCount > 0 ? Math.Round(cpuSysSum / cpuCount, 2) : null,
+            cpuCount > 0 ? Math.Round(cpuIoSum / cpuCount, 2) : null,
+            cpuCount > 0 ? Math.Round(cpuStealSum / cpuCount, 2) : null,
+            memCount > 0 ? Math.Round(memSum / memCount, 2) : null,
+            memCount > 0 ? Math.Round(swapSum / memCount, 2) : null,
+            loadCount > 0 ? Math.Round(loadSum / loadCount, 2) : null,
+            netCount > 0 ? Math.Round(netRxSum / netCount, 1) : null,
+            netCount > 0 ? Math.Round(netTxSum / netCount, 1) : null,
+            diskCount > 0 ? Math.Round(diskReadSum / diskCount, 1) : null,
+            diskCount > 0 ? Math.Round(diskWriteSum / diskCount, 1) : null,
+            psiCount > 0 ? Math.Round(psiSum / psiCount, 2) : null,
+            tempCount > 0 ? Math.Round(tempSum / tempCount, 1) : null,
             perCoreAvg);
     }
 
     private static (double Rx, double Tx) PrimaryNetRates(IReadOnlyList<HostNetworkSample> list)
     {
-        var physical = list.Where(x => x.Role == "physical").ToList();
-        var subset = physical.Count > 0 ? physical : list.Where(x => x.Role != "loopback").ToList();
-        return (subset.Sum(x => x.RxBps), subset.Sum(x => x.TxBps));
+        double physRx = 0, physTx = 0, otherRx = 0, otherTx = 0;
+        bool hasPhysical = false;
+        for (int i = 0; i < list.Count; i++)
+        {
+            var x = list[i];
+            if (x.Role == "physical")
+            {
+                hasPhysical = true;
+                physRx += x.RxBps;
+                physTx += x.TxBps;
+            }
+            else if (x.Role != "loopback")
+            {
+                otherRx += x.RxBps;
+                otherTx += x.TxBps;
+            }
+        }
+        return hasPhysical ? (physRx, physTx) : (otherRx, otherTx);
     }
 
     private List<HostMetricsSample> GetRingSnapshot(long hostId, DateTimeOffset since)
@@ -2127,7 +2365,7 @@ public sealed class HostMetricsCollector : BackgroundService
         {
             try
             {
-                var hosts = await _store.GetDockerHostsAsync(stoppingToken).ConfigureAwait(false);
+                var hosts = await GetDockerHostsCachedAsync(stoppingToken).ConfigureAwait(false);
                 var targets = hosts.Where(h => h.Enabled).Select(h => (Host: (DockerHost?)h, Id: h.Id)).ToList();
                 if (!targets.Any(t => t.Host?.Kind == DockerHostKind.UnixSocket))
                     targets.Insert(0, (null, 0));
@@ -2136,11 +2374,10 @@ public sealed class HostMetricsCollector : BackgroundService
                 {
                     try
                     {
-                        DockerSocketClient? client = null;
-                        if (host is not null && host.Kind == DockerHostKind.AgentMtls)
-                            client = await _docker.GetAsync(host.Id, stoppingToken).ConfigureAwait(false);
-                        var source = GetSourceFor(host, client);
-                        var sample = await source.SampleAsync(id, stoppingToken).ConfigureAwait(false);
+                        var source = GetSourceFor(host, null);
+                        // Skip heavy /proc/<pid> process-table enumeration in the 2s background loop;
+                        // processes are populated on demand when Monitor is actively viewed.
+                        var sample = await source.SampleAsync(id, includeProcesses: false, stoppingToken).ConfigureAwait(false);
                         RecordSample(id, sample);
 
                         var now = sample.TimestampUtc;

@@ -1973,6 +1973,7 @@ public sealed class LlmAssistantService
             {
                 "list_vault_secrets", "sync_stack_secrets", "list_stack_secrets",
                 "get_stack", "validate_stack", "deploy_stack", "stack_action",
+                "list_app_templates", "render_app_template",
                 "get_container", "get_container_logs", "list_container_files", "read_container_file"
             }
             : new HashSet<string>(StringComparer.Ordinal);

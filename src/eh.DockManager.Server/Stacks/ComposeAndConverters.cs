@@ -3444,38 +3444,49 @@ public sealed class StackAutoUpdateWorker : BackgroundService
         var vaultUnsealed = _vaultService is null || !_vaultService.IsSealed;
         foreach (var meta in stacks.Where(s => s.AutoUpdateEnabled))
         {
-            var retryAfterUnseal = vaultUnsealed && _deferredWhileSealed.ContainsKey(meta.Name);
-            if (!retryAfterUnseal && !IsDue(meta, now)) continue;
-
-            _log.LogInformation(
-                retryAfterUnseal
-                    ? "Retrying previously deferred auto-update for stack {Stack} now that Vault is unsealed."
-                    : "Auto-update check for stack {Stack}.",
-                meta.Name);
-            var result = await _compose.AutoUpdateAsync(meta.Name, ct).ConfigureAwait(false);
-            if (result.Deferred)
+            try
             {
-                _deferredWhileSealed[meta.Name] = 1;
-                continue;
+                var retryAfterUnseal = vaultUnsealed && _deferredWhileSealed.ContainsKey(meta.Name);
+                if (!retryAfterUnseal && !IsDue(meta, now)) continue;
+
+                _log.LogInformation(
+                    retryAfterUnseal
+                        ? "Retrying previously deferred auto-update for stack {Stack} now that Vault is unsealed."
+                        : "Auto-update check for stack {Stack}.",
+                    meta.Name);
+                var result = await _compose.AutoUpdateAsync(meta.Name, ct).ConfigureAwait(false);
+                if (result.Deferred)
+                {
+                    _deferredWhileSealed[meta.Name] = 1;
+                    continue;
+                }
+                _deferredWhileSealed.TryRemove(meta.Name, out _);
+                var refreshed = await _store.GetStackAsync(meta.Name, ct).ConfigureAwait(false) ?? meta;
+
+                if (result.Recreated.Count > 0)
+                {
+                    await _notifier.NotifyAsync("stack.update",
+                        $"Stack '{meta.Name}' updated",
+                        $"Recreated {result.Recreated.Count} container(s); update #{refreshed.UpdateCount}.",
+                        new { stack = meta.Name, recreated = result.Recreated, success = result.Success }, ct)
+                        .ConfigureAwait(false);
+                }
+
+                if (refreshed.RollbackCount > meta.RollbackCount)
+                {
+                    await _notifier.NotifyAsync("stack.rollback",
+                        $"Stack '{meta.Name}' rolled back",
+                        refreshed.LastError ?? "Rolled back after failed health check.",
+                        new { stack = meta.Name }, ct).ConfigureAwait(false);
+                }
             }
-            _deferredWhileSealed.TryRemove(meta.Name, out _);
-            var refreshed = await _store.GetStackAsync(meta.Name, ct).ConfigureAwait(false) ?? meta;
-
-            if (result.Recreated.Count > 0)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                await _notifier.NotifyAsync("stack.update",
-                    $"Stack '{meta.Name}' updated",
-                    $"Recreated {result.Recreated.Count} container(s); update #{refreshed.UpdateCount}.",
-                    new { stack = meta.Name, recreated = result.Recreated, success = result.Success }, ct)
-                    .ConfigureAwait(false);
+                throw;
             }
-
-            if (refreshed.RollbackCount > meta.RollbackCount)
+            catch (Exception ex)
             {
-                await _notifier.NotifyAsync("stack.rollback",
-                    $"Stack '{meta.Name}' rolled back",
-                    refreshed.LastError ?? "Rolled back after failed health check.",
-                    new { stack = meta.Name }, ct).ConfigureAwait(false);
+                _log.LogWarning(ex, "Auto-update cycle failed for stack {Stack}; continuing with remaining stacks.", meta.Name);
             }
         }
     }

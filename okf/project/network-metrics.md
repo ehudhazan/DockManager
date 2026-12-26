@@ -4,7 +4,7 @@ title: Network metrics & traffic history
 description: How DockManager samples container and host network traffic into a 24-hour ring buffer, the 1h/24h totals, drops, errors and TCP connection-reset counters it exposes, and the endpoints that serve them.
 tags: [network, metrics, docker, api, charts, monitoring]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-25T13:46:00Z }
+generated: { by: opencode/antigravity, at: 2026-12-26T09:24:00Z }
 sources:
   - id: tracker
     resource: ../../src/eh.DockManager.Server/Docker/NetworkMetricsTracker.cs
@@ -31,8 +31,8 @@ API and the UI chart.[^tracker]
 | Cadence | every 30 seconds (first sample ~5 s after boot) |
 | Retention | 24 hours, per host and per container |
 | Ring buffer | at most one sample per 2 s is kept per key; older samples are trimmed past 24 h |
-| Fan-out | at most 6 concurrent Docker `/containers/{id}/stats` calls per round |
-| Scope | one history per enabled Docker host (`default` when no host row exists) plus one per container id |
+| Fan-out | at most 6 concurrent Docker `/containers/{id}/stats` calls per round (5 s per-container timeout) |
+| Scope | one history per enabled Docker host (`default` when no host row exists) plus one per container id; stale/removed container keys past retention are pruned automatically after each round |
 
 The tracker is registered as a singleton **and** as a hosted service
 (`AddSingleton<NetworkMetricsTracker>()` + `AddHostedService(sp => sp.GetRequiredService<NetworkMetricsTracker>())`),

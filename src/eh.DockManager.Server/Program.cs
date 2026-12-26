@@ -248,10 +248,10 @@ builder.Services.AddResponseCompression(o =>
     o.Providers.Add<GzipCompressionProvider>();
     o.MimeTypes = ResponseCompressionDefaults.MimeTypes.Concat(new[]
     {
-        "application/json", "application/problem+json", "text/event-stream", "image/svg+xml"
+        "application/json", "application/problem+json", "image/svg+xml"
     });
 });
-builder.Services.Configure<BrotliCompressionProviderOptions>(o => o.Level = System.IO.Compression.CompressionLevel.Optimal);
+builder.Services.Configure<BrotliCompressionProviderOptions>(o => o.Level = System.IO.Compression.CompressionLevel.Fastest);
 
 builder.Services.AddHsts(o =>
 {
@@ -3832,12 +3832,14 @@ stacks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
     var metas = (await store.GetStacksAsync(ct)).ToDictionary(m => m.Name);
     var containersByName = new Dictionary<string, (string State, string Status)>(StringComparer.OrdinalIgnoreCase);
     var containersByProject = new Dictionary<string, List<(string Name, string State, string Status)>>(StringComparer.OrdinalIgnoreCase);
+    var dockerReachable = false;
     try
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMilliseconds(1500));
         var client = await ClientForAsync(ctx, timeout.Token);
         using var cdoc = await client.ListContainersAsync(true, timeout.Token);
+        dockerReachable = true;
         if (cdoc.RootElement.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in cdoc.RootElement.EnumerateArray())
@@ -3884,45 +3886,97 @@ stacks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
         }
         catch { /* ignore malformed compose when listing */ }
 
-        var issues = new List<string>();
+        var matched = new List<(string Name, string State, string Status)>();
         var seenContainers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var expectRunning = meta?.State is StackState.Running or StackState.Degraded or StackState.Partial;
 
-        void InspectContainerState(string containerName, string cState, string cStatus)
+        void CollectContainer(string containerName, string cState, string cStatus)
         {
-            if (!seenContainers.Add(containerName)) return;
-            if (cStatus.Contains("(unhealthy)", StringComparison.OrdinalIgnoreCase))
-                issues.Add($"{containerName}: unhealthy");
-            else if (cState.Equals("restarting", StringComparison.OrdinalIgnoreCase)
-                || cState.Equals("dead", StringComparison.OrdinalIgnoreCase))
-                issues.Add($"{containerName}: {cState}");
-            else if (cState.Equals("exited", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!cStatus.Contains("Exited (0)", StringComparison.OrdinalIgnoreCase) || expectRunning)
-                    issues.Add($"{containerName}: {(string.IsNullOrWhiteSpace(cStatus) ? "exited" : cStatus)}");
-            }
-            else if (expectRunning && !cState.Equals("running", StringComparison.OrdinalIgnoreCase))
-                issues.Add($"{containerName}: {cState}");
+            if (seenContainers.Add(containerName))
+                matched.Add((containerName, cState, cStatus));
         }
 
         if (containersByProject.TryGetValue(name, out var projContainers))
         {
             foreach (var (cName, cState, cStatus) in projContainers)
-                InspectContainerState(cName, cState, cStatus);
+                CollectContainer(cName, cState, cStatus);
         }
 
+        var missingServices = new List<string>();
         if (doc is not null)
         {
             foreach (var svc in doc.Services.Values)
             {
                 var explicitName = svc.ContainerName ?? $"{name}-{svc.Name}";
                 if (containersByName.TryGetValue(explicitName, out var info))
-                    InspectContainerState(explicitName, info.State, info.Status);
+                    CollectContainer(explicitName, info.State, info.Status);
                 else if (containersByName.TryGetValue($"{name}-{svc.Name}-1", out var info1))
-                    InspectContainerState($"{name}-{svc.Name}-1", info1.State, info1.Status);
-                else if (expectRunning && (projContainers is null || !projContainers.Any(p => p.Name.Contains(svc.Name, StringComparison.OrdinalIgnoreCase))))
-                    issues.Add($"{svc.Name}: missing");
+                    CollectContainer($"{name}-{svc.Name}-1", info1.State, info1.Status);
+                else if (projContainers is null || !projContainers.Any(p => p.Name.Contains(svc.Name, StringComparison.OrdinalIgnoreCase)))
+                    missingServices.Add(svc.Name);
             }
+        }
+
+        // Derive live stack state directly from Docker containers when reachable so a stack
+        // whose containers were started/stopped individually or via CLI never shows a stale state.
+        var effectiveState = meta?.State ?? StackState.Unknown;
+        if (dockerReachable)
+        {
+            var runningCount = 0;
+            var unhealthyOrCrashCount = 0;
+            foreach (var (_, cState, cStatus) in matched)
+            {
+                if (cState.Equals("running", StringComparison.OrdinalIgnoreCase))
+                {
+                    runningCount++;
+                    if (cStatus.Contains("(unhealthy)", StringComparison.OrdinalIgnoreCase))
+                        unhealthyOrCrashCount++;
+                }
+                else if (cState.Equals("restarting", StringComparison.OrdinalIgnoreCase)
+                    || cState.Equals("dead", StringComparison.OrdinalIgnoreCase))
+                {
+                    unhealthyOrCrashCount++;
+                }
+            }
+
+            if (matched.Count > 0)
+            {
+                var expectedTotal = Math.Max(serviceCount, matched.Count);
+                if (runningCount == 0 && unhealthyOrCrashCount == 0)
+                    effectiveState = StackState.Stopped;
+                else if (unhealthyOrCrashCount > 0)
+                    effectiveState = StackState.Degraded;
+                else if (runningCount < expectedTotal)
+                    effectiveState = StackState.Partial;
+                else
+                    effectiveState = StackState.Running;
+            }
+            else if (effectiveState is StackState.Running or StackState.Partial or StackState.Degraded)
+            {
+                effectiveState = StackState.Stopped;
+            }
+        }
+
+        var issues = new List<string>();
+        var expectRunning = effectiveState is StackState.Running or StackState.Degraded or StackState.Partial;
+        foreach (var (cName, cState, cStatus) in matched)
+        {
+            if (cStatus.Contains("(unhealthy)", StringComparison.OrdinalIgnoreCase))
+                issues.Add($"{cName}: unhealthy");
+            else if (cState.Equals("restarting", StringComparison.OrdinalIgnoreCase)
+                || cState.Equals("dead", StringComparison.OrdinalIgnoreCase))
+                issues.Add($"{cName}: {cState}");
+            else if (cState.Equals("exited", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!cStatus.Contains("Exited (0)", StringComparison.OrdinalIgnoreCase) || expectRunning)
+                    issues.Add($"{cName}: {(string.IsNullOrWhiteSpace(cStatus) ? "exited" : cStatus)}");
+            }
+            else if (expectRunning && !cState.Equals("running", StringComparison.OrdinalIgnoreCase))
+                issues.Add($"{cName}: {cState}");
+        }
+        if (expectRunning)
+        {
+            foreach (var missing in missingServices)
+                issues.Add($"{missing}: missing");
         }
 
         var containerIssueSummary = issues.Count > 0
@@ -3932,7 +3986,7 @@ stacks.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
         result.Add(new
         {
             name,
-            state = (meta?.State ?? StackState.Unknown).ToString(),
+            state = effectiveState.ToString(),
             serviceCount,
             autoUpdateEnabled = meta?.AutoUpdateEnabled ?? false,
             autoUpdateIntervalMinutes = meta?.AutoUpdateIntervalMinutes ?? 1440,
@@ -4629,7 +4683,7 @@ containers.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
             try
             {
                 var c = await dockerFactory.GetAsync(h.Id, ct);
-                using var doc = await c.ListContainersAsync(true, ct);
+                using var doc = await c.ListContainersAsync(true, ct, includeSize: true);
                 if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var el in doc.RootElement.EnumerateArray())
@@ -4647,7 +4701,7 @@ containers.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
         return Results.Content(merged.ToJsonString(), "application/json");
     }
     var client = await ClientForAsync(ctx, ct);
-    using var singleDoc = await client.ListContainersAsync(true, ct);
+    using var singleDoc = await client.ListContainersAsync(true, ct, includeSize: true);
     return Results.Content(singleDoc.RootElement.GetRawText(), "application/json");
 });
 
@@ -6868,21 +6922,36 @@ internal static class StreamingEndpoints
                     if (!hasNext) break;
 
                     var (type, data) = enumerator.Current;
+                    var streamName = type.ToString().ToLowerInvariant();
                     pending.Append(Encoding.UTF8.GetString(data));
-                    var buffered = pending.ToString();
-                    int idx;
-                    while ((idx = buffered.IndexOf('\n')) >= 0)
+                    // Cap unbounded newline-free binary log lines at 64 KB to prevent OOM.
+                    const int maxPendingChars = 65536;
+                    if (pending.Length > maxPendingChars && pending.ToString().IndexOf('\n') < 0)
                     {
-                        var line = buffered[..idx];
-                        buffered = buffered[(idx + 1)..];
                         yield return JsonSerializer.Serialize(new
                         {
-                            stream = type.ToString().ToLowerInvariant(),
+                            stream = streamName,
+                            line = pending.ToString(0, maxPendingChars)
+                        }, Json);
+                        pending.Clear();
+                        continue;
+                    }
+                    var buffered = pending.ToString();
+                    int start = 0;
+                    int idx;
+                    while ((idx = buffered.IndexOf('\n', start)) >= 0)
+                    {
+                        var line = buffered[start..idx];
+                        start = idx + 1;
+                        yield return JsonSerializer.Serialize(new
+                        {
+                            stream = streamName,
                             line
                         }, Json);
                     }
                     pending.Clear();
-                    pending.Append(buffered);
+                    if (start < buffered.Length)
+                        pending.Append(buffered, start, buffered.Length - start);
                 }
 
                 if (streamError is not null)
@@ -7083,7 +7152,7 @@ internal static class StreamingEndpoints
         await using (stream)
         {
             using var reader = new StreamReader(stream);
-            while (!reader.EndOfStream && !ct.IsCancellationRequested)
+            while (!ct.IsCancellationRequested)
             {
                 string? line = null;
                 bool canceled = false;
@@ -7108,11 +7177,11 @@ internal static class StreamingEndpoints
         while (!ct.IsCancellationRequested)
         {
             List<AuditLog>? logs = null;
-            try { logs = await store.GetAuditLogsAsync(100, ct).ConfigureAwait(false); }
+            try { logs = await store.GetAuditLogsSinceAsync(lastId, 100, ct).ConfigureAwait(false); }
             catch (Exception) { logs = null; }
             if (logs is null) yield break;
 
-            foreach (var log in logs.Where(l => l.Id > lastId).OrderBy(l => l.Id))
+            foreach (var log in logs)
             {
                 lastId = Math.Max(lastId, log.Id);
                 var enriched = AuditLogEnricher.Enrich(log);
@@ -7163,11 +7232,11 @@ internal static class StreamingEndpoints
         while (!ct.IsCancellationRequested)
         {
             List<AuditLog>? logs = null;
-            try { logs = await store.GetAuditLogsAsync(100, ct).ConfigureAwait(false); }
+            try { logs = await store.GetAuditLogsSinceAsync(lastId, 100, ct).ConfigureAwait(false); }
             catch (Exception) { logs = null; }
             if (logs is null) yield break;
 
-            foreach (var log in logs.Where(l => l.Id > lastId).OrderBy(l => l.Id))
+            foreach (var log in logs)
             {
                 lastId = Math.Max(lastId, log.Id);
                 var enriched = AuditLogEnricher.Enrich(log);
@@ -7209,9 +7278,14 @@ internal static class DashboardAggregator
     private static readonly object CacheLock = new();
     private static readonly Dictionary<string, (DateTimeOffset At, string Payload)> Cache = new();
     private static readonly Dictionary<string, (DateTimeOffset At, long Images, long Containers, long Volumes, long Build)> DfCache = new();
-    private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(1);
+    private static readonly Dictionary<string, (DateTimeOffset At, Dictionary<string, (long SizeRw, long SizeRootFs)> Sizes)> SizeCache = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<string>> InFlight = new();
+    private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan DfTtl = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan WarmMetricTtl = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan SizeTtl = TimeSpan.FromSeconds(60);
+    // Strictly greater than NetworkMetricsTracker's 30 s cadence so Dashboard reuses warm samples
+    // instead of triggering redundant Docker /stats?stream=0 fan-outs.
+    private static readonly TimeSpan WarmMetricTtl = TimeSpan.FromSeconds(45);
     private static readonly DashboardOverall EmptyOverall =
         new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
@@ -7228,12 +7302,29 @@ internal static class DashboardAggregator
             }
         }
 
-        var payload = await BuildUncachedAsync(factory, store, tracker, hostId, fresh, ct).ConfigureAwait(false);
-        lock (CacheLock)
+        // Single-flight coalesce concurrent callers for the same hostId/fresh key.
+        var flightKey = fresh ? key + ":fresh" : key;
+        var task = InFlight.GetOrAdd(flightKey, _ => BuildAndCacheAsync(factory, store, tracker, hostId, key, fresh, flightKey));
+        return await task.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task<string> BuildAndCacheAsync(DockerClientFactory factory, SqliteWalStore store,
+        NetworkMetricsTracker tracker, long? hostId, string cacheKey, bool fresh, string flightKey)
+    {
+        try
         {
-            Cache[key] = (DateTimeOffset.UtcNow, payload);
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            var payload = await BuildUncachedAsync(factory, store, tracker, hostId, fresh, timeoutCts.Token).ConfigureAwait(false);
+            lock (CacheLock)
+            {
+                Cache[cacheKey] = (DateTimeOffset.UtcNow, payload);
+            }
+            return payload;
         }
-        return payload;
+        finally
+        {
+            InFlight.TryRemove(flightKey, out _);
+        }
     }
 
     private static async Task<string> BuildUncachedAsync(DockerClientFactory factory, SqliteWalStore store,
@@ -7251,20 +7342,30 @@ internal static class DashboardAggregator
         }
         else
         {
-            foreach (var host in hosts)
+            var tasks = hosts.Select(async host =>
             {
+                if (!host.Enabled)
+                {
+                    var disabledPanel = new DashboardHost(host.Id, host.Name, host.Kind.ToString(), false, false,
+                        0, 0, 0, 0, 0, 0, 0, 0, "Disabled");
+                    return (host, disabledPanel, EmptyOverall, new List<DashboardContainer>());
+                }
                 try
                 {
-                    var snapshot = await SnapshotAsync(factory, tracker, host.Id, host, fresh, ct).ConfigureAwait(false);
-                    snapshots.Add((host, snapshot.Panel, snapshot.Overall, snapshot.Containers));
+                    // Only bypass warm container metrics for the actively selected host.
+                    var hostFresh = fresh && (hostId is null ? host.Kind == DockerHostKind.UnixSocket : host.Id == hostId);
+                    var snapshot = await SnapshotAsync(factory, tracker, host.Id, host, hostFresh, ct).ConfigureAwait(false);
+                    return (host, snapshot.Panel, snapshot.Overall, snapshot.Containers);
                 }
                 catch (Exception ex)
                 {
                     var panel = new DashboardHost(host.Id, host.Name, host.Kind.ToString(), host.Enabled, false,
                         0, 0, 0, 0, 0, 0, 0, 0, ex.Message);
-                    snapshots.Add((host, panel, EmptyOverall, new List<DashboardContainer>()));
+                    return (host, panel, EmptyOverall, new List<DashboardContainer>());
                 }
-            }
+            }).ToArray();
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            snapshots.AddRange(results);
         }
 
         var selected = hostId is null
@@ -7295,23 +7396,44 @@ internal static class DashboardAggregator
 
         var dfKey = hostId?.ToString() ?? "default";
         (long Images, long Containers, long Volumes, long Build)? cachedDf = null;
+        Dictionary<string, (long SizeRw, long SizeRootFs)>? cachedSizes = null;
         lock (CacheLock)
         {
-            if (DfCache.TryGetValue(dfKey, out var dfEntry) && DateTimeOffset.UtcNow - dfEntry.At < DfTtl)
+            var nowUtc = DateTimeOffset.UtcNow;
+            if (DfCache.TryGetValue(dfKey, out var dfEntry) && nowUtc - dfEntry.At < DfTtl)
                 cachedDf = (dfEntry.Images, dfEntry.Containers, dfEntry.Volumes, dfEntry.Build);
+            if (SizeCache.TryGetValue(dfKey, out var szEntry) && nowUtc - szEntry.At < SizeTtl)
+                cachedSizes = szEntry.Sizes;
         }
 
-        // Run /info, /containers/json, and (when stale) /system/df in parallel.
+        // Only pass size=1 when our 60 s container-size cache is cold; otherwise avoid forcing
+        // dockerd to walk every container's overlayfs layer on every dashboard poll.
+        var fetchSizes = cachedSizes is null;
         var infoTask = client.GetJsonAsync("/info", ct);
-        var listTask = client.GetJsonAsync("/containers/json?all=1&size=1", ct);
+        var listTask = client.GetJsonAsync(fetchSizes ? "/containers/json?all=1&size=1" : "/containers/json?all=1", ct);
         Task<(long Images, long Containers, long Volumes, long Build)> dfTask = cachedDf.HasValue
             ? Task.FromResult(cachedDf.Value)
             : FetchDfAsync(client, dfKey, ct);
 
-        await Task.WhenAll(infoTask, listTask, dfTask).ConfigureAwait(false);
-        using var info = await infoTask.ConfigureAwait(false);
-        using var list = await listTask.ConfigureAwait(false);
-        var (diskImages, diskContainers, diskVolumes, diskBuild) = await dfTask.ConfigureAwait(false);
+        JsonDocument? info = null;
+        JsonDocument? list = null;
+        (long Images, long Containers, long Volumes, long Build) dfResult;
+        try
+        {
+            await Task.WhenAll(infoTask, listTask, dfTask).ConfigureAwait(false);
+            info = await infoTask.ConfigureAwait(false);
+            list = await listTask.ConfigureAwait(false);
+            dfResult = await dfTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            if (infoTask.IsCompletedSuccessfully) infoTask.Result.Dispose();
+            if (listTask.IsCompletedSuccessfully) listTask.Result.Dispose();
+            throw;
+        }
+        using var infoGuard = info;
+        using var listGuard = list;
+        var (diskImages, diskContainers, diskVolumes, diskBuild) = dfResult;
 
         var cpuCores = GetInt(info.RootElement, "NCPU");
         var memTotalBytes = GetLong(info.RootElement, "MemTotal");
@@ -7319,6 +7441,7 @@ internal static class DashboardAggregator
 
         var rows = new List<DashboardContainer>();
         var running = new List<string>();
+        var freshSizes = fetchSizes ? new Dictionary<string, (long SizeRw, long SizeRootFs)>(StringComparer.Ordinal) : null;
         var publishedPorts = 0;
         int paused = 0, stopped = 0;
         foreach (var container in list.RootElement.EnumerateArray())
@@ -7329,7 +7452,24 @@ internal static class DashboardAggregator
             var state = GetString(container, "State");
             var (ports, hostPorts) = ReadPorts(container);
             var created = GetLong(container, "Created");
-            rows.Add(new DashboardContainer(id, name, GetString(container, "Image"), state, GetString(container, "Status"), 0, cpuCores, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, GetLong(container, "SizeRw"), GetLong(container, "SizeRootFs"), ports, created > 0 ? DateTimeOffset.FromUnixTimeSeconds(created).ToString("o") : string.Empty));
+            long sizeRw, sizeRootFs;
+            if (fetchSizes)
+            {
+                sizeRw = GetLong(container, "SizeRw");
+                sizeRootFs = GetLong(container, "SizeRootFs");
+                freshSizes![id] = (sizeRw, sizeRootFs);
+            }
+            else if (cachedSizes is not null && cachedSizes.TryGetValue(id, out var cachedSz))
+            {
+                sizeRw = cachedSz.SizeRw;
+                sizeRootFs = cachedSz.SizeRootFs;
+            }
+            else
+            {
+                sizeRw = 0;
+                sizeRootFs = 0;
+            }
+            rows.Add(new DashboardContainer(id, name, GetString(container, "Image"), state, GetString(container, "Status"), 0, cpuCores, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sizeRw, sizeRootFs, ports, created > 0 ? DateTimeOffset.FromUnixTimeSeconds(created).ToString("o") : string.Empty));
             var lowered = state.ToLowerInvariant();
             if (lowered == "running")
             {
@@ -7343,6 +7483,13 @@ internal static class DashboardAggregator
             else
             {
                 stopped++;
+            }
+        }
+        if (freshSizes is not null)
+        {
+            lock (CacheLock)
+            {
+                SizeCache[dfKey] = (DateTimeOffset.UtcNow, freshSizes);
             }
         }
 
@@ -7366,9 +7513,11 @@ internal static class DashboardAggregator
                 await Gate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    await using var stream = await client.GetStatsStreamAsync(id, stream: false, ct).ConfigureAwait(false);
+                    using var perCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    perCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    await using var stream = await client.GetStatsStreamAsync(id, stream: false, perCts.Token).ConfigureAwait(false);
                     using var reader = new StreamReader(stream);
-                    var payload = await reader.ReadToEndAsync(ct).ConfigureAwait(false);
+                    var payload = await reader.ReadToEndAsync(perCts.Token).ConfigureAwait(false);
                     if (NetworkMetricsTracker.ParseExtendedMetric(id, payload) is { } metric)
                     {
                         metrics[id] = metric;

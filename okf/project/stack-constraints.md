@@ -4,7 +4,7 @@ title: Stack constraints
 description: Binding dependency, build, container, port, and storage constraints for eh.DockManager, including the audited NuGet allowlist and banned packages.
 tags: [constraints, dependencies, build, security]
 status: stable
-generated: { by: opencode/antigravity, at: 2026-12-04T19:17:47Z }
+generated: { by: opencode/antigravity, at: 2026-12-26T09:24:00Z }
 sources:
   - id: prompt-md
     resource: ../../PROMPT.md
@@ -25,6 +25,7 @@ Target `.NET 11` (`net11.0`), published with:
 | `TieredPGO` | `true` |
 | `PublishSingleFile` | `true` |
 | `InvariantGlobalization` | `true` |
+| `ServerGarbageCollection` / `DOTNET_gcServer` / `DOTNET_GCConserveMemory` | `false` / `0` / `5` (Workstation GC + memory conservation in `eh.DockManager.Server.csproj` and `Dockerfile` keeps container RSS well below 300 MB) |
 | `DebugType` / `DebugSymbols` (`Release`) | `none` / `false` (paired with Stage 2 stripping of `*.pdb`/`*.xml`/`*.dbg` in `Dockerfile`, keeping `UseSystemResourceKeys` unset so exception messages remain readable) |
 | `DebuggerSupport` / `MetadataUpdaterSupport` (`Release`) | `false` / `false` (shrinks trimmed single-file distroless image to `93.2 MB`) |
 

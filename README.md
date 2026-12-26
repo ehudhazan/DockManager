@@ -266,7 +266,7 @@ Open **Settings → Notifications** (`#settings?tab=webhooks`) to configure push
 ## 🤖 AI Assistant & MCP Server (159 Tools)
 
 - **Built-In AI Assistant (`Ctrl/⌘+J`):** Bring your own key (BYOK) for **7 providers** — OpenAI, Anthropic, Google Gemini, Azure OpenAI, Amazon Bedrock (pure-C# SigV4), Ollama, and OpenAI-compatible endpoints — with SSE streaming, visual before/after confirmation diffs, tool blocklists, and token budgets (**AI & Guardrails**, `#ai`).
-- **Dedicated App Updates & Live GitHub Changelog (`Updates`, `#updates`):** One top-level menu item for checking/installing DockManager updates, 1-click rollback, update history, and an automatic **Changelog** tab synced live from GitHub (`ehudhazan/DockManager`) commits and releases.
+- **Dedicated App Updates & Live GitHub Changelog (`Updates`, `#updates`):** One top-level menu item for checking/installing DockManager updates, 1-click rollback, update history, and an automatic **Changelog** tab synced live from GitHub (`ehudhazan/DockManager`) commits.
 
 ---
 

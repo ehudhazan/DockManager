@@ -2022,7 +2022,7 @@ function CommandPalette({
             { key: 'tab-volumes', label: 'Resources → Volumes', icon: 'hardDrive' as IconName, hint: 'Persistent Docker volumes & dangling prune', group: 'Views', run: () => onNavigate('resources', { tab: 'volumes' }) },
             { key: 'tab-networks', label: 'Resources → Networks', icon: 'network' as IconName, hint: 'Bridge, overlay and macvlan Docker networks', group: 'Views', run: () => onNavigate('resources', { tab: 'networks' }) },
             { key: 'tab-self-update', label: 'Updates → App Update & Rollback', icon: 'download' as IconName, hint: 'Check for DockManager updates, schedule & 1-click rollback', group: 'Views', run: () => onNavigate('updates', { tab: 'update' }) },
-            { key: 'tab-changelog', label: 'Updates → Changelog (GitHub)', icon: 'gitBranch' as IconName, hint: 'Live commits & releases synced automatically from GitHub', group: 'Views', run: () => onNavigate('updates', { tab: 'changelog' }) },
+            { key: 'tab-changelog', label: 'Updates → Changelog (GitHub)', icon: 'gitBranch' as IconName, hint: 'Live commit history synced automatically from GitHub', group: 'Views', run: () => onNavigate('updates', { tab: 'changelog' }) },
             { key: 'tab-update-history', label: 'Updates → Update History', icon: 'history' as IconName, hint: 'Complete update & rollback timeline across stacks and DockManager', group: 'Views', run: () => onNavigate('updates', { tab: 'history' }) },
             { key: 'tab-sso', label: 'Access & SSO → SSO Providers (OIDC & SAML)', icon: 'shield' as IconName, hint: 'Google/Microsoft OIDC and SAML 2.0 SP/IdP', group: 'Views', run: () => onNavigate('access', { tab: 'sso' }) },
             { key: 'tab-mcp', label: 'Access & SSO → MCP API Keys', icon: 'key' as IconName, hint: 'Scoped bearer tokens for external MCP clients', group: 'Views', run: () => onNavigate('access', { tab: 'mcp' }) },
@@ -6267,7 +6267,6 @@ function ChangelogSection({ notify }: { notify: Notify }) {
   const [data, setData] = useState<GitHubChangelogResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [mode, setMode] = useState<'commits' | 'releases'>('commits');
   const [search, setSearch] = useState('');
 
   const load = useCallback(async (force = false) => {
@@ -6276,9 +6275,6 @@ function ChangelogSection({ notify }: { notify: Notify }) {
     try {
       const res = await api.changelog(force);
       setData(res);
-      if (!force && res.releases.length > 0 && res.commits.length === 0) {
-        setMode('releases');
-      }
       if (force && !res.error) notify('Changelog refreshed from GitHub', 'success');
     } catch (error) {
       notify((error as Error).message, 'error');
@@ -6318,19 +6314,11 @@ function ChangelogSection({ notify }: { notify: Notify }) {
     return groups;
   }, [filteredCommits]);
 
-  const filteredReleases = useMemo(() => {
-    const list = data?.releases ?? [];
-    if (!q) return list;
-    return list.filter((r) =>
-      `${r.tag} ${r.name} ${r.body}`.toLowerCase().includes(q)
-    );
-  }, [data?.releases, q]);
-
   return (
     <div className="space-y-4">
       <Section
         title="GitHub Changelog"
-        info="Automatically synced from GitHub. Every commit or release pushed to the repository appears here."
+        info="Automatically synced from GitHub. Every commit pushed to the repository appears here."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {data?.repoUrl && (
@@ -6362,28 +6350,9 @@ function ChangelogSection({ notify }: { notify: Notify }) {
                 Running v{data.currentVersion}
               </span>
             )}
-            <div className="flex items-center gap-1 rounded-lg border border-ink-800 bg-ink-950/60 p-0.5">
-              <button
-                type="button"
-                onClick={() => setMode('commits')}
-                className={classNames(
-                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                  mode === 'commits' ? 'bg-accent-soft/20 text-slate-100' : 'text-slate-400 hover:text-slate-200'
-                )}
-              >
-                Commits ({data?.commits.length ?? 0})
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('releases')}
-                className={classNames(
-                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                  mode === 'releases' ? 'bg-accent-soft/20 text-slate-100' : 'text-slate-400 hover:text-slate-200'
-                )}
-              >
-                Releases ({data?.releases.length ?? 0})
-              </button>
-            </div>
+            <span className="badge border border-ink-700 bg-ink-800/80 text-xs text-slate-300">
+              {filteredCommits.length} change{filteredCommits.length === 1 ? '' : 's'}
+            </span>
             {data?.fetchedAt && (
               <span className="text-[11px] text-slate-500">
                 Synced {formatExactTimestamp(data.fetchedAt)}
@@ -6408,7 +6377,7 @@ function ChangelogSection({ notify }: { notify: Notify }) {
 
         {loading && !data ? (
           <div className="py-8 text-center text-sm text-slate-400">Loading changelog from GitHub…</div>
-        ) : mode === 'commits' ? (
+        ) : (
           <div className="mt-3 space-y-4">
             {groupedCommits.map((grp) => (
               <div key={grp.day} className="space-y-2">
@@ -6455,50 +6424,7 @@ function ChangelogSection({ notify }: { notify: Notify }) {
             ))}
             {groupedCommits.length === 0 && (
               <div className="py-6 text-center text-sm text-slate-400">
-                {q ? 'No commits match your filter.' : 'No commits found.'}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="mt-3 space-y-3">
-            {filteredReleases.map((r) => (
-              <div key={r.id} className="rounded-xl border border-ink-800 bg-ink-900/50 p-3.5 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="badge border border-accent-soft/40 bg-accent-soft/15 font-mono text-xs text-accent-soft">
-                      {r.tag}
-                    </span>
-                    <span className="text-sm font-semibold text-slate-100">{r.name || r.tag}</span>
-                    {r.prerelease && (
-                      <span className="badge border border-amber-500/30 bg-amber-500/10 text-[10px] text-amber-300">
-                        Pre-release
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 text-xs text-slate-400">
-                    {r.publishedAt && <span>{formatExactTimestamp(r.publishedAt)}</span>}
-                    <a
-                      href={r.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="btn-ghost px-2 py-0.5 text-xs"
-                    >
-                      GitHub <Icon name="externalLink" className="h-3 w-3" />
-                    </a>
-                  </div>
-                </div>
-                {r.body && (
-                  <pre className="whitespace-pre-wrap break-words rounded-lg border border-ink-800/80 bg-ink-950/50 p-2.5 font-sans text-xs leading-relaxed text-slate-300">
-                    {r.body}
-                  </pre>
-                )}
-              </div>
-            ))}
-            {filteredReleases.length === 0 && (
-              <div className="rounded-xl border border-dashed border-ink-700 bg-ink-900/30 p-5 text-center text-sm text-slate-400">
-                {q
-                  ? 'No releases match your filter.'
-                  : 'No GitHub Releases published yet — switch to the Commits tab to view every live change automatically.'}
+                {q ? 'No changes match your filter.' : 'No commits found.'}
               </div>
             )}
           </div>

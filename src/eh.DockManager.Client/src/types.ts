@@ -1762,16 +1762,6 @@ export interface StackMigrateResult {
   warnings: string[];
 }
 
-export interface GitHubReleaseEntry {
-  id: number;
-  tag: string;
-  name: string;
-  body: string;
-  url: string;
-  publishedAt?: string | null;
-  prerelease: boolean;
-}
-
 export interface GitHubCommitEntry {
   sha: string;
   shortSha: string;
@@ -1806,6 +1796,5 @@ export interface GitHubChangelogResponse {
   currentVersion: string;
   fetchedAt: string;
   error?: string | null;
-  releases: GitHubReleaseEntry[];
   commits: GitHubCommitEntry[];
 }

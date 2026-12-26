@@ -2530,7 +2530,6 @@ system.MapGet("/changelog", async (HttpContext ctx, IHttpClientFactory httpFacto
         if (!string.IsNullOrWhiteSpace(token))
             http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token.Trim());
 
-        var releasesList = new List<object>();
         var commitsList = new List<object>();
         string? fetchError = null;
 
@@ -2550,35 +2549,7 @@ system.MapGet("/changelog", async (HttpContext ctx, IHttpClientFactory httpFacto
             }
         }
 
-        var relTask = FetchJsonAsync($"https://api.github.com/repos/{repo}/releases?per_page=20");
-        var comTask = FetchJsonAsync($"https://api.github.com/repos/{repo}/commits?per_page=40");
-        await Task.WhenAll(relTask, comTask);
-
-        var (relOk, relJson, relErr) = await relTask;
-        var (comOk, comJson, comErr) = await comTask;
-
-        if (relOk && !string.IsNullOrWhiteSpace(relJson))
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(relJson);
-            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array)
-            {
-                foreach (var el in doc.RootElement.EnumerateArray())
-                {
-                    var isDraft = el.TryGetProperty("draft", out var d) && d.ValueKind == System.Text.Json.JsonValueKind.True;
-                    if (isDraft) continue;
-                    releasesList.Add(new
-                    {
-                        id = el.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out var idVal) ? idVal : 0L,
-                        tag = el.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "",
-                        name = el.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "",
-                        body = el.TryGetProperty("body", out var b) ? (b.GetString() ?? "") : "",
-                        url = el.TryGetProperty("html_url", out var u) ? (u.GetString() ?? "") : "",
-                        publishedAt = el.TryGetProperty("published_at", out var p) ? p.GetString() : null,
-                        prerelease = el.TryGetProperty("prerelease", out var pr) && pr.ValueKind == System.Text.Json.JsonValueKind.True
-                    });
-                }
-            }
-        }
+        var (comOk, comJson, comErr) = await FetchJsonAsync($"https://api.github.com/repos/{repo}/commits?per_page=40");
 
         if (comOk && !string.IsNullOrWhiteSpace(comJson))
         {
@@ -2624,9 +2595,9 @@ system.MapGet("/changelog", async (HttpContext ctx, IHttpClientFactory httpFacto
             }
         }
 
-        if (!comOk && !relOk)
+        if (!comOk)
         {
-            fetchError = comErr ?? relErr ?? "Failed to reach GitHub API.";
+            fetchError = comErr ?? "Failed to reach GitHub API.";
             if (cachedChangelog is not null)
                 return Results.Json(cachedChangelog);
         }
@@ -2638,11 +2609,10 @@ system.MapGet("/changelog", async (HttpContext ctx, IHttpClientFactory httpFacto
             currentVersion = version,
             fetchedAt = DateTimeOffset.UtcNow,
             error = fetchError,
-            releases = releasesList,
             commits = commitsList
         };
 
-        if (comOk || relOk)
+        if (comOk)
         {
             cachedChangelog = payload;
             cachedChangelogAt = DateTimeOffset.UtcNow;

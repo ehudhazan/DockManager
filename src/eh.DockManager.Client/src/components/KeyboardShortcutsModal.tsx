@@ -22,7 +22,9 @@ const GROUPS: { title: string; items: { keys: string; desc: string }[] }[] = [
       { keys: 'g r', desc: 'Go to Docker Resources (Images / Volumes / Networks / Topology)' },
       { keys: 'g v', desc: 'Go to Secret Vault' },
       { keys: 'g m', desc: 'Go to Monitor' },
-      { keys: 'g a', desc: 'Go to Activity & Updates' }
+      { keys: 'g a', desc: 'Go to Activity Log' },
+      { keys: 'g u', desc: 'Go to App Updates & Changelog' },
+      { keys: 'g n', desc: 'Go to Push Notifications' }
     ]
   },
   {

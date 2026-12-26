@@ -192,16 +192,18 @@ const NAV: NavItem[] = [
     blurb: 'Envelope-encrypted container secrets, bindings, leases and backups.' },
   { key: 'monitor', label: 'Monitor', icon: 'activity', group: 'Observability', adminOnly: true,
     blurb: 'Host-level CPU, memory, disk, network, sensors, processes and history.' },
-  { key: 'audit', label: 'Activity & Updates', icon: 'scrollText', group: 'Observability', adminOnly: true,
-    blurb: 'Audit log, update/rollback timeline and DockManager self-updates.' },
+  { key: 'audit', label: 'Activity Log', icon: 'scrollText', group: 'Observability', adminOnly: true,
+    blurb: 'Audit log across Web UI, MCP agents, auto-updater and CLI.' },
   { key: 'hosts', label: 'Hosts', icon: 'server', group: 'Platform', adminOnly: true,
     blurb: 'Local and remote mTLS Docker hosts and Wake-on-LAN.' },
   { key: 'access', label: 'Access & SSO', icon: 'shieldCheck', group: 'Platform', adminOnly: true,
     blurb: 'Users, RBAC roles, teams, sessions, OIDC/SAML SSO and MCP API keys.' },
   { key: 'ai', label: 'AI & Guardrails', icon: 'sparkles', group: 'Platform', adminOnly: true,
     blurb: 'BYOK LLM providers, token budgets, secret redaction and tool guardrails.' },
+  { key: 'updates', label: 'Updates', icon: 'download', group: 'Platform', adminOnly: true,
+    blurb: 'Check & install DockManager updates, live GitHub changelog, and rollback history.' },
   { key: 'settings', label: 'Settings', icon: 'settings', group: 'Platform', adminOnly: true,
-    blurb: 'Domain, TLS, Let’s Encrypt, webhooks, backup/restore and system info.' }
+    blurb: 'Domain, TLS, Let’s Encrypt, push notifications, backup/restore and system info.' }
 ];
 
 const ACCOUNT_NAV_META: NavItem = {
@@ -531,9 +533,13 @@ export default function App() {
             r: 'resources',
             v: 'vault',
             m: 'monitor',
-            a: 'audit'
+            a: 'audit',
+            u: 'updates'
           };
-          if (jumpMap[k]) {
+          if (k === 'n') {
+            event.preventDefault();
+            navigate('settings', { tab: 'webhooks' });
+          } else if (jumpMap[k]) {
             event.preventDefault();
             navigate(jumpMap[k]);
           }
@@ -661,7 +667,7 @@ export default function App() {
         appVersion={serverVersion}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
-        onOpenSelfUpdate={() => navigate('audit', { tab: 'self-update' })}
+        onOpenSelfUpdate={() => navigate('updates')}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -734,6 +740,16 @@ export default function App() {
                 routeCategory={route.category}
                 routeTarget={route.target}
                 onFilterRouteChange={(category, target) => patchRoute({ category, target }, { replace: true })}
+                onAskAi={openAskAi}
+                onOpenUpdates={(tab) => navigate('updates', tab ? { tab } : undefined)}
+              />
+            )}
+            {view === 'updates' && isAdmin && (
+              <UpdatesView
+                notify={notify}
+                activeTab={route.tab}
+                onTabChange={(nextTab) => patchRoute({ tab: nextTab }, { replace: true })}
+                onNavigate={(v, extra) => navigate(v, extra)}
                 onAskAi={openAskAi}
               />
             )}
@@ -1795,8 +1811,9 @@ function CommandPalette({
             { key: 'tab-images', label: 'Resources → Images & Registries', icon: 'disc' as IconName, hint: 'Pull, build, push and prune local images', group: 'Views', run: () => onNavigate('resources', { tab: 'images' }) },
             { key: 'tab-volumes', label: 'Resources → Volumes', icon: 'hardDrive' as IconName, hint: 'Persistent Docker volumes & dangling prune', group: 'Views', run: () => onNavigate('resources', { tab: 'volumes' }) },
             { key: 'tab-networks', label: 'Resources → Networks', icon: 'network' as IconName, hint: 'Bridge, overlay and macvlan Docker networks', group: 'Views', run: () => onNavigate('resources', { tab: 'networks' }) },
-            { key: 'tab-self-update', label: 'Activity & Updates → App Updates', icon: 'download' as IconName, hint: 'Check for DockManager updates, schedule & rollback', group: 'Views', run: () => onNavigate('audit', { tab: 'self-update' }) },
-            { key: 'tab-changelog', label: 'Activity & Updates → Changelog (GitHub)', icon: 'gitBranch' as IconName, hint: 'Live commits & releases synced automatically from GitHub', group: 'Views', run: () => onNavigate('audit', { tab: 'changelog' }) },
+            { key: 'tab-self-update', label: 'Updates → App Update & Rollback', icon: 'download' as IconName, hint: 'Check for DockManager updates, schedule & 1-click rollback', group: 'Views', run: () => onNavigate('updates', { tab: 'update' }) },
+            { key: 'tab-changelog', label: 'Updates → Changelog (GitHub)', icon: 'gitBranch' as IconName, hint: 'Live commits & releases synced automatically from GitHub', group: 'Views', run: () => onNavigate('updates', { tab: 'changelog' }) },
+            { key: 'tab-update-history', label: 'Updates → Update History', icon: 'history' as IconName, hint: 'Complete update & rollback timeline across stacks and DockManager', group: 'Views', run: () => onNavigate('updates', { tab: 'history' }) },
             { key: 'tab-sso', label: 'Access & SSO → SSO Providers (OIDC & SAML)', icon: 'shield' as IconName, hint: 'Google/Microsoft OIDC and SAML 2.0 SP/IdP', group: 'Views', run: () => onNavigate('access', { tab: 'sso' }) },
             { key: 'tab-mcp', label: 'Access & SSO → MCP API Keys', icon: 'key' as IconName, hint: 'Scoped bearer tokens for external MCP clients', group: 'Views', run: () => onNavigate('access', { tab: 'mcp' }) },
             { key: 'tab-webhooks', label: 'Settings → Notifications & Webhooks', icon: 'bell' as IconName, hint: 'Telegram, ntfy, Gotify, Discord, Slack & HMAC push alerts', group: 'Views', run: () => onNavigate('settings', { tab: 'webhooks' }) }
@@ -4248,7 +4265,13 @@ function DashboardView({
           <Icon name="activity" className="h-3.5 w-3.5 text-accent" /> Live Monitor
         </button>
         <button type="button" className="btn-ghost shrink-0 whitespace-nowrap px-2.5 py-1 text-xs" onClick={() => setView('audit')}>
-          <Icon name="scrollText" className="h-3.5 w-3.5 text-emerald-300" /> Activity &amp; Updates
+          <Icon name="scrollText" className="h-3.5 w-3.5 text-emerald-300" /> Activity Log
+        </button>
+        <button type="button" className="btn-ghost shrink-0 whitespace-nowrap px-2.5 py-1 text-xs" onClick={() => setView('updates')}>
+          <Icon name="download" className="h-3.5 w-3.5 text-sky-300" /> Updates
+        </button>
+        <button type="button" className="btn-ghost shrink-0 whitespace-nowrap px-2.5 py-1 text-xs" onClick={() => setView('settings', { tab: 'webhooks' })}>
+          <Icon name="bell" className="h-3.5 w-3.5 text-amber-300" /> Notifications
         </button>
         <button type="button" className="btn-ghost shrink-0 whitespace-nowrap px-2.5 py-1 text-xs" onClick={() => setView('stacks')}>
           <Icon name="layers" className="h-3.5 w-3.5" /> Stacks
@@ -6275,6 +6298,147 @@ function ChangelogSection({ notify }: { notify: Notify }) {
   );
 }
 
+type UpdatesTabKey = 'update' | 'changelog' | 'history';
+
+function UpdatesView({
+  notify,
+  activeTab,
+  onTabChange,
+  onNavigate,
+  onAskAi
+}: {
+  notify: Notify;
+  activeTab?: string;
+  onTabChange?: (tab: UpdatesTabKey) => void;
+  onNavigate: (v: ViewKey, extra?: Partial<Omit<RouteState, 'view'>>) => void;
+  onAskAi?: (prompt: string) => void;
+}) {
+  const [localTab, setLocalTab] = useState<UpdatesTabKey>('update');
+  const normalizedTab: UpdatesTabKey = activeTab === 'changelog'
+    ? 'changelog'
+    : activeTab === 'history'
+      ? 'history'
+      : activeTab === 'update' || activeTab === 'self-update'
+        ? 'update'
+        : localTab;
+  const setTab = (next: UpdatesTabKey) => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
+
+  const [historyEntries, setHistoryEntries] = useState<UpdateHistoryEntry[]>([]);
+  const [historyTargetKind, setHistoryTargetKind] = useState<'' | 'stack' | 'self' | 'container'>('');
+  const [historyDateWindow, setHistoryDateWindow] = useState<'24h' | '7d' | '30d' | 'all'>('7d');
+  const [historyFilter, setHistoryFilter] = useState('');
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const from = historyDateWindow === 'all'
+        ? undefined
+        : new Date(Date.now() - (historyDateWindow === '24h' ? 86_400_000 : historyDateWindow === '7d' ? 7 * 86_400_000 : 30 * 86_400_000)).toISOString();
+      const rows = await api.updateHistory({
+        targetKind: historyTargetKind || undefined,
+        filter: historyFilter.trim() || undefined,
+        from,
+        limit: 200
+      });
+      setHistoryEntries(rows);
+    } catch {
+      /* ignore */
+    }
+  }, [historyTargetKind, historyDateWindow, historyFilter]);
+
+  useEffect(() => {
+    if (normalizedTab === 'history') void loadHistory();
+  }, [normalizedTab, loadHistory]);
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        eyebrow="Platform"
+        title="App Updates"
+        icon="download"
+        subtitle="Check for new DockManager versions, install or roll back in 1 click, and track live GitHub changes."
+        info="DockManager checks Docker Hub for newer images, preserves rollback images automatically, and streams commits & releases directly from GitHub."
+        actions={
+          <button
+            type="button"
+            className="btn-ghost text-xs"
+            onClick={() => onNavigate('settings', { tab: 'webhooks' })}
+          >
+            <Icon name="bell" className="h-4 w-4" /> Update Alerts
+          </button>
+        }
+      />
+
+      <Tabs
+        value={normalizedTab}
+        onChange={setTab}
+        tabs={[
+          { key: 'update', label: 'App Update', icon: 'download' },
+          { key: 'changelog', label: 'Changelog', icon: 'gitBranch' },
+          { key: 'history', label: 'Update History', icon: 'history' }
+        ]}
+      />
+
+      {normalizedTab === 'update' ? (
+        <div className="space-y-4">
+          <RecommendationsBar
+            view="updates"
+            onNavigate={(v) => {
+              if (v === 'updates') setTab('update');
+              else onNavigate(v);
+            }}
+            onAskAi={onAskAi}
+          />
+          <SelfUpdateSection notify={notify} />
+        </div>
+      ) : normalizedTab === 'changelog' ? (
+        <ChangelogSection notify={notify} />
+      ) : (
+        <Section
+          title="Complete Update & Rollback Timeline"
+          description="Every update check, applied image pull, 25-second health guard rollback, and superseded image cleanup across stacks and DockManager itself."
+          actions={
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <select
+                value={historyTargetKind}
+                onChange={(e) => setHistoryTargetKind(e.target.value as '' | 'stack' | 'self' | 'container')}
+                className="input min-w-[7.5rem] flex-1 py-1 text-xs sm:w-36 sm:flex-none"
+                aria-label="Filter update target type"
+              >
+                <option value="">All targets</option>
+                <option value="self">DockManager Self</option>
+                <option value="stack">Stacks</option>
+                <option value="container">Containers</option>
+              </select>
+              <select
+                value={historyDateWindow}
+                onChange={(e) => setHistoryDateWindow(e.target.value as '24h' | '7d' | '30d' | 'all')}
+                className="input min-w-[7rem] flex-1 py-1 text-xs sm:w-28 sm:flex-none"
+                aria-label="Filter update date range"
+              >
+                <option value="24h">Last 24h</option>
+                <option value="7d">Last 7 days</option>
+                <option value="30d">Last 30 days</option>
+                <option value="all">All dates</option>
+              </select>
+              <input
+                value={historyFilter}
+                onChange={(e) => setHistoryFilter(e.target.value)}
+                placeholder="Search stack, image ID, tag…"
+                className="input w-full py-1 text-xs sm:w-56"
+              />
+            </div>
+          }
+        >
+          <UpdateTimeline showTarget entries={historyEntries} />
+        </Section>
+      )}
+    </div>
+  );
+}
+
 function AuditLogsView({
   notify,
   activeTab,
@@ -6282,7 +6446,8 @@ function AuditLogsView({
   routeCategory,
   routeTarget,
   onFilterRouteChange,
-  onAskAi
+  onAskAi,
+  onOpenUpdates
 }: {
   notify: Notify;
   activeTab?: string;
@@ -6291,9 +6456,15 @@ function AuditLogsView({
   routeTarget?: string;
   onFilterRouteChange?: (category?: string, target?: string) => void;
   onAskAi?: (prompt: string) => void;
+  onOpenUpdates?: (tab?: UpdatesTabKey) => void;
 }) {
+  useEffect(() => {
+    if (activeTab === 'self-update') onOpenUpdates?.('update');
+    else if (activeTab === 'changelog') onOpenUpdates?.('changelog');
+  }, [activeTab, onOpenUpdates]);
+
   const [localSubTab, setLocalSubTab] = useState<AuditTabKey>('audit');
-  const validSubTabs: readonly AuditTabKey[] = ['audit', 'updates', 'self-update', 'changelog'];
+  const validSubTabs: readonly AuditTabKey[] = ['audit', 'updates'];
   const subTab: AuditTabKey = activeTab && (validSubTabs as readonly string[]).includes(activeTab)
     ? (activeTab as AuditTabKey)
     : localSubTab;
@@ -6447,26 +6618,29 @@ function AuditLogsView({
     <div className="space-y-4">
       <PageHeader
         eyebrow="Observability"
-        title="Activity & Updates"
+        title="Activity Log"
         icon="scrollText"
-        subtitle="Audit logs across Web UI, MCP agents, auto-updater, CLI, update history, and DockManager self-updates."
+        subtitle="Audit logs across Web UI, MCP agents, auto-updater, CLI, and update history."
         info="Every server mutation records its actor, exact timestamp, category, target, and self-explained summary in SQLite WAL."
         actions={
-          subTab !== 'self-update' && subTab !== 'changelog' ? (
-            <>
-              <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) void (subTab === 'audit' ? load() : loadUpdates()); }} />
-              {subTab === 'audit' && (
-                <>
-                  <a href={api.auditExportUrl('csv', queryParams)} download="dockmanager-audit.csv" className="btn-ghost text-xs">
-                    <Icon name="fileSpreadsheet" className="h-4 w-4" /> CSV
-                  </a>
-                  <a href={api.auditExportUrl('jsonl', queryParams)} download="dockmanager-audit.jsonl" className="btn-ghost text-xs">
-                    <Icon name="download" className="h-4 w-4" /> JSONL
-                  </a>
-                </>
-              )}
-            </>
-          ) : undefined
+          <>
+            {onOpenUpdates && (
+              <button type="button" className="btn-ghost text-xs" onClick={() => onOpenUpdates('update')}>
+                <Icon name="download" className="h-4 w-4" /> App Updates
+              </button>
+            )}
+            <RefreshControl value={refresh} onChange={(next) => { setRefresh(next); if (next > 0) void (subTab === 'audit' ? load() : loadUpdates()); }} />
+            {subTab === 'audit' && (
+              <>
+                <a href={api.auditExportUrl('csv', queryParams)} download="dockmanager-audit.csv" className="btn-ghost text-xs">
+                  <Icon name="fileSpreadsheet" className="h-4 w-4" /> CSV
+                </a>
+                <a href={api.auditExportUrl('jsonl', queryParams)} download="dockmanager-audit.jsonl" className="btn-ghost text-xs">
+                  <Icon name="download" className="h-4 w-4" /> JSONL
+                </a>
+              </>
+            )}
+          </>
         }
       />
 
@@ -6475,9 +6649,7 @@ function AuditLogsView({
         onChange={setSubTab}
         tabs={[
           { key: 'audit', label: 'Audit Log', icon: 'scrollText', badge: facets.total },
-          { key: 'updates', label: 'Update History', icon: 'history' },
-          { key: 'self-update', label: 'App Updates', icon: 'download' },
-          { key: 'changelog', label: 'Changelog', icon: 'gitBranch' }
+          { key: 'updates', label: 'Update History', icon: 'history' }
         ]}
       />
 
@@ -6673,7 +6845,7 @@ function AuditLogsView({
             </div>
           </div>
         </>
-      ) : subTab === 'updates' ? (
+      ) : (
         <Section
           title="Complete Update & Rollback Timeline"
           description="Every update check, applied image pull, 25-second health guard rollback, and superseded image deletion across stacks and DockManager itself."
@@ -6712,19 +6884,6 @@ function AuditLogsView({
         >
           <UpdateTimeline showTarget entries={updateEntries} />
         </Section>
-      ) : subTab === 'changelog' ? (
-        <ChangelogSection notify={notify} />
-      ) : (
-        <div className="space-y-4">
-          <RecommendationsBar
-            view="updates"
-            onNavigate={(v) => {
-              if (v === 'updates') setSubTab('self-update');
-            }}
-            onAskAi={onAskAi}
-          />
-          <SelfUpdateSection notify={notify} />
-        </div>
       )}
     </div>
   );

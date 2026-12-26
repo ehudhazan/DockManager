@@ -1073,6 +1073,7 @@ export type CanonicalViewKey =
   | 'hosts'
   | 'access'
   | 'ai'
+  | 'updates'
   | 'settings'
   | 'account';
 
@@ -1082,7 +1083,6 @@ export type LegacyViewKey =
   | 'networks'
   | 'users'
   | 'security'
-  | 'updates'
   | 'webhooks';
 
 export type ViewKey = CanonicalViewKey | LegacyViewKey;

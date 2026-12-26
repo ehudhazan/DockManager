@@ -48,7 +48,6 @@ test('parseHashRoute resolves all legacy view aliases and allows explicit tab ov
     images: { view: 'resources', tab: 'images' },
     volumes: { view: 'resources', tab: 'volumes' },
     networks: { view: 'resources', tab: 'networks' },
-    updates: { view: 'audit', tab: 'self-update' },
     webhooks: { view: 'settings', tab: 'webhooks' },
     users: { view: 'access', tab: 'users' },
     security: { view: 'access', tab: 'sso' }

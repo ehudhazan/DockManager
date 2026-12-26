@@ -17,6 +17,7 @@ export const CANONICAL_VIEWS: readonly CanonicalViewKey[] = [
   'hosts',
   'access',
   'ai',
+  'updates',
   'settings',
   'account'
 ];
@@ -25,7 +26,6 @@ export const LEGACY_VIEW_ALIASES: Record<LegacyViewKey, { view: CanonicalViewKey
   images: { view: 'resources', tab: 'images' },
   volumes: { view: 'resources', tab: 'volumes' },
   networks: { view: 'resources', tab: 'networks' },
-  updates: { view: 'audit', tab: 'self-update' },
   webhooks: { view: 'settings', tab: 'webhooks' },
   users: { view: 'access', tab: 'users' },
   security: { view: 'access', tab: 'sso' }
